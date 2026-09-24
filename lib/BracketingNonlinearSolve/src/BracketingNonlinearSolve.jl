@@ -41,6 +41,7 @@ include("itp.jl")
 include("muller.jl")
 include("ridder.jl")
 include("modAB.jl")
+include("newton_bisection.jl")
 if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
     include("alg_specs.jl")
 end
@@ -108,6 +109,6 @@ end
 
 @reexport using SciMLBase, NonlinearSolveBase
 
-export Alefeld, Bisection, Brent, Falsi, ITP, Muller, Ridder, ModAB
+export Alefeld, Bisection, Brent, Falsi, ITP, Muller, Ridder, ModAB, NewtonBisection
 
 end
