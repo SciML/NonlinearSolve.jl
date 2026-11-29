@@ -254,14 +254,24 @@ function InternalAPI.solve!(
     v = hasfield(typeof(descent_stats), :v) ? descent_stats.v : δu
     velocity_scale = LinearAlgebra.norm(v, Inf)
 
+    cache.last_step_accepted = false
     @bb @. cache.u_cache = u + δu
+    finite_iterate = cache.u_cache isa Number ? isfinite(cache.u_cache) :
+        all(isfinite, cache.u_cache)
+    if !finite_iterate || !isfinite(velocity_scale)
+        return false, cache.u_cache, fu
+    end
+
     cache.fu_cache = Utils.evaluate_f!!(cache.f, cache.fu_cache, cache.u_cache, cache.p)
     cache.stats.nf += 1
+    finite_residual = cache.fu_cache isa Number ? isfinite(cache.fu_cache) :
+        all(isfinite, cache.fu_cache)
+    finite_residual || return false, cache.u_cache, cache.fu_cache
 
     loss = cache.internalnorm(cache.fu_cache)
     loss_old = cache.internalnorm(fu)
 
-    cache.last_step_accepted = if !isfinite(loss) || !isfinite(velocity_scale)
+    cache.last_step_accepted = if !isfinite(loss)
         false
     elseif loss < loss_old
         true

@@ -122,6 +122,51 @@ rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
         @test !cache.trustregion_cache.last_step_accepted
     end
 
+    @testset "Reject an overflowed trial iterate before evaluating the residual" begin
+        api = NonlinearSolveBase.InternalAPI
+        calls = Ref(0)
+        function residual(u, p)
+            p[] += 1
+            return exp.(-u)
+        end
+
+        u0 = [floatmax(Float64) / 2, 0.0]
+        prob = NonlinearLeastSquaresProblem(residual, u0, calls)
+        alg = LevenbergMarquardt()
+        tr = api.init(
+            prob, alg.trustregion, prob.f, exp.(-u0), u0, calls;
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        accepted, _, _ = api.solve!(tr, nothing, exp.(-u0), u0, u0, nothing)
+        @test accepted
+        u, fu = copy(tr.u_cache), copy(tr.fu_cache)
+        previous_velocity = copy(tr.v_cache)
+        previous_scale = tr.velocity_scale_old
+
+        accepted, trial, _ = api.solve!(tr, nothing, fu, u, u, nothing)
+        @test isinf(first(trial))
+        @test !accepted
+        @test calls[] == tr.stats.nf == 1
+        @test u == [floatmax(Float64), 0.0]
+        @test tr.v_cache == previous_velocity
+        @test tr.velocity_scale_old == previous_scale
+    end
+
+    @testset "A custom cost norm cannot hide a nonfinite trial residual" begin
+        api = NonlinearSolveBase.InternalAPI
+        residual(u, p) = [1.0, Inf]
+        u0 = zeros(2)
+        prob = NonlinearLeastSquaresProblem(residual, u0)
+        alg = LevenbergMarquardt()
+        fu = [1.0, 0.0]
+        tr = api.init(
+            prob, alg.trustregion, prob.f, fu, u0, prob.p;
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0), internalnorm = r -> abs(first(r))
+        )
+        accepted, _, _ = api.solve!(tr, nothing, fu, u0, ones(2), nothing)
+        @test !accepted
+    end
+
     @testset "Velocity alignment uses the Euclidean norm" begin
         residual(u, p) = u .- 1
         prob = NonlinearLeastSquaresProblem(residual, zeros(2))
