@@ -56,11 +56,42 @@ rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
         step!(cache)
         @test 0.49 ≤ -only(cache.u) ≤ 0.975
 
-        sol = solve(prob; abstol, maxiters = 150)
-        @test sol.retcode == SciMLBase.ReturnCode.Success
-        @test norm(bracketed_residual(sol.u, prob.p)) ≤ abstol
-        # Reference from bisection on the valid interval [0.49, 0.975].
-        @test isapprox(only(sol.u), 0.919142015709652; atol = abstol, rtol = 0)
+        for solver in (alg, nothing)
+            sol = solve(prob, solver; abstol, maxiters = 150)
+            @test sol.retcode == SciMLBase.ReturnCode.Success
+            @test norm(bracketed_residual(sol.u, prob.p)) ≤ abstol
+            # Reference from bisection on the valid interval [0.49, 0.975].
+            @test isapprox(only(sol.u), 0.919142015709652; atol = abstol, rtol = 0)
+        end
+    end
+
+    @testset "Trust region uses the direction on plateaus and uphill trials" begin
+        trial_cost = Ref(1.0)
+        prob = NonlinearLeastSquaresProblem((u, p) -> [p[]], zeros(2), trial_cost)
+        tr = init(prob, LevenbergMarquardt()).trustregion_cache
+        function accepts(cost, u, velocity)
+            trial_cost[] = cost
+            accepted, _, _ = NonlinearSolveBase.InternalAPI.solve!(
+                tr, nothing, [1.0], u, velocity, nothing
+            )
+            return accepted
+        end
+
+        @testset "Equal-cost steps at velocity scale $scale" for scale in (1.0e-200, 1.0e200)
+            NonlinearSolveBase.InternalAPI.reinit!(tr; u0 = prob.u0)
+            velocity = fill(scale, 2)
+            @test !accepts(1.0, prob.u0, zeros(2))
+            @test accepts(1.0, prob.u0, velocity)
+            @test !accepts(1.0, velocity, -velocity)
+            @test accepts(1.0, velocity, velocity)
+        end
+
+        NonlinearSolveBase.InternalAPI.reinit!(tr; u0 = prob.u0)
+        velocity = [1.0, 0.0]
+        @test accepts(1.0, prob.u0, velocity)
+        @test !accepts(1.5, velocity, -velocity)
+        @test !accepts(2.5, velocity, [3.0, 4.0])
+        @test accepts(1.5, velocity, [3.0, 4.0])
     end
 
     @testset "Nonfinite trial residual $bad" for bad in (Inf, NaN)

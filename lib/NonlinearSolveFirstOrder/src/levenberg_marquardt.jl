@@ -270,7 +270,16 @@ function InternalAPI.solve!(
         β = if !isfinite(norm_v_old) || iszero(norm_v_old) || iszero(norm_v)
             zero(norm_v)
         else
-            clamp(real(dot(v, cache.v_cache)) / (norm_v * norm_v_old), -1, 1)
+            norm_product = norm_v * norm_v_old
+            velocity_dot = real(dot(v, cache.v_cache))
+            cosine = if isfinite(norm_product) && !iszero(norm_product) &&
+                    isfinite(velocity_dot) && !iszero(velocity_dot)
+                velocity_dot / norm_product
+            else
+                # Normalize before multiplying to preserve alignment at extreme scales.
+                real(dot(v ./ norm_v, cache.v_cache ./ norm_v_old))
+            end
+            clamp(cosine, -1, 1)
         end
         if loss == loss_old
             β ≥ 0 && cache.u_cache != u
