@@ -167,6 +167,33 @@ rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
         @test !accepted
     end
 
+    @testset "Finite complex velocity components can yield a downhill step" begin
+        api = NonlinearSolveBase.InternalAPI
+        calls = Ref(0)
+        function residual(u, p)
+            p[] += 1
+            return [iszero(only(u)) ? 1.0 : 0.5]
+        end
+
+        u0, fu = zeros(ComplexF64, 1), [1.0]
+        prob = NonlinearLeastSquaresProblem(residual, u0, calls)
+        alg = LevenbergMarquardt()
+        tr = api.init(
+            prob, alg.trustregion, prob.f, fu, u0, calls;
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        a = 0.9 * floatmax(Float64)
+        velocity = [complex(a, a)]
+        accepted, u, trial_fu = api.solve!(tr, nothing, fu, u0, velocity, nothing)
+        @test all(isfinite, u) && u == velocity
+        @test accepted && trial_fu == [0.5]
+        @test calls[] == tr.stats.nf == 1
+
+        accepted, _, _ = api.solve!(tr, nothing, [0.5], copy(u), -velocity, nothing)
+        @test !accepted
+        @test calls[] == tr.stats.nf == 2
+    end
+
     @testset "Velocity alignment uses the Euclidean norm" begin
         residual(u, p) = u .- 1
         prob = NonlinearLeastSquaresProblem(residual, zeros(2))

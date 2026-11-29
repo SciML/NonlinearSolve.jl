@@ -252,7 +252,11 @@ function InternalAPI.solve!(
     )
     # This should be true if Geodesic Acceleration is being used
     v = hasfield(typeof(descent_stats), :v) ? descent_stats.v : δu
-    velocity_scale = LinearAlgebra.norm(v, Inf)
+    velocity_scale = if eltype(v) <: Complex
+        maximum(x -> max(abs(real(x)), abs(imag(x))), v; init = real(zero(eltype(v))))
+    else
+        LinearAlgebra.norm(v, Inf)
+    end
 
     cache.last_step_accepted = false
     @bb @. cache.u_cache = u + δu
