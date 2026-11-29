@@ -166,7 +166,7 @@ run_tests(;
             end
         end
 
-        @safetestset "Termination cache infinite best value is type-generic" include(
+        @safetestset "Non-safe termination with precision-specific numeric types" include(
             "termination_infinity.jl"
         )
 

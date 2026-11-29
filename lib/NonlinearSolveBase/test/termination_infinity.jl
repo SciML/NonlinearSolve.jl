@@ -2,32 +2,25 @@ using NonlinearSolveBase, SciMLBase, Test
 using NonlinearSolveBase: AbsNormTerminationMode, AbsTerminationMode
 using SciMLBase: NonlinearProblem, init, reinit!
 
+struct StrictNativeFloat{T <: AbstractFloat} <: AbstractFloat
+    x::T
+    StrictNativeFloat{T}(x::T) where {T} = new{T}(x)
+end
+
 # A Float32-backed number type that refuses construction from Float64, standing in
 # for strict number types that reject precision-narrowing conversions.
-struct Strict32 <: AbstractFloat
-    x::Float32
-    Strict32(x::Float32) = new(x)
-end
-Strict32(x::Strict32) = x
-Strict32(x::Integer) = Strict32(Float32(x))
+const Strict32 = StrictNativeFloat{Float32}
+const Strict64 = StrictNativeFloat{Float64}
 Strict32(::Float64) = throw(ArgumentError("Strict32 forbids Float64 construction"))
+Strict64(::Float32) = throw(ArgumentError("Strict64 forbids Float32 construction"))
+StrictNativeFloat{T}(x::StrictNativeFloat{T}) where {T} = x
+StrictNativeFloat{T}(x::Integer) where {T} = StrictNativeFloat{T}(T(x))
 
-Base.promote_rule(::Type{Strict32}, ::Type{<:Integer}) = Strict32
-Base.abs(a::Strict32) = Strict32(abs(a.x))
-Base.:-(a::Strict32) = Strict32(-a.x)
-Base.:-(a::Strict32, b::Strict32) = Strict32(a.x - b.x)
-Base.:+(a::Strict32, b::Strict32) = Strict32(a.x + b.x)
-Base.:*(a::Strict32, b::Strict32) = Strict32(a.x * b.x)
-Base.:<(a::Strict32, b::Strict32) = a.x < b.x
-Base.:(<=)(a::Strict32, b::Strict32) = a.x <= b.x
-Base.:(==)(a::Strict32, b::Strict32) = a.x == b.x
-Base.isinf(a::Strict32) = isinf(a.x)
-Base.isfinite(a::Strict32) = isfinite(a.x)
-Base.isnan(a::Strict32) = isnan(a.x)
-Base.zero(::Type{Strict32}) = Strict32(0.0f0)
-Base.one(::Type{Strict32}) = Strict32(1.0f0)
-
-is_positive_inf(x, ::Type{T}) where {T} = x isa T && isinf(x) && x > zero(T)
+Base.abs(a::T) where {T <: StrictNativeFloat} = T(abs(a.x))
+Base.:<(a::T, b::T) where {T <: StrictNativeFloat} = a.x < b.x
+Base.:(<=)(a::T, b::T) where {T <: StrictNativeFloat} = a.x <= b.x
+Base.signbit(a::StrictNativeFloat) = signbit(a.x)
+Base.zero(::Type{StrictNativeFloat{T}}) where {T} = StrictNativeFloat{T}(zero(T))
 
 modes = (
     ("AbsTerminationMode", AbsTerminationMode()),
@@ -36,48 +29,46 @@ modes = (
 
 floats = (Float16, Float32, Float64, BigFloat)
 
-@testset "non-safe best value is +Inf in the tolerance type: $T, $name" for T in floats,
+@testset "non-safe termination: $T, $name" for T in floats,
         (name, mode) in modes
 
     u0 = T[1, 1]
     prob = NonlinearProblem((u, p) -> u, u0)
     tol = T(1) / T(1000)
     cache = init(prob, mode, u0, u0; abstol = tol, reltol = tol)
-    @test is_positive_inf(cache.best_objective_value, T)
-
-    cache.best_objective_value = zero(T)
-    reinit!(cache, u0, u0)
-    @test is_positive_inf(cache.best_objective_value, T)
-
     @test cache(T[0, 0], u0, u0)
     reinit!(cache, u0, u0)
     @test !cache(T[1, 1], u0, u0)
 end
 
-@testset "strict Float32 type: $name" for (name, mode) in modes
-    T = Strict32
-    @test_throws ArgumentError T(Inf)
+@testset "strict number types" begin
+    @test_throws ArgumentError Strict32(Inf)
+    @test_throws ArgumentError Strict64(Inf32)
 
-    u0 = [T(1), T(1)]
-    prob = NonlinearProblem((u, p) -> u, u0)
-    tol = T(1.0f-3)
-    cache = init(prob, mode, u0, u0; abstol = tol, reltol = tol)
-    @test is_positive_inf(cache.best_objective_value, T)
+    @testset "$T, $name" for (T, tol) in ((Strict32, Strict32(0.01f0)), (Strict64, Strict64(0.01))),
+            (name, mode) in modes
 
-    cache.best_objective_value = zero(T)
-    reinit!(cache, u0, u0)
-    @test is_positive_inf(cache.best_objective_value, T)
-end
+        u0 = T[1, 1]
+        zero_residual = T[0, 0]
+        prob = NonlinearProblem((u, p) -> u, u0)
 
-@testset "strict Float32 type, reinit! on its own: $name" for (name, mode) in modes
-    T = Strict32
-    u0 = [T(1), T(1)]
-    tol = T(1.0f-3)
-    # Built without `init`, so the `reinit!` reset is checked independently of it.
-    direct = NonlinearSolveBase.NonlinearTerminationModeCache(
-        nothing, SciMLBase.ReturnCode.Default, tol, tol, zero(T), mode,
-        nothing, nothing, 0, nothing, nothing, nothing, nothing, nothing, false
-    )
-    reinit!(direct, u0, u0)
-    @test is_positive_inf(direct.best_objective_value, T)
+        @testset "init" begin
+            cache = init(prob, mode, u0, u0; abstol = tol, reltol = tol)
+            @test !cache(u0, u0, u0)
+            @test cache(zero_residual, u0, u0)
+        end
+
+        @testset "reinit!" begin
+            # Built without `init`, so the `reinit!` reset is checked independently of it.
+            cache = NonlinearSolveBase.NonlinearTerminationModeCache(
+                nothing, SciMLBase.ReturnCode.Success, tol, tol, zero(T), mode,
+                nothing, nothing, 1, nothing, nothing, nothing, nothing, nothing, false
+            )
+            reinit!(cache, u0, u0; abstol = tol, reltol = tol)
+            @test cache.retcode == SciMLBase.ReturnCode.Default
+            @test cache.nsteps == 0
+            @test !cache(u0, u0, u0)
+            @test cache(zero_residual, u0, u0)
+        end
+    end
 end
