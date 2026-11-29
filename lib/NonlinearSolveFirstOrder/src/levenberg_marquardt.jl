@@ -191,14 +191,15 @@ of specifying a trust region radius.
   - `b_uphill`: a factor that determines if a step is accepted or rejected. The standard
     choice in the Levenberg-Marquardt method is to accept all steps that decrease the cost
     and reject all steps that increase the cost. Although this is a natural and safe choice,
-    it is often not the most efficient. Therefore downhill moves are always accepted, but
-    uphill moves are only conditionally accepted. To decide whether an uphill move will be
-    accepted at each iteration ``i``, we compute
+    it is often not the most efficient. Finite downhill moves are always accepted. A finite
+    equal-cost step is accepted if it changes the iterate and the velocity alignment is
+    nonnegative, with no previous velocity or a zero velocity treated as neutral. To decide
+    whether an uphill move will be accepted at each iteration ``i``, we compute
     ``\\beta_i = \\cos(v_{\\text{new}}, v_{\\text{old}})``, which denotes the cosine angle
     between the proposed velocity ``v_{\\text{new}}`` and the velocity of the last accepted
-    step ``v_{\\text{old}}``. The idea is to accept uphill moves if the angle is small. To
-    specify, uphill moves are accepted if
-    ``(1-\\beta_i)^{b_{\\text{uphill}}} C_{i+1} < C_i``, where ``C_i`` is the cost at
+    step ``v_{\\text{old}}`` using the Euclidean norm, independent of the residual norm.
+    Finite uphill moves are accepted only if ``\\beta_i > 0``, ``b_{\\text{uphill}} > 0``,
+    and ``(1-\\beta_i)^{b_{\\text{uphill}}} C_{i+1} < C_i``, where ``C_i`` is the cost at
     iteration ``i``. Reasonable choices for `b_uphill` are `1.0` or `2.0`, with
     `b_uphill = 2.0` allowing higher uphill moves than `b_uphill = 1.0`. When
     `b_uphill = 0.0`, no uphill moves will be accepted. Defaults to `1.0`. See Section 4 of
@@ -218,7 +219,7 @@ function InternalAPI.init(
     @bb u_cache = similar(u)
     @bb fu_cache = similar(fu)
     return LevenbergMarquardtTrustRegionCache(
-        f, p, v, T(Inf), internalnorm, T(alg.β_uphill), false,
+        f, p, v, real(T(Inf)), internalnorm, real(T(alg.β_uphill)), false,
         u_cache, fu_cache, stats
     )
 end
@@ -251,8 +252,7 @@ function InternalAPI.solve!(
     )
     # This should be true if Geodesic Acceleration is being used
     v = hasfield(typeof(descent_stats), :v) ? descent_stats.v : δu
-    norm_v = cache.internalnorm(v)
-    β = dot(v, cache.v_cache) / (norm_v * cache.norm_v_old)
+    norm_v = LinearAlgebra.norm(v)
 
     @bb @. cache.u_cache = u + δu
     cache.fu_cache = Utils.evaluate_f!!(cache.f, cache.fu_cache, cache.u_cache, cache.p)
@@ -261,14 +261,26 @@ function InternalAPI.solve!(
     loss = cache.internalnorm(cache.fu_cache)
     loss_old = cache.internalnorm(fu)
 
-    # Capping the factor at 1 accepts every step that lowers the cost. With a factor of 1
-    # the strict comparison rejects a step that leaves the cost unchanged.
-    if min(1 - β, 1)^cache.β_uphill * loss < loss_old  # Accept Step
-        cache.last_step_accepted = true
+    cache.last_step_accepted = if !isfinite(loss)
+        false
+    elseif loss < loss_old
+        true
+    else
+        norm_v_old = cache.norm_v_old
+        β = if !isfinite(norm_v_old) || iszero(norm_v_old) || iszero(norm_v)
+            zero(norm_v)
+        else
+            clamp(real(dot(v, cache.v_cache)) / (norm_v * norm_v_old), -1, 1)
+        end
+        if loss == loss_old
+            β ≥ 0 && cache.u_cache != u
+        else
+            β > 0 && cache.β_uphill > 0 && (1 - β)^cache.β_uphill * loss < loss_old
+        end
+    end
+    if cache.last_step_accepted
         cache.norm_v_old = norm_v
         @bb copyto!(cache.v_cache, v)
-    else
-        cache.last_step_accepted = false
     end
 
     return cache.last_step_accepted, cache.u_cache, cache.fu_cache
