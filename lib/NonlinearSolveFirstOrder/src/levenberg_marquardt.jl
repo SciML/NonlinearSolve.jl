@@ -219,7 +219,7 @@ function InternalAPI.init(
     @bb u_cache = similar(u)
     @bb fu_cache = similar(fu)
     return LevenbergMarquardtTrustRegionCache(
-        f, p, v, real(T(Inf)), internalnorm, real(T(alg.β_uphill)), false,
+        f, p, v, real(zero(T)), internalnorm, real(T(alg.β_uphill)), false,
         u_cache, fu_cache, stats
     )
 end
@@ -229,7 +229,7 @@ end
     f
     p
     v_cache
-    norm_v_old
+    velocity_scale_old
     internalnorm
     β_uphill
     last_step_accepted::Bool
@@ -243,7 +243,7 @@ function InternalAPI.reinit!(
     )
     cache.p = p
     @bb copyto!(cache.v_cache, u0)
-    cache.norm_v_old = oftype(cache.norm_v_old, Inf)
+    cache.velocity_scale_old = zero(cache.velocity_scale_old)
     return cache.last_step_accepted = false
 end
 
@@ -252,7 +252,7 @@ function InternalAPI.solve!(
     )
     # This should be true if Geodesic Acceleration is being used
     v = hasfield(typeof(descent_stats), :v) ? descent_stats.v : δu
-    norm_v = LinearAlgebra.norm(v)
+    velocity_scale = LinearAlgebra.norm(v, Inf)
 
     @bb @. cache.u_cache = u + δu
     cache.fu_cache = Utils.evaluate_f!!(cache.f, cache.fu_cache, cache.u_cache, cache.p)
@@ -261,25 +261,23 @@ function InternalAPI.solve!(
     loss = cache.internalnorm(cache.fu_cache)
     loss_old = cache.internalnorm(fu)
 
-    cache.last_step_accepted = if !isfinite(loss)
+    cache.last_step_accepted = if !isfinite(loss) || !isfinite(velocity_scale)
         false
     elseif loss < loss_old
         true
     else
-        norm_v_old = cache.norm_v_old
-        β = if !isfinite(norm_v_old) || iszero(norm_v_old) || iszero(norm_v)
-            zero(norm_v)
+        velocity_scale_old = cache.velocity_scale_old
+        β = if iszero(velocity_scale_old) || iszero(velocity_scale)
+            zero(velocity_scale)
         else
-            norm_product = norm_v * norm_v_old
-            velocity_dot = real(dot(v, cache.v_cache))
-            cosine = if isfinite(norm_product) && !iszero(norm_product) &&
-                    isfinite(velocity_dot) && !iszero(velocity_dot)
-                velocity_dot / norm_product
-            else
-                # Normalize before multiplying to preserve alignment at extreme scales.
-                real(dot(v ./ norm_v, cache.v_cache ./ norm_v_old))
-            end
-            clamp(cosine, -1, 1)
+            # Scale first so the Euclidean lengths are representable before normalization.
+            v_unit = v ./ velocity_scale
+            v_old_unit = cache.v_cache ./ velocity_scale_old
+            norm_v = LinearAlgebra.norm(v_unit)
+            norm_v_old = LinearAlgebra.norm(v_old_unit)
+            @bb @. v_unit = v_unit / norm_v
+            @bb @. v_old_unit = v_old_unit / norm_v_old
+            clamp(real(dot(v_unit, v_old_unit)), -1, 1)
         end
         if loss == loss_old
             β ≥ 0 && cache.u_cache != u
@@ -288,7 +286,7 @@ function InternalAPI.solve!(
         end
     end
     if cache.last_step_accepted
-        cache.norm_v_old = norm_v
+        cache.velocity_scale_old = velocity_scale
         @bb copyto!(cache.v_cache, v)
     end
 

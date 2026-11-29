@@ -24,14 +24,14 @@ rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
         cache = init(prob, alg; abstol = 1.0e-12)
         tr = cache.trustregion_cache
         for _ in 1:50
-            cost, u, v_old, norm_v_old = norm(cache.fu), copy(cache.u), copy(tr.v_cache),
-                tr.norm_v_old
+            cost, u, v_old = norm(cache.fu), copy(cache.u), copy(tr.v_cache)
+            has_previous_velocity = !iszero(tr.velocity_scale_old)
             nf = cache.stats.nf
             step!(cache)
             cache.stats.nf == nf && continue
             trial = norm(tr.fu_cache)
             δu = tr.u_cache - u
-            β = dot(δu, v_old) / (norm(δu) * norm_v_old)
+            β = has_previous_velocity ? dot(δu, v_old) / (norm(δu) * norm(v_old)) : 0.0
             trial < cost && @test tr.last_step_accepted
             trial > cost && β ≤ 0 && @test !tr.last_step_accepted
         end
@@ -69,21 +69,22 @@ rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
         trial_cost = Ref(1.0)
         prob = NonlinearLeastSquaresProblem((u, p) -> [p[]], zeros(2), trial_cost)
         tr = init(prob, LevenbergMarquardt()).trustregion_cache
-        function accepts(cost, u, velocity)
+        function accepts(cost, u, velocity; trustregion = tr)
             trial_cost[] = cost
             accepted, _, _ = NonlinearSolveBase.InternalAPI.solve!(
-                tr, nothing, [1.0], u, velocity, nothing
+                trustregion, nothing, [1.0], u, velocity, nothing
             )
             return accepted
         end
 
-        @testset "Equal-cost steps at velocity scale $scale" for scale in (1.0e-200, 1.0e200)
+        @testset "Equal-cost steps at velocity scale $scale" for scale in
+            (nextfloat(0.0), 1.0e-200, 1.0e200, 1.6e308)
             NonlinearSolveBase.InternalAPI.reinit!(tr; u0 = prob.u0)
             velocity = fill(scale, 2)
             @test !accepts(1.0, prob.u0, zeros(2))
+            @test accepts(1.0, -velocity, velocity)
+            @test !accepts(1.0, prob.u0, -velocity)
             @test accepts(1.0, prob.u0, velocity)
-            @test !accepts(1.0, velocity, -velocity)
-            @test accepts(1.0, velocity, velocity)
         end
 
         NonlinearSolveBase.InternalAPI.reinit!(tr; u0 = prob.u0)
@@ -92,6 +93,19 @@ rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
         @test !accepts(1.5, velocity, -velocity)
         @test !accepts(2.5, velocity, [3.0, 4.0])
         @test accepts(1.5, velocity, [3.0, 4.0])
+
+        NonlinearSolveBase.InternalAPI.reinit!(tr; u0 = prob.u0)
+        subnormal_product_scale = 2.0^-537
+        velocity = [subnormal_product_scale, 0.0]
+        @test accepts(1.0, prob.u0, velocity)
+        @test !accepts(4.0, velocity, fill(subnormal_product_scale, 2))
+
+        tr_inf = init(
+            prob, LevenbergMarquardt(; b_uphill = 0.5); internalnorm = Base.Fix2(norm, Inf)
+        ).trustregion_cache
+        velocity = [1.0, 0.0]
+        @test accepts(1.0, prob.u0, velocity; trustregion = tr_inf)
+        @test !accepts(1.8, velocity, [3.0, 4.0]; trustregion = tr_inf)
     end
 
     @testset "Nonfinite trial residual $bad" for bad in (Inf, NaN)
