@@ -79,6 +79,53 @@ end
     end
 end
 
+@testset "Mixed-shape recovery filters nested doglegs" begin
+    prob = NonlinearProblem((u, p) -> [u - 0.75], 0.25; lb = 0.0, ub = 1.0)
+    dogleg = BoundedTrustRegion()
+    gauss_newton = BoundedGaussNewton()
+    direct_alg = solve(prob, gauss_newton).alg
+    dogleg_only = NonlinearSolvePolyAlgorithm((dogleg,))
+    excluded = NonlinearSolvePolyAlgorithm((gauss_newton, dogleg); start_index = 2)
+    nested = NonlinearSolvePolyAlgorithm((dogleg, gauss_newton); store_original = Val(true))
+    cases = (
+        drop_nested = (dogleg_only, gauss_newton),
+        drop_direct_and_nested = (dogleg, dogleg_only, gauss_newton),
+        skip_ineligible = (excluded, gauss_newton),
+        keep_nested = (nested, gauss_newton),
+    )
+    for (name, stages) in pairs(cases), cached in (false, true)
+        @testset "$name (cached = $cached)" begin
+            local_alg = NonlinearSolvePolyAlgorithm(stages; store_original = Val(true))
+            alg = SobolMultistart(local_alg; nstarts = 2, restoration = false)
+            sol = cached ? solve!(init(prob, alg)) : solve(prob, alg)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.u == 0.75
+            @test sol.resid == [0.0]
+            winner = sol.original.original
+            if name === :keep_nested
+                @test winner.alg isa NonlinearSolvePolyAlgorithm
+                winner = winner.original
+            end
+            @test winner.alg === direct_alg
+        end
+    end
+end
+
+@testset "Mixed-shape recovery filters nested restoration doglegs" begin
+    prob = NonlinearProblem((u, p) -> [u - 0.75], 0.0; lb = 0.0, ub = 1.0)
+    dogleg = BoundedTrustRegion()
+    local_alg = NonlinearSolvePolyAlgorithm((dogleg, BoundedGaussNewton(; gtol = 10.0)))
+    nested = NonlinearSolvePolyAlgorithm((dogleg,))
+    restoration_alg = NonlinearSolvePolyAlgorithm((nested, BoundedGaussNewton()))
+    alg = SobolMultistart(local_alg; nstarts = 1, restoration_alg)
+    for cached in (false, true)
+        sol = cached ? solve!(init(prob, alg)) : solve(prob, alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u == 0.75
+        @test sol.resid == [0.0]
+    end
+end
+
 @testset "One-sided bounds never accept infeasible restoration roots" begin
     residuals = (
         matching = ((u, p) -> u .- p, [0.5]),

@@ -161,11 +161,12 @@ end
 _multistart_bounded_dogleg(alg) = alg isa GeneralizedFirstOrderAlgorithm &&
     alg.trustregion isa BoundedTrustRegionScheme
 
-_multistart_compatible_stages(alg) = nothing
+_multistart_compatible_stages(alg) = _multistart_bounded_dogleg(alg) ? nothing : alg
 function _multistart_compatible_stages(alg::NonlinearSolvePolyAlgorithm)
     eligible = alg.algs[alg.start_index:end]
-    any(_multistart_bounded_dogleg, eligible) || return nothing
-    stages = filter(stage -> !_multistart_bounded_dogleg(stage), eligible)
+    compatible = map(_multistart_compatible_stages, eligible)
+    compatible === eligible && return alg
+    stages = filter(!isnothing, compatible)
     isempty(stages) && return nothing
     return NonlinearSolvePolyAlgorithm(stages; alg.store_original)
 end
@@ -174,13 +175,11 @@ end
 # is now known. Stages before `start_index` remain excluded in the filtered ladder.
 function _multistart_shape_fallback(alg::SobolMultistart, prob)
     local_alg = _multistart_compatible_stages(alg.alg)
-    local_alg === nothing && return nothing, true
+    (local_alg === nothing || local_alg === alg.alg) && return nothing, true
     mixed = _multistart_mixed_shapes(prob)
     mixed === missing && return nothing, false
     mixed || return nothing, true
-    restoration = something(
-        _multistart_compatible_stages(alg.restoration_alg), alg.restoration_alg
-    )
+    restoration = _multistart_compatible_stages(alg.restoration_alg)
     return (local_alg, restoration), true
 end
 
@@ -252,7 +251,7 @@ function SciMLBase.__solve(
         end
         sol.stats !== nothing && (stats = Base.merge(stats, sol.stats))
 
-        if alg.restoration && sol.retcode === ReturnCode.Stalled &&
+        if alg.restoration && restoration_alg !== nothing && sol.retcode === ReturnCode.Stalled &&
                 sol.resid !== nothing && !iszero(internalnorm(sol.resid))
             probe = _multistart_restoration(
                 prob, sol.u, restoration_alg, args...; sub_kwargs...
