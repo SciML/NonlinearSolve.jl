@@ -2,7 +2,14 @@ using LinearAlgebra, NonlinearSolve, PETSc, Test
 
 @testset "PETScSNES return code follows SNES converged reason" begin
     f(u, p) = [u[1]^2 - 2.0]
-    petsclib = PETSc.petsclibs[findfirst(x -> x isa PETSc.PetscLibType{Float64}, PETSc.petsclibs)]
+    @static if VERSION >= v"1.11"
+        for name in (
+                :converged_reason, :SNESConvergedReason, :SNES_CONVERGED_FNORM_RELATIVE,
+                :SNES_DIVERGED_MAX_IT, :SNES_DIVERGED_FUNCTION_COUNT,
+            )
+            @test Base.ispublic(PETSc, name)
+        end
+    end
 
     # Issue #1318 MWE: SNES stops with CONVERGED_FNORM_RELATIVE at a residual
     # above abstol (snes_rtol is relative to the initial residual); the wrapper
@@ -12,8 +19,7 @@ using LinearAlgebra, NonlinearSolve, PETSc, Test
     reltol = 1.0e-8
     sol = solve(NonlinearProblem(f, u0), PETScSNES(); abstol, reltol)
     @test sol.retcode == ReturnCode.Success
-    @test PETSc.LibPETSc.SNESGetConvergedReason(petsclib, sol.original) ==
-        PETSc.LibPETSc.SNES_CONVERGED_FNORM_RELATIVE
+    @test PETSc.converged_reason(sol.original) == PETSc.SNES_CONVERGED_FNORM_RELATIVE
     @test abstol < norm(sol.resid) <= reltol * norm(f(u0, nothing))
     @test isapprox(sol.u[1], sqrt(2); rtol = 1.0e-3)
 
@@ -28,8 +34,7 @@ using LinearAlgebra, NonlinearSolve, PETSc, Test
         abstol = 1.0e-8, reltol = 1.0e-8, maxiters = 1
     )
     @test sol.retcode == ReturnCode.MaxIters
-    @test PETSc.LibPETSc.SNESGetConvergedReason(petsclib, sol.original) ==
-        PETSc.LibPETSc.SNES_DIVERGED_MAX_IT
+    @test PETSc.converged_reason(sol.original) == PETSc.SNES_DIVERGED_MAX_IT
 
     # Exhausting the function-evaluation budget maps
     # SNES_DIVERGED_FUNCTION_COUNT to MaxIters.
@@ -38,8 +43,7 @@ using LinearAlgebra, NonlinearSolve, PETSc, Test
         abstol = 1.0e-8, reltol = 1.0e-8
     )
     @test sol.retcode == ReturnCode.MaxIters
-    @test PETSc.LibPETSc.SNESGetConvergedReason(petsclib, sol.original) ==
-        PETSc.LibPETSc.SNES_DIVERGED_FUNCTION_COUNT
+    @test PETSc.converged_reason(sol.original) == PETSc.SNES_DIVERGED_FUNCTION_COUNT
 
     # A full Newton step from u0 = 0.5 grows the residual 1.75x, tripping the
     # divergence tolerance: SNES_DIVERGED_DTOL maps to ConvergenceFailure.

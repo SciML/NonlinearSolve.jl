@@ -162,11 +162,11 @@ function SciMLBase.__solve(
 
     # SNES reports a positive reason when it converged, a negative reason when it
     # diverged, and SNES_CONVERGED_ITERATING (0) if it never finished iterating.
-    reason = PETSc.LibPETSc.SNESGetConvergedReason(petsclib, snes)
+    reason = PETSc.converged_reason(snes)
     retcode = if Int(reason) > 0
         ReturnCode.Success
-    elseif reason == PETSc.LibPETSc.SNES_DIVERGED_MAX_IT ||
-            reason == PETSc.LibPETSc.SNES_DIVERGED_FUNCTION_COUNT
+    elseif reason == PETSc.SNES_DIVERGED_MAX_IT ||
+            reason == PETSc.SNES_DIVERGED_FUNCTION_COUNT
         ReturnCode.MaxIters
     else
         ReturnCode.ConvergenceFailure
