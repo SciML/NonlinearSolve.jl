@@ -118,11 +118,11 @@ needed. `KrylovJL_LSMR()` solves the rectangular least-squares models; linear so
 requiring square systems use normal equations. A successful minimum-norm linear solve
 does not by itself ensure fast nonlinear convergence.
 
-When selecting `BoundedTrustRegion()` or `FastShortcutBoundedPolyalg()` explicitly for a
-scalar state with an array residual, or an array state with a scalar residual, use
-`BoundedGaussNewton()` instead. The generalized dogleg stage requires matching
-scalar/array categories. The same applies to the default when a `postcondition` is
-supplied, since it then keeps only `BoundedTrustRegion()`.
+For a mixed-shape problem without a `postcondition`, use the bounded default or select
+`BoundedGaussNewton()` explicitly. Explicit `BoundedTrustRegion()` and
+`FastShortcutBoundedPolyalg()` require the state and residual to be both scalars or both
+arrays. To use a `postcondition` with the bounded default, use matching state and
+residual categories so that `BoundedTrustRegion()` can apply the corrector.
 
 Analytic Jacobians and AD backends follow the usual solver interface. Native finite
 differences stay inside finite bounds and do not perturb fixed coordinates.

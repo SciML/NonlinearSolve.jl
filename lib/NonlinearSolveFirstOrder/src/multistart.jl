@@ -18,10 +18,10 @@ ordinary `solve`/`init` path, so `linsolve`, `concrete_jac`, sparse
 `jac_prototype`, JVP/VJP callbacks, AD backends, and keyword arguments such as
 `abstol`, `reltol`, and `maxiters` apply to each sub-solve exactly as they
 would to a direct `solve(prob, alg; kwargs...)` call. If a start throws for an
-out-of-place problem whose state and residual are not both scalars or both arrays, and
-`alg` is a polyalgorithm whose stages from `start_index` on include native bounded
-methods such as [`BoundedGaussNewton`](@ref), all starts are rerun with only those
-stages.
+out-of-place problem whose state and residual are not both scalars or both arrays,
+bounded trust-region stages are removed from the eligible stages of a polyalgorithm
+and the failed start is retried with the remaining stages. Results from earlier
+starts and compatible stages, including nested polyalgorithms, are retained.
 
 ### Arguments
 
@@ -156,37 +156,38 @@ function _multistart_restoration(prob, u_stalled, alg, args...; kwargs...)
     end
 end
 
-# `BoundedTrustRegion` uses the generalized Jacobian and descent caches, which need the
-# state and the residual to be both scalars or both arrays. The native bounded stages
-# vectorize both, so a start that throws on a mixed-shape problem is rerun with them.
-_multistart_native_stages(alg) = nothing
-function _multistart_native_stages(alg::NonlinearSolvePolyAlgorithm)
+# The bounded dogleg uses generalized Jacobian and descent caches, which need the
+# state and the residual to be both scalars or both arrays.
+_multistart_bounded_dogleg(alg) = alg isa GeneralizedFirstOrderAlgorithm &&
+    alg.trustregion isa BoundedTrustRegionScheme
+
+_multistart_compatible_stages(alg) = nothing
+function _multistart_compatible_stages(alg::NonlinearSolvePolyAlgorithm)
     eligible = alg.algs[alg.start_index:end]
-    stages = filter(stage -> stage isa NativeBoundedAlgorithm, eligible)
-    (isempty(stages) || length(stages) == length(eligible)) && return nothing
+    any(_multistart_bounded_dogleg, eligible) || return nothing
+    stages = filter(stage -> !_multistart_bounded_dogleg(stage), eligible)
+    isempty(stages) && return nothing
     return NonlinearSolvePolyAlgorithm(stages; alg.store_original)
 end
 
-# Returns the multistart to rerun with only the native stages, and whether the residual
-# shape is now known. Every start of a mixed-shape problem throws in the trust-region
-# stage, so rerunning all starts with the native stages loses no successful result.
+# Returns compatible local and restoration algorithms, and whether the residual shape
+# is now known. Stages before `start_index` remain excluded in the filtered ladder.
 function _multistart_shape_fallback(alg::SobolMultistart, prob)
-    native = _multistart_native_stages(alg.alg)
-    native === nothing && return nothing, true
+    local_alg = _multistart_compatible_stages(alg.alg)
+    local_alg === nothing && return nothing, true
     mixed = _multistart_mixed_shapes(prob)
     mixed === missing && return nothing, false
     mixed || return nothing, true
-    restoration = something(_multistart_native_stages(alg.restoration_alg), alg.restoration_alg)
-    fallback = SobolMultistart(
-        native, restoration, alg.nstarts, alg.search_scale, alg.early_exit, alg.restoration
+    restoration = something(
+        _multistart_compatible_stages(alg.restoration_alg), alg.restoration_alg
     )
-    return fallback, true
+    return (local_alg, restoration), true
 end
 
 function _multistart_mixed_shapes(prob)
     SciMLBase.isinplace(prob) && return false
     fu = try
-        Utils.evaluate_f(prob, prob.u0)
+        prob.f(prob.u0, prob.p)
     catch err
         _multistart_fatal(err) && rethrow()
         return missing
@@ -226,24 +227,27 @@ function SciMLBase.__solve(
     first_error = nothing
     warned = false
     shapes_checked = false
+    local_alg = alg.alg
+    restoration_alg = alg.restoration_alg
+    start_idx = 1
 
-    for x in starts
+    while start_idx <= length(starts)
+        x = starts[start_idx]
         sub_prob = SciMLBase.remake(prob; u0 = _box_state(prob.u0, x))
         sol = try
-            SciMLBase.__solve(sub_prob, alg.alg, args...; sub_kwargs...)
+            SciMLBase.__solve(sub_prob, local_alg, args...; sub_kwargs...)
         catch err
             _multistart_fatal(err) && rethrow()
             first_error === nothing && (first_error = err)
             if !shapes_checked
                 fallback, shapes_checked = _multistart_shape_fallback(alg, sub_prob)
                 if fallback !== nothing
-                    native_sol = SciMLBase.__solve(prob, fallback, args...; sub_kwargs...)
-                    return SciMLBase.build_solution(
-                        prob, alg, native_sol.u, native_sol.resid;
-                        native_sol.retcode, native_sol.original, native_sol.stats
-                    )
+                    local_alg, restoration_alg = fallback
+                    first_error = nothing
+                    continue
                 end
             end
+            start_idx += 1
             continue
         end
         sol.stats !== nothing && (stats = Base.merge(stats, sol.stats))
@@ -251,7 +255,7 @@ function SciMLBase.__solve(
         if alg.restoration && sol.retcode === ReturnCode.Stalled &&
                 sol.resid !== nothing && !iszero(internalnorm(sol.resid))
             probe = _multistart_restoration(
-                prob, sol.u, alg.restoration_alg, args...; sub_kwargs...
+                prob, sol.u, restoration_alg, args...; sub_kwargs...
             )
             if probe !== nothing
                 probe.stats !== nothing && (stats = Base.merge(stats, probe.stats))
@@ -277,6 +281,7 @@ function SciMLBase.__solve(
         if resid_norm < best_norm
             best, best_norm = sol, resid_norm
         end
+        start_idx += 1
     end
 
     if best === nothing

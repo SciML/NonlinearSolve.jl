@@ -53,6 +53,26 @@ end
     @test first.retcode === second.retcode
 end
 
+@testset "SobolMultistart mixed-shape fallback keeps earlier roots" begin
+    f(u, p) = [(u - 0.5)^2 - 0.0625]
+    prob = NonlinearProblem(NonlinearFunction{false}(f), 0.2; lb = 0.0, ub = 1.0)
+    stages = (
+        NonlinearSolvePolyAlgorithm((BoundedGaussNewton(),)),
+        BoundedTrustRegion(),
+        BoundedGaussNewton(; gtol = 10.0),
+    )
+    for nstarts in (1, 2), cached in (false, true)
+        alg = SobolMultistart(
+            NonlinearSolvePolyAlgorithm(stages);
+            nstarts, early_exit = false, restoration = false
+        )
+        sol = cached ? solve!(init(prob, alg)) : solve(prob, alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ 0.25
+        @test norm(sol.resid) < sqrt(eps(Float64))
+    end
+end
+
 @testset "SobolMultistart restoration accepts an in-box root" begin
     # The merit landscape has a constrained stationary point at (2, 0) on the
     # lower bound; the unbounded probe from it reaches the only root, which

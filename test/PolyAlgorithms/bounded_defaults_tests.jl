@@ -49,6 +49,36 @@ end
     end
 end
 
+@testset "Mixed-shape defaults recover from a domain error" begin
+    prob = NonlinearLeastSquaresProblem(
+        (u, p) -> [sqrt(u - 0.25) - 0.5, 1.0], 0.0; lb = 0.0, ub = 1.0
+    )
+    for cached in (false, true)
+        sol = cached ? solve!(init(prob)) : solve(prob)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ 0.5
+    end
+end
+
+@testset "Mixed-shape recovery preserves compatible nested stages" begin
+    f(u, p) = [u - 0.75]
+    jac(u, p) = u < 0.25 ? throw(DomainError(u)) : reshape([1.0], 1, 1)
+    prob = NonlinearProblem(NonlinearFunction{false}(f; jac), 0.0; lb = 0.0, ub = 1.0)
+    preferred = NonlinearSolvePolyAlgorithm((BoundedGaussNewton(),))
+    slow = BoundedGaussNewton(;
+        globalization = :trustregion, initial_trust_radius = 0.01, max_trust_radius = 0.01
+    )
+    alg = SobolMultistart(
+        NonlinearSolvePolyAlgorithm((preferred, slow)); nstarts = 2, restoration = false
+    )
+    for cached in (false, true)
+        sol = cached ? solve!(init(prob, alg; maxiters = 1)) : solve(prob, alg; maxiters = 1)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u == 0.75
+        @test sol.resid == [0.0]
+    end
+end
+
 @testset "One-sided bounds never accept infeasible restoration roots" begin
     residuals = (
         matching = ((u, p) -> u .- p, [0.5]),
@@ -272,6 +302,7 @@ end
         @test !SciMLBase.successful_retcode(
             solve(prob, local_alg; postcondition = H, maxiters = 1)
         )
+        @test_throws ErrorException init(prob, BoundedGaussNewton(); postcondition = H)
     end
 end
 
