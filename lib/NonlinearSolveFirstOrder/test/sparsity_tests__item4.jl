@@ -43,8 +43,11 @@ end
     @test cache.stats.njacs > njacs
     @test maximum(allocs) < 1000
 
-    sol = solve(prob, alg; maxiters = 100)
-    @test norm(sol.resid) < 1.0e-8
+    sol = solve(prob, alg; maxiters = 100, abstol = 1.0e-8)
+    @test SciMLBase.successful_retcode(sol)
+    r = similar(prob.u0)
+    bratu!(r, sol.u, prob.p)
+    @test norm(r) < 1.0e-8
 end
 
 @testset "TrustRegion sparse reinit! with new p (linsolve = $(linsolve))" for linsolve in (
@@ -54,13 +57,22 @@ end
     alg = TrustRegion(; linsolve)
     p₂ = (; prob.p..., λ = 3.0)
 
-    cache = init(prob, alg; maxiters = 100)
-    solve!(cache)
+    cache = init(prob, alg; maxiters = 100, abstol = 1.0e-8)
+    initial = solve!(cache)
+    @test SciMLBase.successful_retcode(initial)
+    r = similar(prob.u0)
+    bratu!(r, initial.u, prob.p)
+    @test norm(r) < 1.0e-8
+
     reinit!(cache, prob.u0; p = p₂)
     sol₂ = solve!(cache)
-    fresh = solve(remake(prob; p = p₂), alg; maxiters = 100)
+    fresh = solve(remake(prob; p = p₂), alg; maxiters = 100, abstol = 1.0e-8)
 
-    @test norm(sol₂.resid) < 1.0e-8
+    for sol in (sol₂, fresh)
+        @test SciMLBase.successful_retcode(sol)
+        bratu!(r, sol.u, p₂)
+        @test norm(r) < 1.0e-8
+    end
     @test sol₂.retcode == fresh.retcode
     @test sol₂.u == fresh.u
     @test cache.jac_cache.J isa SparseMatrixCSC

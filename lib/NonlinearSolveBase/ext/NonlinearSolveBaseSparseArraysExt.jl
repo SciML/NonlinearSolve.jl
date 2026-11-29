@@ -132,6 +132,9 @@ function NonlinearSolveBase.normal_form_jacobian!!(
         JᵀJ::SparseMatrixCSC{Tv, Ti}, J::SparseMatrixCSC{Tv, Ti},
         workspace::SparseNormalFormWorkspace{Tv, Ti}
     ) where {Tv, Ti}
+    if nonzeros(JᵀJ) === nonzeros(J)
+        throw(ArgumentError("The destination must not share storage with `J`."))
+    end
     n = size(J, 2)
     if size(JᵀJ) == (n, n) && size(workspace.Jᵀ) == (n, size(J, 1))
         transpose!(workspace.Jᵀ, J)

@@ -20,6 +20,14 @@ using LinearAlgebra, SparseArrays, SparseMatrixColorings, StableRNGs
     end
 end
 
+@testset "normal_form_jacobian!! rejects an aliased destination" begin
+    J = sparse([2.0 0.0; 1.0 3.0])
+    original = copy(J)
+    ws = NonlinearSolveBase.normal_form_workspace(J)
+    @test_throws ArgumentError NonlinearSolveBase.normal_form_jacobian!!(J, J, ws)
+    @test J == original
+end
+
 function bratu!(r, u, p)
     n = length(u)
     r[1] = (-2u[1] + u[2]) * p.invh2 + p.λ * exp(u[1])

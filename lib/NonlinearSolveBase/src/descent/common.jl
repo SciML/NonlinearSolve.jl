@@ -99,9 +99,11 @@ normal_form_workspace(::Any) = nothing
     normal_form_jacobian!!(JᵀJ, J, workspace)
 
 Return `transpose(J) * J`, writing it into `JᵀJ` when `JᵀJ` is mutable, and returning a
-new array otherwise. `workspace` is the result of [`normal_form_workspace`](@ref) on a
-Jacobian of the same type as `J`. Callers must use the returned value: a specialized method
-falls back to the allocating product when `J`'s sparsity pattern no longer matches `JᵀJ`.
+new array otherwise. The destination must not share storage with `J`.
+
+`workspace` is the result of [`normal_form_workspace`](@ref) on a Jacobian of the same
+type as `J`. Callers must use the returned value: a specialized method falls back to the
+allocating product when `J`'s sparsity pattern no longer matches `JᵀJ`.
 """
 function normal_form_jacobian!!(JᵀJ, J, ::Any)
     @bb JᵀJ = transpose(J) × J
