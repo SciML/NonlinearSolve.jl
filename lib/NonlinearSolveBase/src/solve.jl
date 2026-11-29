@@ -531,6 +531,13 @@ end
     retcode::ReturnCode.T
 end
 
+function CommonSolve.step!(cache::NonlinearSolveNoInitCache, args...; kwargs...)
+    algname = nameof(typeof(cache.alg))
+    throw(ArgumentError(
+        "`$algname` does not support `step!`. Use an algorithm that supports stepping, or call `solve!` to solve to completion."
+    ))
+end
+
 function get_abstol(cache::NonlinearSolveNoInitCache)
     get(cache.kwargs, :abstol, get_tolerance(nothing, eltype(cache.prob.u0)))
 end

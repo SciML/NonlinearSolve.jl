@@ -14,8 +14,10 @@ nlcache = NLS.init(probB, NLS.NewtonRaphson())
 ```
 
 `init` takes the same keyword arguments as [`solve`](@ref solver_options), but it returns a
-cache object that satisfies `typeof(nlcache) <: AbstractNonlinearSolveCache` and can be used
-to iterate the solver.
+cache object that satisfies `typeof(nlcache) <: AbstractNonlinearSolveCache`. Algorithms
+such as `SimpleNewtonRaphson` return a solve-only cache that supports `solve!` and
+`reinit!`. Calling `step!` on that cache raises an `ArgumentError` that names the
+algorithm. Algorithms with a stepping cache can be advanced one iteration at a time.
 
 The iterator interface supports:
 
