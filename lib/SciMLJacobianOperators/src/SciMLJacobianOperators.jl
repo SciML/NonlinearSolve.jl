@@ -14,13 +14,58 @@ const DI = DifferentiationInterface
 const True = Val(true)
 const False = Val(false)
 
+# Krylov workspaces are dense `Vector`s even when `u`/`fu` are static arrays. Enzyme
+# reverse (and DI's Enzyme extension) compile the pullback/pushforward against the primal
+# container type, so a `Vector` seed into an `SVector` thunk TypeErrors. Only Enzyme
+# needs that container match; ForwardDiff/Zygote/etc. keep a reshape so they can
+# promote seed eltypes (Float32 state + Float64/Dual seeds).
+_is_enzyme_ad(::Nothing) = false
+_is_enzyme_ad(ad::AutoSparse) = _is_enzyme_ad(ADTypes.dense_ad(ad))
+_is_enzyme_ad(ad) = ad isa ADTypes.AutoEnzyme
+
+function _shaped_like(template, values)
+    return reshape(values, size(template))
+end
+function _shaped_like(template, values, autodiff)
+    shaped = reshape(values, size(template))
+    _is_enzyme_ad(autodiff) || return shaped
+    shaped isa typeof(template) && return shaped
+    return _coerce_container_like(template, shaped)
+end
+
+# Enzyme: match the primal *container*, never the primal *eltype*. A missing
+# `convert` (e.g. ArrayPartition) or an eltype mismatch keeps `shaped`.
+function _coerce_container_like(template, shaped)
+    ET = eltype(shaped)
+    if ArrayInterface.ismutable(template)
+        out = similar(template, ET)
+        copyto!(out, shaped)
+        return out
+    end
+    T = typeof(template)
+    eltype(T) === ET || return shaped
+    return applicable(convert, T, shaped) ? convert(T, shaped) : shaped
+end
+
+# Enzyme `Duplicated` needs an output tangent with the primal container. Other
+# backends write into the reshaped caller buffer. Never narrow the buffer eltype.
+function _output_tangent_buffer(template, buffer, autodiff)
+    shaped = reshape(buffer, size(template))
+    _is_enzyme_ad(autodiff) || return shaped, false
+    shaped isa typeof(template) && return shaped, false
+    if ArrayInterface.ismutable(template)
+        return similar(template, eltype(buffer)), true
+    end
+    return shaped, false
+end
+
 abstract type AbstractJacobianOperator{T} <: AbstractSciMLOperator{T} end
 
 ArrayInterface.can_setindex(::AbstractJacobianOperator) = false
 function ArrayInterface.restructure(
         y::AbstractJacobianOperator, x::AbstractJacobianOperator
-)
-    @assert size(y)==size(x) "cannot restructure operators. ensure their sizes match."
+    )
+    @assert size(y) == size(x) "cannot restructure operators. ensure their sizes match."
     return x
 end
 
@@ -40,8 +85,10 @@ A Jacobian Operator Provides both JVP and VJP without materializing either (if p
 ### Constructor
 
 ```julia
-JacobianOperator(prob::AbstractNonlinearProblem, fu, u; jvp_autodiff = nothing,
-    vjp_autodiff = nothing, skip_vjp::Val = Val(false), skip_jvp::Val = Val(false))
+JacobianOperator(
+    prob::AbstractNonlinearProblem, fu, u; jvp_autodiff = nothing,
+    vjp_autodiff = nothing, skip_vjp::Val = Val(false), skip_jvp::Val = Val(false)
+)
 ```
 
 By default, the `JacobianOperator` will compute `JVP`. Use `Base.adjoint` or
@@ -108,12 +155,15 @@ for op in (:adjoint, :transpose)
     @eval function Base.$(op)(operator::JacobianOperator{iip, T}) where {iip, T}
         return JacobianOperator{iip, T}(
             flip_mode(operator.mode), operator.jvp_op, operator.vjp_op,
-            reverse(operator.size), operator.input_cache, operator.output_cache)
+            reverse(operator.size), operator.input_cache, operator.output_cache
+        )
     end
 end
 
-function JacobianOperator(prob::AbstractNonlinearProblem, fu, u; jvp_autodiff = nothing,
-        vjp_autodiff = nothing, skip_vjp::Val = False, skip_jvp::Val = False)
+function JacobianOperator(
+        prob::AbstractNonlinearProblem, fu, u; jvp_autodiff = nothing,
+        vjp_autodiff = nothing, skip_vjp::Val = False, skip_jvp::Val = False
+    )
     @assert !(skip_vjp === True && skip_jvp === True) "Cannot skip both vjp and jvp \
                                                        construction."
     f = prob.f
@@ -126,11 +176,17 @@ function JacobianOperator(prob::AbstractNonlinearProblem, fu, u; jvp_autodiff = 
     jvp_autodiff = get_dense_ad(jvp_autodiff)
     jvp_op = prepare_jvp(skip_jvp, prob, f, u, fu; autodiff = jvp_autodiff)
 
-    output_cache = fu isa Number ? T(fu) : similar(fu, T)
-    input_cache = u isa Number ? T(u) : similar(u, T)
+    if iip
+        output_cache = fu isa Number ? T(fu) : similar(fu, T)
+        input_cache = u isa Number ? T(u) : similar(u, T)
+    else
+        output_cache = fu isa Number ? T(fu) : one(T) * copy(fu)
+        input_cache = u isa Number ? T(u) : one(T) * copy(u)
+    end
 
     return JacobianOperator{iip, T}(
-        JVP(), jvp_op, vjp_op, (length(fu), length(u)), output_cache, input_cache)
+        JVP(), jvp_op, vjp_op, (length(fu), length(u)), output_cache, input_cache
+    )
 end
 
 function (op::JacobianOperator)(v, u, p)
@@ -199,7 +255,7 @@ Wrapper over a [`JacobianOperator`](@ref) which stores the input `u` and `p` and
 `mul!` and `*` for computing VJPs and JVPs.
 """
 @concrete struct StatefulJacobianOperator{M <: AbstractMode, T} <:
-                 AbstractJacobianOperator{T}
+    AbstractJacobianOperator{T}
     mode::M
     jac_op <: JacobianOperator
     u
@@ -207,8 +263,10 @@ Wrapper over a [`JacobianOperator`](@ref) which stores the input `u` and `p` and
 
     function StatefulJacobianOperator(jac_op::JacobianOperator, u, p)
         return new{
-            typeof(jac_op.mode), eltype(jac_op), typeof(jac_op), typeof(u), typeof(p)}(
-            jac_op.mode, jac_op, u, p)
+            typeof(jac_op.mode), eltype(jac_op), typeof(jac_op), typeof(u), typeof(p),
+        }(
+            jac_op.mode, jac_op, u, p
+        )
     end
 end
 
@@ -225,7 +283,8 @@ Base.:*(J::StatefulJacobianOperator, v::AbstractArray) = J.jac_op(v, J.u, J.p)
 Base.:*(J::StatefulJacobianOperator, v::Number) = J.jac_op(v, J.u, J.p)
 
 function LinearAlgebra.mul!(
-        Jv::AbstractArray, J::StatefulJacobianOperator, v::AbstractArray)
+        Jv::AbstractArray, J::StatefulJacobianOperator, v::AbstractArray
+    )
     J.jac_op(Jv, v, J.u, J.p)
     return Jv
 end
@@ -238,7 +297,7 @@ corresponding to `JᵀJ` where `J` is the Jacobian Operator. This is not meant t
 constructed, rather it is constructed with `*` on two [`StatefulJacobianOperator`](@ref)s.
 """
 @concrete mutable struct StatefulJacobianNormalFormOperator{T} <:
-                         AbstractJacobianOperator{T}
+    AbstractJacobianOperator{T}
     vjp_operator <: StatefulJacobianOperator{VJP}
     jvp_operator <: StatefulJacobianOperator{JVP}
     cache
@@ -254,8 +313,10 @@ function Base.:*(J1::StatefulJacobianOperator{VJP}, J2::StatefulJacobianOperator
     return StatefulJacobianNormalFormOperator{T}(J1, J2, cache)
 end
 
-function LinearAlgebra.mul!(C::StatefulJacobianNormalFormOperator,
-        A::StatefulJacobianOperator{VJP}, B::StatefulJacobianOperator{JVP})
+function LinearAlgebra.mul!(
+        C::StatefulJacobianNormalFormOperator,
+        A::StatefulJacobianOperator{VJP}, B::StatefulJacobianOperator{JVP}
+    )
     C.vjp_operator = A
     C.jvp_operator = B
     return C
@@ -269,7 +330,8 @@ function Base.:*(JᵀJ::StatefulJacobianNormalFormOperator, x::Number)
 end
 
 function LinearAlgebra.mul!(
-        JᵀJx::AbstractArray, JᵀJ::StatefulJacobianNormalFormOperator, x::AbstractArray)
+        JᵀJx::AbstractArray, JᵀJ::StatefulJacobianNormalFormOperator, x::AbstractArray
+    )
     LinearAlgebra.mul!(JᵀJ.cache, JᵀJ.jvp_operator, x)
     LinearAlgebra.mul!(JᵀJx, JᵀJ.vjp_operator, JᵀJ.cache)
     return JᵀJx
@@ -278,20 +340,25 @@ end
 # Helper Functions
 prepare_vjp(::Val{true}, args...; kwargs...) = nothing
 
-function prepare_vjp(::Val{false}, prob::AbstractNonlinearProblem,
-        f::AbstractNonlinearFunction, u::Number, fu::Number; autodiff = nothing)
+function prepare_vjp(
+        ::Val{false}, prob::AbstractNonlinearProblem,
+        f::AbstractNonlinearFunction, u::Number, fu::Number; autodiff = nothing
+    )
     return prepare_scalar_op(Val(false), prob, f, u, fu; autodiff)
 end
 
-function prepare_vjp(::Val{false}, prob::AbstractNonlinearProblem,
-        f::AbstractNonlinearFunction, u, fu; autodiff = nothing)
+function prepare_vjp(
+        ::Val{false}, prob::AbstractNonlinearProblem,
+        f::AbstractNonlinearFunction, u, fu; autodiff = nothing
+    )
     SciMLBase.has_vjp(f) && return f.vjp
 
     if autodiff === nothing && SciMLBase.has_jac(f)
         if SciMLBase.isinplace(f)
             jac_cache = similar(u, eltype(fu), length(fu), length(u))
             return @closure (
-                vJ, v, u, p) -> begin
+                vJ, v, u, p,
+            ) -> begin
                 f.jac(jac_cache, u, p)
                 LinearAlgebra.mul!(vec(vJ), jac_cache', vec(v))
                 return
@@ -302,94 +369,127 @@ function prepare_vjp(::Val{false}, prob::AbstractNonlinearProblem,
         end
     end
 
-    @assert autodiff!==nothing "`vjp_autodiff` must be provided if `f` doesn't have \
+    @assert autodiff !== nothing "`vjp_autodiff` must be provided if `f` doesn't have \
                                 analytic `vjp` or `jac`."
     if SciMLBase.isinplace(f)
         @assert DI.check_inplace(autodiff) "Backend: $(autodiff) doesn't support in-place \
                                             problems."
         fu_cache = copy(fu)
         di_extras = DI.prepare_pullback(
-            f, fu_cache, autodiff, u, (fu,), Constant(prob.p), strict = Val(false))
-        return @closure (vJ,
+            f, fu_cache, autodiff, u, (fu,), Constant(prob.p), strict = Val(false)
+        )
+        return @closure (
+            vJ,
             v,
             u,
-            p) -> begin
-            DI.pullback!(f, fu_cache, (reshape(vJ, size(u)),), di_extras, autodiff,
-                u, (reshape(v, size(fu_cache)),), Constant(p))
+            p,
+        ) -> begin
+            dx, copy_back = _output_tangent_buffer(u, vJ, autodiff)
+            DI.pullback!(
+                f, fu_cache, (dx,), di_extras, autodiff,
+                u, (_shaped_like(fu_cache, v, autodiff),), Constant(p)
+            )
+            copy_back && copyto!(vJ, dx)
             return
         end
     else
         di_extras = DI.prepare_pullback(
-            f, autodiff, u, (fu,), Constant(prob.p), strict = Val(false))
-        return @closure (v,
+            f, autodiff, u, (fu,), Constant(prob.p), strict = Val(false)
+        )
+        return @closure (
+            v,
             u,
-            p) -> begin
-            return only(DI.pullback(
-                f, di_extras, autodiff, u, (reshape(v, size(fu)),), Constant(p)))
+            p,
+        ) -> begin
+            return only(
+                DI.pullback(
+                    f, di_extras, autodiff, u, (_shaped_like(fu, v, autodiff),), Constant(p)
+                )
+            )
         end
     end
 end
 
 prepare_jvp(skip::Val{true}, args...; kwargs...) = nothing
 
-function prepare_jvp(::Val{false}, prob::AbstractNonlinearProblem,
-        f::AbstractNonlinearFunction, u::Number, fu::Number; autodiff = nothing)
+function prepare_jvp(
+        ::Val{false}, prob::AbstractNonlinearProblem,
+        f::AbstractNonlinearFunction, u::Number, fu::Number; autodiff = nothing
+    )
     return prepare_scalar_op(Val(false), prob, f, u, fu; autodiff)
 end
 
-function prepare_jvp(::Val{false}, prob::AbstractNonlinearProblem,
-        f::AbstractNonlinearFunction, u, fu; autodiff = nothing)
+function prepare_jvp(
+        ::Val{false}, prob::AbstractNonlinearProblem,
+        f::AbstractNonlinearFunction, u, fu; autodiff = nothing
+    )
     SciMLBase.has_jvp(f) && return f.jvp
 
     if autodiff === nothing && SciMLBase.has_jac(f)
         if SciMLBase.isinplace(f)
             jac_cache = similar(u, eltype(fu), length(fu), length(u))
             return @closure (
-                Jv, v, u, p) -> begin
+                Jv, v, u, p,
+            ) -> begin
                 f.jac(jac_cache, u, p)
                 LinearAlgebra.mul!(vec(Jv), jac_cache, vec(v))
                 return
             end
         else
-            return @closure (v, u, p) -> reshape(f.jac(u, p) * vec(v), size(u))
+            return @closure (v, u, p) -> reshape(f.jac(u, p) * vec(v), size(fu))
         end
     end
 
-    @assert autodiff!==nothing "`jvp_autodiff` must be provided if `f` doesn't have \
+    @assert autodiff !== nothing "`jvp_autodiff` must be provided if `f` doesn't have \
                                 analytic `vjp` or `jac`."
     if SciMLBase.isinplace(f)
         @assert DI.check_inplace(autodiff) "Backend: $(autodiff) doesn't support in-place \
                                             problems."
         fu_cache = copy(fu)
         di_extras = DI.prepare_pushforward(
-            f, fu_cache, autodiff, u, (u,), Constant(prob.p), strict = Val(false))
-        return @closure (Jv,
+            f, fu_cache, autodiff, u, (u,), Constant(prob.p), strict = Val(false)
+        )
+        return @closure (
+            Jv,
             v,
             u,
-            p) -> begin
-            DI.pushforward!(f, fu_cache, (reshape(Jv, size(fu_cache)),), di_extras,
-                autodiff, u, (reshape(v, size(u)),), Constant(p))
+            p,
+        ) -> begin
+            dy, copy_back = _output_tangent_buffer(fu_cache, Jv, autodiff)
+            DI.pushforward!(
+                f, fu_cache, (dy,), di_extras,
+                autodiff, u, (_shaped_like(u, v, autodiff),), Constant(p)
+            )
+            copy_back && copyto!(Jv, dy)
             return
         end
     else
         di_extras = DI.prepare_pushforward(
-            f, autodiff, u, (u,), Constant(prob.p), strict = Val(false))
-        return @closure (v,
+            f, autodiff, u, (u,), Constant(prob.p), strict = Val(false)
+        )
+        return @closure (
+            v,
             u,
-            p) -> begin
-            return only(DI.pushforward(
-                f, di_extras, autodiff, u, (reshape(v, size(u)),), Constant(p)))
+            p,
+        ) -> begin
+            return only(
+                DI.pushforward(
+                    f, di_extras, autodiff, u, (_shaped_like(u, v, autodiff),), Constant(p)
+                )
+            )
         end
     end
 end
 
-function prepare_scalar_op(::Val{false}, prob::AbstractNonlinearProblem,
-        f::AbstractNonlinearFunction, u::Number, fu::Number; autodiff = nothing)
+function prepare_scalar_op(
+        ::Val{false}, prob::AbstractNonlinearProblem,
+        f::AbstractNonlinearFunction, u::Number, fu::Number; autodiff = nothing
+    )
     SciMLBase.has_vjp(f) && return f.vjp
     SciMLBase.has_jvp(f) && return f.jvp
-    SciMLBase.has_jac(f) && return @closure((v, u, p)->f.jac(u, p) * v)
+    SciMLBase.has_jac(f) && return @closure((v, u, p) -> f.jac(u, p) * v)
 
-    @assert autodiff!==nothing "`autodiff` must be provided if `f` doesn't have \
+    @assert autodiff !== nothing "`autodiff` must be provided if `f` doesn't have \
                                 analytic `vjp` or `jvp` or `jac`."
     di_extras = DI.prepare_derivative(f, autodiff, u, Constant(prob.p), strict = Val(false))
     return @closure (v, u, p) -> DI.derivative(f, di_extras, autodiff, u, Constant(p)) * v
@@ -404,14 +504,22 @@ function get_dense_ad(ad::AutoSparse)
     return dense_ad
 end
 
+# Helper functions for safe copying of parameters
+# Tuples and NamedTuples are immutable and don't need copying
+# Numbers are immutable as well
+_safe_copy(x::Tuple) = x
+_safe_copy(x::NamedTuple) = x
+_safe_copy(x::Number) = x
+_safe_copy(x) = copy(x)
+
 function Base.copy(J::JacobianOperator{iip, T}) where {iip, T}
-    return JacobianOperator{iip,T}(
+    return JacobianOperator{iip, T}(
         J.mode,
         J.jvp_op,
         J.vjp_op,
         J.size,
         J.input_cache === nothing ? nothing : copy(J.input_cache),
-        J.output_cache === nothing ? nohting : copy(J.output_cache)
+        J.output_cache === nothing ? nothing : copy(J.output_cache)
     )
 end
 
@@ -419,7 +527,7 @@ function Base.copy(J::StatefulJacobianOperator)
     return StatefulJacobianOperator(
         copy(J.jac_op),
         J.u === nothing ? nothing : copy(J.u),
-        applicable(copy, J.p) ? copy(J.p) : J.p
+        _safe_copy(J.p)
     )
 end
 
@@ -429,9 +537,7 @@ function Base.copy(J::StatefulJacobianNormalFormOperator{T}) where {T}
         J.jvp_operator === nothing ? nothing : copy(J.jvp_operator),
         J.cache === nothing ? nothing : copy(J.cache)
     )
-
 end
-
 
 export JacobianOperator, VecJacOperator, JacVecOperator
 export StatefulJacobianOperator

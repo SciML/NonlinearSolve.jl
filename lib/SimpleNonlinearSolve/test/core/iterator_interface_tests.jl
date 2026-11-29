@@ -1,29 +1,31 @@
-@testitem "Iterator Interface Error" tags=[:core] begin
-    using SimpleNonlinearSolve
+using SimpleNonlinearSolve
+using CommonSolve: step!
+using LinearAlgebra: norm
+using SciMLBase: ImmutableNonlinearProblem, successful_retcode
 
-    # Test that Simple algorithms properly error when used with the iterator interface
-    f(u, p) = u .* u .- 2.0
-    u0 = 1.5
-    prob = NonlinearProblem(f, u0)
+f(u, p) = u^2 - p
+root = NonlinearProblem(f, 1.5, 2.0)
+immutable_root = convert(ImmutableNonlinearProblem, root)
+least_squares = NonlinearLeastSquaresProblem(
+    (u, p) -> [f(only(u), p), f(only(u), p)], [1.5], 2.0
+)
+root_algorithms = (
+    SimpleNewtonRaphson(), SimpleBroyden(), SimpleTrustRegion(), SimpleDFSane(),
+    SimpleKlement(), SimpleLimitedMemoryBroyden(), SimpleHalley(),
+)
 
-    # Test with various Simple algorithms
-    for alg in [SimpleNewtonRaphson(), SimpleBroyden(), SimpleTrustRegion(),
-        SimpleDFSane(), SimpleKlement(), SimpleLimitedMemoryBroyden()]
-        # Test that an error is thrown
-        err = @test_throws ErrorException init(prob, alg)
-
-        # Verify the error message contains helpful information
-        msg = sprint(showerror, err.value)
-        @test occursin("iterator interface", msg)
-        @test occursin("Simple algorithms", msg)
-        @test occursin("NewtonRaphson()", msg)
-        @test occursin("solve(prob, alg)", msg)
-    end
-
-    # Verify that solve() still works correctly
-    for alg in [SimpleNewtonRaphson(), SimpleBroyden(), SimpleTrustRegion()]
-        sol = solve(prob, alg)
-        @test sol.retcode == ReturnCode.Success
-        @test abs(sol.u^2 - 2.0) < 1e-6
+for (prob, algorithms) in (
+            (root, root_algorithms),
+            (immutable_root, (SimpleNewtonRaphson(),)),
+            (least_squares, (SimpleNewtonRaphson(), SimpleGaussNewton())),
+        ), alg in algorithms
+    @testset "$(nameof(typeof(prob))) with $(nameof(typeof(alg))) ($style)" for style in (:positional, :keyword)
+        cache = style === :positional ? init(prob, alg) : init(prob; alg)
+        @test_throws ArgumentError(
+            "$(nameof(typeof(alg))) does not support `step!`. Use an algorithm that supports stepping, such as `NewtonRaphson()`."
+        ) step!(cache)
+        sol = solve!(cache)
+        @test successful_retcode(sol)
+        @test norm(prob.f(sol.u, prob.p)) < 1.0e-6
     end
 end
