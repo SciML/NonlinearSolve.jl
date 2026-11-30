@@ -38,6 +38,16 @@ function configure_autodiff(prob, alg::SimpleNewtonRaphson)
     return alg
 end
 
+function maybe_autospecialize(prob, alg::SimpleNewtonRaphson)
+    ad = alg.autodiff
+    # Only an untagged AutoForwardDiff can be restamped to match the wrapper.
+    SciMLBase.has_jac(prob.f) || ad isa AutoForwardDiff{<:Any, Nothing} ||
+        return prob, alg
+    prob = NonlinearSolveBase.maybe_wrap_f(prob)
+    @set! alg.autodiff = NonlinearSolveBase.standardize_forwarddiff_tag(ad, prob)
+    return prob, alg
+end
+
 function SciMLBase.__solve(
         prob::Union{ImmutableNonlinearProblem, NonlinearLeastSquaresProblem},
         alg::SimpleNewtonRaphson, args...;
