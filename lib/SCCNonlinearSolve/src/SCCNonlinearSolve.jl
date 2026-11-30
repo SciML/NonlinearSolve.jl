@@ -171,12 +171,8 @@ function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
     return _sol
 end
 
-# The stripped solution type produced by solving any block of `probs`, deterministic
-# from the first problem: after `strip_solution`, all `NonlinearSolution`s have a
-# predictable concrete type regardless of the original problem/algorithm types. Shared
-# by the vector-form driver below and `SCCNonlinearCache` (`init`/`step!`/`reinit!`), so
-# both always agree with each other and with however many type parameters
-# `SciMLBase.NonlinearSolution` currently has.
+# Compute the stripped solution type deterministically from the first problem.
+# This buffer type is also part of the view passed to each explicit callback.
 function __scc_vector_sol_type(probs::AbstractVector)
     prob1 = first(probs)
     uType = typeof(probvec(prob1))
@@ -257,7 +253,13 @@ function __scc_combine_sols(prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg, so
     # Only store sub-solutions in `original` when requested (Val(true)).
     # The sub-solutions tuple nested in the kwargs NamedTuple exceeds
     # Enzyme's type analysis depth, so it's off by default.
-    original = alg.store_original isa Val{true} ? sols : nothing
+    original = if !(alg.store_original isa Val{true})
+        nothing
+    elseif sols isa Vector && !isconcretetype(eltype(sols))
+        map(identity, sols)
+    else
+        sols
+    end
     return SciMLBase.build_solution(prob, alg, u, resid; retcode, original)
 end
 
