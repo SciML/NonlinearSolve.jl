@@ -115,6 +115,7 @@ mixed_sol = solve(mixed_prob, scc_alg)
         adapted_sol = solve(adapted_prob, scc_alg_debug)
         @test SciMLBase.successful_retcode(adapted_sol)
         @test adapted_sol.u ≈ ref_sol.u atol = 1.0e-10
-        @test eltype(adapted_sol.original) === SSol
+        @test isconcretetype(eltype(adapted_sol.original))
+        @test all(sol -> sol isa SSol, adapted_sol.original)
     end
 end
