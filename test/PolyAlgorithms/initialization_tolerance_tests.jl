@@ -8,11 +8,11 @@ using NonlinearSolve, NonlinearSolveBase, SciMLBase
 # bounds transform, or the multistart wrapper.
 floor_residual(u, p) = u .- 0.75 .+ ifelse.(u .> 0.75, 1.0e-10, -1.0e-10)
 
-function floor_initdata(; bounded = false)
+function floor_initdata(; bounded = false, u0map = sol -> sol.u)
     initprob = bounded ?
         NonlinearProblem(floor_residual, [0.5]; lb = 0.0, ub = 1.0) :
         NonlinearProblem(floor_residual, [0.5])
-    return SciMLBase.OverrideInitData(initprob, nothing, sol -> sol.u, (_, sol) -> sol.u[1])
+    return SciMLBase.OverrideInitData(initprob, nothing, u0map, (_, sol) -> sol.u[1])
 end
 
 const TOL = (; abstol = 1.0e-8, reltol = 1.0e-8)
@@ -54,9 +54,6 @@ end
     @test solve(prob, FastShortcutBoundedPolyalg()).retcode == ReturnCode.InitialFailure
 
     # Default (multistart over the bounded polyalgorithm) and the bounded polyalgorithm.
-    # The bounds transform (an algorithm without native bounds support) also receives the
-    # solve tolerances, but it does not report an initialization failure, so this
-    # residual floor cannot tell the tolerances apart there.
     algs = ("default" => (), "FastShortcutBoundedPolyalg" => (FastShortcutBoundedPolyalg(),))
     for (name, args) in algs
         @testset "$name, cached = $cached" for cached in (false, true)
@@ -65,6 +62,21 @@ end
             @test sol.u ≈ [0.75]
         end
     end
+end
+
+# The bounds transform (an algorithm without native bounds support) does not report an
+# initialization failure, so record the return code of the initialization solve.
+@testset "Bounds transform initialization, cached = $cached" for cached in (false, true)
+    retcodes = ReturnCode.T[]
+    initdata = floor_initdata(u0map = sol -> (push!(retcodes, sol.retcode); sol.u))
+    nf = NonlinearFunction((u, p) -> u .- p; initialization_data = initdata)
+    prob = NonlinearProblem(nf, [0.1], 0.0; lb = 0.0, ub = 1.0)
+
+    alg = NewtonRaphson()
+    sol = cached ? solve!(init(prob, alg; TOL...)) : solve(prob, alg; TOL...)
+    @test retcodes == [ReturnCode.Success]
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ [0.75]
 end
 
 @testset "Explicit `nothing` tolerances defer to the initialization algorithm" begin
