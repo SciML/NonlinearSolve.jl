@@ -89,7 +89,7 @@ like:
 import NonlinearSolve as NLS
 import StaticArrays: SA, @SVector
 import SciMLBase
-import KernelAbstractions: @kernel, @Const, @index # For writing vendor-agnostic kernels
+import KernelAbstractions: KernelAbstractions, CPU, @kernel, @Const, @index # For writing vendor-agnostic kernels
 import CUDA # For if you have an NVIDIA GPU
 import AMDGPU # For if you have an AMD GPU
 import Metal # For if you have a Mac M-series device and want to use the built-in GPU
