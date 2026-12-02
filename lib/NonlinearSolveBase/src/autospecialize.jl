@@ -291,6 +291,10 @@ function maybe_wrap_nonlinear_f(prob::AbstractNonlinearProblem)
     # `nodual_value`.
     SciMLBase.isdualtype(eltype(u0)) && return f
 
+    # Signatures are built for `(u0, u0, p)`, but solvers call `f` on `similar`/`copy`
+    # buffers (a view becomes an `Array`) and residuals allocated from `resid_prototype`.
+    _buffers_match_state(u0, prob.f.resid_prototype) || return f
+
     # Only wrap when AutoSpecialize (the default), AutoDespecialize, or
     # AutoDePSpecialize is active.
     # FullSpecialize opts out of wrapping, keeping the exact function type.
@@ -311,6 +315,12 @@ function maybe_wrap_nonlinear_f(prob::AbstractNonlinearProblem)
     end
     inputs = (u0, u0, p)
     return AutoSpecializeCallable(wrapfun_iip(orig, inputs), orig)
+end
+
+function _buffers_match_state(u0, resid_prototype)
+    T = typeof(u0)
+    typeof(similar(u0)) === T || return false
+    return resid_prototype === nothing || typeof(similar(resid_prototype)) === T
 end
 
 # ---------------------------------------------------------------------------

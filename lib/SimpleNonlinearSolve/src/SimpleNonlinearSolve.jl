@@ -130,10 +130,11 @@ function CommonSolve.solve(
         prob = NonlinearSolveBase.transform_conditioned_problem(prob, alg, kwargs)
     end
     alg = configure_autodiff(prob, alg)
-    prob, alg = maybe_autospecialize(prob, alg)
     cache = SciMLBase.__init(prob, alg, args...; initializealg, kwargs...)
     prob = cache.prob
     if cache.retcode == ReturnCode.InitialFailure
+        # Wrap here too so this branch's solution type matches `simplenonlinearsolve_solve_up`'s.
+        prob, alg = maybe_autospecialize(prob, alg)
         return SciMLBase.build_solution(
             prob, alg, prob.u0,
             NonlinearSolveBase.Utils.evaluate_f(prob, prob.u0); cache.retcode
@@ -158,6 +159,9 @@ function simplenonlinearsolve_solve_up(
         u0_changed, p, p_changed, alg, args...; kwargs...
     )
     (u0_changed || p_changed) && (prob = remake(prob; u0, p))
+    # After the overrides so the wrapper sees the effective `u0`/`p` types; the AD
+    # overloads of this function keep the raw problem.
+    prob, alg = maybe_autospecialize(prob, alg)
     return SciMLBase.__solve(prob, alg, args...; kwargs...)
 end
 

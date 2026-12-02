@@ -309,6 +309,13 @@ run_tests(;
             @test NonlinearSolveBase.is_fw_wrapped(
                 NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_3d)
             )
+
+            # Solver buffers are not `typeof(u0)` — must NOT wrap: a view state is
+            # copied into an `Array`, and the residual is allocated from `resid_prototype`.
+            prob_view = NonlinearProblem(f3, view([1.0, 2.0, 3.0], 1:2), [0.5, 0.25])
+            @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_view) === f3.f
+            prob_mixed = NonlinearLeastSquaresProblem(f, Float32[1, 2], [0.5, 0.25])
+            @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_mixed) === f.f
         end
 
         @safetestset "maybe_wrap_nonlinear_f rebuilds a pre-wrapped f whose signatures do not match u0" begin
