@@ -17,7 +17,7 @@ f_vec(u, p) = collect(f_static(u, p))
 prob_static = NonlinearLeastSquaresProblem(NonlinearFunction(f_static), SA[0.0, 0.0])
 prob_vec = NonlinearLeastSquaresProblem(NonlinearFunction(f_vec), [0.0, 0.0])
 
-# A Cholesky `linsolve` selects the normal-form `JᵀJ` system (#817)
+# Cholesky selects the normal equations for Levenberg-Marquardt.
 for solver in (
         GaussNewton(), LevenbergMarquardt(), TrustRegion(),
         LevenbergMarquardt(; linsolve = CholeskyFactorization()),
@@ -32,8 +32,6 @@ for solver in (
     @test norm(collect(sol_static.u) - sol_vec.u) < 1.0e-6
 end
 
-# #817: the normal-form damped Jacobian cache was rebound to the integer `0` for an
-# immutable `JᵀJ`, so `dampen_jacobian!!` threw a `copyto!` MethodError
 prob_square = NonlinearLeastSquaresProblem((u, p) -> u .^ 2 .- 1, @SVector(fill(0.5, 8)))
 sol = solve(prob_square, LevenbergMarquardt(; linsolve = CholeskyFactorization()))
 @test SciMLBase.successful_retcode(sol)
