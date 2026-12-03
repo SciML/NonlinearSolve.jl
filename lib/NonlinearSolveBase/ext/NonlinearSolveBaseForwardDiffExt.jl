@@ -141,9 +141,9 @@ const DualAbstractNonlinearProblem = Union{
 }
 
 function NonlinearSolveBase.additional_incompatible_backend_check(
-        prob::AbstractNonlinearProblem, ::AutoForwardDiff, u
+        prob::AbstractNonlinearProblem, ::Union{AutoForwardDiff, AutoPolyesterForwardDiff}
     )
-    return !ForwardDiff.can_dual(eltype(u === nothing ? prob.u0 : u))
+    return !ForwardDiff.can_dual(eltype(prob.u0))
 end
 
 Utils.value(::Type{Dual{T, V, N}}) where {T, V, N} = V

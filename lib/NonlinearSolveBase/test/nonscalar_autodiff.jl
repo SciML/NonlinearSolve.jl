@@ -1,33 +1,35 @@
 using NonlinearSolveBase
 using SciMLBase
-using ADTypes
+using ADTypes: AutoForwardDiff
 using ArrayInterface
 using ForwardDiff
 using Test
 
-struct NoScalarVector{T} <: AbstractVector{T}
+struct SlowScalarVector{T} <: AbstractVector{T}
     data::Vector{T}
 end
-Base.size(x::NoScalarVector) = size(x.data)
-Base.getindex(x::NoScalarVector, i::Int) = x.data[i]
-ArrayInterface.fast_scalar_indexing(::Type{<:NoScalarVector}) = false
+Base.size(x::SlowScalarVector) = size(x.data)
+Base.getindex(x::SlowScalarVector, i::Int) = x.data[i]
+Base.setindex!(x::SlowScalarVector, v, i::Int) = setindex!(x.data, v, i)
+ArrayInterface.fast_scalar_indexing(::Type{<:SlowScalarVector}) = false
 
-prob = NonlinearProblem((u, p) -> u .- p, NoScalarVector([1.0, 2.0]), 1.0)
+struct DenseJacobianAlgorithm <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
+NonlinearSolveBase.concrete_jac(::DenseJacobianAlgorithm) = true
 
-@test NonlinearSolveBase.select_forward_mode_autodiff(prob, nothing) isa AutoForwardDiff
-@test NonlinearSolveBase.select_forward_mode_autodiff(prob, AutoForwardDiff()) isa
-    AutoForwardDiff
+coupled(u, p) = u .^ 2 .+ sum(u) .- p
+coupled!(du, u, p) = (du .= u .^ 2 .+ sum(u) .- p; nothing)
 
-# Neither FiniteDiff nor Zygote is in this test environment, so no backend qualifies for
-# a Jacobian or a pullback even though ForwardDiff (and possibly Enzyme) is loaded.
-@test Base.find_package("FiniteDiff") === nothing
-@test Base.find_package("Zygote") === nothing
-@test_throws r"does not support fast scalar indexing" NonlinearSolveBase.select_jacobian_autodiff(
-    prob, nothing
-)
-@test_throws r"does not support fast scalar indexing" NonlinearSolveBase.select_reverse_mode_autodiff(
-    prob, nothing
-)
+u = SlowScalarVector([1.0, 3.0])
+@testset "$(nameof(f)), autodiff = $(ad)" for f in (coupled, coupled!),
+        ad in (nothing, AutoForwardDiff())
 
-vector_prob = NonlinearProblem((u, p) -> u .- p, [1.0, 2.0], 1.0)
-@test NonlinearSolveBase.select_jacobian_autodiff(vector_prob, nothing) isa AutoForwardDiff
+    prob = NonlinearProblem(f, u, 1.0)
+    backend = NonlinearSolveBase.select_jacobian_autodiff(prob, ad)
+    @test backend isa AutoForwardDiff
+    cache = NonlinearSolveBase.construct_jacobian_cache(
+        prob, DenseJacobianAlgorithm(), prob.f, zeros(2), u;
+        stats = SciMLBase.NLStats(0, 0, 0, 0, 0), autodiff = backend
+    )
+    @test cache(u) == [3.0 1.0; 1.0 7.0]
+    @test cache(SlowScalarVector([2.0, 5.0])) == [5.0 1.0; 1.0 11.0]
+end

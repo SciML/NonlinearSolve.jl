@@ -397,7 +397,7 @@ run_tests(;
         )
         @safetestset "safe_similar hands out zeroed buffers" include("safe_similar.jl")
         @safetestset "construct_extension_jac scalar and matrix u0" include("extension_jac.jl")
-        @safetestset "AD selection for states without fast scalar indexing" include(
+        @safetestset "ForwardDiff Jacobians without fast scalar indexing" include(
             "nonscalar_autodiff.jl"
         )
         @safetestset "Jacobian evaluation leaves the residual untouched" include(

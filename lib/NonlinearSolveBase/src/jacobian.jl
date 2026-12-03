@@ -21,9 +21,8 @@ Construct a cache for the Jacobian of `f` w.r.t. `u`.
 ### Keyword Arguments
 
   - `autodiff`: Automatic Differentiation or Finite Differencing backend for computing the
-    Jacobian. `nothing` selects a compatible backend using the working state `u`, with
-    finite differences for arrays without fast scalar indexing. An explicit backend is
-    used even when the state does not support fast scalar indexing.
+    jacobian. By default, selects a backend based on sparsity parameters, type of state,
+    function properties, etc.
   - `vjp_autodiff`: Automatic Differentiation or Finite Differencing backend for computing
     the vector-Jacobian product.
   - `jvp_autodiff`: Automatic Differentiation or Finite Differencing backend for computing
@@ -50,9 +49,14 @@ function construct_jacobian_cache(
     fu_cache = fu
 
     if op_jac === nothing && !has_analytic_jac && needs_jac
-        autodiff === nothing && (autodiff = _select_jacobian_autodiff(prob, u))
+        if autodiff === nothing
+            throw(ArgumentError("`autodiff` argument to `construct_jacobian_cache` must be \
+                                 specified and cannot be `nothing`. Use \
+                                 `NonlinearSolveBase.select_jacobian_autodiff` for \
+                                 automatic backend selection."))
+        end
         autodiff = standardize_forwarddiff_tag(autodiff, prob)
-        autodiff = construct_concrete_adtype(f, autodiff)
+        autodiff = scalar_free_jacobian_adtype(construct_concrete_adtype(f, autodiff), u)
         # Enzyme cannot differentiate through FunctionWrappers' llvmcall, and AD-based
         # sparsity detection (DenseSparsityDetector) differentiates with a foreign tag the
         # wrapper has no entry for. In both cases unwrap AutoSpecializeCallable so DI sees
@@ -134,7 +138,12 @@ function construct_jacobian_cache(
     if SciMLBase.has_jac(f) || SciMLBase.has_vjp(f) || SciMLBase.has_jvp(f)
         return JacobianCache(fu, fu, f, fu, p, stats, autodiff, nothing)
     end
-    autodiff === nothing && (autodiff = _select_jacobian_autodiff(prob, u))
+    if autodiff === nothing
+        throw(ArgumentError("`autodiff` argument to `construct_jacobian_cache` must be \
+                             specified and cannot be `nothing`. Use \
+                             `NonlinearSolveBase.select_jacobian_autodiff` for \
+                             automatic backend selection."))
+    end
     @assert !(autodiff isa AutoSparse) "`autodiff` cannot be `AutoSparse` for scalar \
                                         nonlinear problems."
     di_extras = DI.prepare_derivative(f, autodiff, u, Constant(prob.p))
@@ -295,6 +304,16 @@ function (cache::JacobianCache{<:AbstractSciMLOperator})(u)
     # may be `NullParameters`. Its owner — e.g. the ODE integrator via `_update_nlsolvealg_W!`
     # — refreshes the operator's coefficients with the correct `t`/`gamma` between solves.
     return cache.J
+end
+
+# `ForwardDiff.jacobian` seeds its duals elementwise, which GPU arrays reject under
+# `allowscalar(false)`. ForwardDiff pushforwards are seeded by broadcasting.
+scalar_free_jacobian_adtype(ad::AbstractADType, u) = ad
+function scalar_free_jacobian_adtype(
+        ad::Union{AutoForwardDiff, ADTypes.AutoPolyesterForwardDiff}, u
+    )
+    ArrayInterface.fast_scalar_indexing(u) && return ad
+    return DI.AutoForwardFromPrimitive(ad)
 end
 
 # Sparse Automatic Differentiation

@@ -1,6 +1,6 @@
 name = "NonlinearSolveBase"
 uuid = "be0214bd-f91f-a760-ac4e-3421ce2b2da0"
-version = "2.56.0"
+version = "2.56.1"
 authors = ["Avik Pal <avikpal@mit.edu> and contributors"]
 
 [deps]
@@ -74,7 +74,7 @@ ChainRulesCore = "1"
 CommonSolve = "0.2.4"
 Compat = "4.15"
 ConcreteStructs = "0.2.3"
-DifferentiationInterface = "0.7.3"
+DifferentiationInterface = "0.7.4"
 EnumX = "1"
 Enzyme = "0.13.90"
 EnzymeCore = "0.8.16"
