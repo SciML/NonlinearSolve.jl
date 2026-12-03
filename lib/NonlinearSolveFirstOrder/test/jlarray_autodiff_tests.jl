@@ -2,6 +2,7 @@ using JLArrays, NonlinearSolveFirstOrder, LinearSolve
 using ADTypes: AutoFiniteDiff, AutoForwardDiff, AutoPolyesterForwardDiff
 using ForwardDiff: value
 using GPUArraysCore: allowscalar
+using LinearAlgebra: I
 
 allowscalar(false)
 
@@ -49,6 +50,31 @@ end
     sol = solve(NonlinearProblem(quadratic, u, 4.0), NewtonRaphson())
     @test sol.retcode == ReturnCode.Success
     @test Array(sol.u) ≈ [2.0, 2.0]
+end
+
+coupled(u, p) = u .^ 2 .+ p[1] * sum(u) / length(u) .- p[2]
+
+function warmed_jacobian_bytes(cache)
+    cache.jac_cache(cache.u)
+    return @allocated cache.jac_cache(cache.u)
+end
+
+@testset "Coupled JLArray Newton Jacobian" begin
+    n = 512
+    u = JLArray(ones(n))
+    cache = init(NonlinearProblem(coupled, u, (1.0, 6.0)), NewtonRaphson())
+    @test cache.jac_cache.autodiff isa AutoForwardDiff
+    @test Array(cache.jac_cache(cache.u)) ≈ fill(1 / n, n, n) + 2I
+    @test allowscalar(() -> warmed_jacobian_bytes(cache)) < 96 * 2^20
+    sol = solve!(cache)
+    @test sol.retcode == ReturnCode.Success
+    @test Array(sol.u) ≈ fill(2.0, n)
+
+    reinit!(cache, u; p = (2.0, 15.0))
+    @test Array(cache.jac_cache(cache.u)) ≈ fill(2 / n, n, n) + 2I
+    sol = solve!(cache)
+    @test sol.retcode == ReturnCode.Success
+    @test Array(sol.u) ≈ fill(3.0, n)
 end
 
 steep(u, p) = atan.(p .* (u .- 1))

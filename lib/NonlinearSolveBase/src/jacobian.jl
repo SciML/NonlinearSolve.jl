@@ -69,8 +69,7 @@ function construct_jacobian_cache(
         args = jacobian_residual_args(f, fu_cache)
         di_extras = if needs_batched_forwarddiff(autodiff, u)
             prepare_batched_jacobian(
-                jacobian_batch_width(autodiff, length(u)), args, fu_cache, autodiff, u,
-                Constant(p)
+                jacobian_batch_width(autodiff, length(u)), f, fu_cache, autodiff, u
             )
         else
             DI.prepare_jacobian(args..., autodiff, u, Constant(p); strict = Val(false))
@@ -116,7 +115,7 @@ function construct_jacobian_cache(
                 )
             elseif di_extras isa BatchedJacobianPrep
                 J = similar(fu, promote_type(eltype(fu), eltype(u)), length(fu), length(u))
-                batched_jacobian!(J, jacobian_residual_args(f, fu_cache), di_extras, autodiff, u, Constant(p))
+                batched_jacobian!(J, di_extras, u, p)
             else
                 DI.jacobian(jacobian_residual_args(f, fu_cache)..., di_extras, autodiff, u, Constant(p))
             end
@@ -265,9 +264,7 @@ function (cache::JacobianCache)(u)
     cache.stats.njacs += 1
     (; f, J, p) = cache
     if cache.di_extras isa BatchedJacobianPrep
-        return batched_jacobian!(
-            J, jacobian_residual_args(f, cache.fu), cache.di_extras, cache.autodiff, u, Constant(p)
-        )
+        return batched_jacobian!(J, cache.di_extras, u, p)
     end
     if SciMLBase.isinplace(f)
         if SciMLBase.has_jac(f)
@@ -314,10 +311,10 @@ function (cache::JacobianCache{<:AbstractSciMLOperator})(u)
     return cache.J
 end
 
-struct BatchedJacobianPrep{D, O, P}
+struct BatchedJacobianPrep{D, S, P}
     directions::D
-    outputs::O
-    pushforward_prep::P
+    output_workspace::S
+    pushforward::P
 end
 
 jacobian_residual_args(f, fu) = SciMLBase.isinplace(f) ? (f, fu) : (f,)
@@ -333,28 +330,31 @@ function jacobian_batch_width(
     return Val(min(C, max(1, n)))
 end
 
-function prepare_batched_jacobian(width, args, fu, autodiff, u, p)
-    directions = ntuple(_ -> similar(u), width)
-    outputs = ntuple(_ -> similar(fu), width)
-    prep = DI.prepare_pushforward(args..., autodiff, u, directions, p; strict = Val(false))
-    return BatchedJacobianPrep(directions, outputs, prep)
+function prepare_forwarddiff_batch end
+
+function prepare_batched_jacobian(width::Val{B}, f, fu, autodiff, u) where {B}
+    seeds = similar(u, eltype(u), B, B)
+    seeds .= (1:B) .== transpose(1:B)
+    directions = ntuple(b -> view(seeds, :, b), width)
+    output_workspace = similar(fu, length(fu), B)
+    pushforward = prepare_forwarddiff_batch(width, f, fu, autodiff, u)
+    return BatchedJacobianPrep(directions, output_workspace, pushforward)
 end
 
-function batched_jacobian!(J, args, prep::BatchedJacobianPrep, autodiff, u, p)
-    (; directions, outputs, pushforward_prep) = prep
+function batched_jacobian!(J, prep::BatchedJacobianPrep, u, p)
+    (; directions, output_workspace, pushforward) = prep
     width = length(directions)
-    indices = LinearIndices(first(directions))
-    first_index = firstindex(first(directions))
     n = length(u)
     m = size(J, 1)
+    direct = typeof(J) === typeof(output_workspace)
     for start in 1:width:n
-        for b in 1:width
-            directions[b] .= indices .== (first_index + start + b - 2)
-        end
-        DI.pushforward!(args..., outputs, pushforward_prep, autodiff, u, directions, p)
-        for b in 1:min(width, n - start + 1)
-            output = outputs[b]
-            copyto!(J, (start + b - 2) * m + 1, output, firstindex(output), m)
+        cols = min(width, n - start + 1)
+        columns = start:(start + cols - 1)
+        if direct && cols == width
+            pushforward(view(J, :, columns), u, columns, directions, p)
+        else
+            pushforward(output_workspace, u, columns, directions, p)
+            copyto!(J, (start - 1) * m + 1, output_workspace, 1, cols * m)
         end
     end
     return J

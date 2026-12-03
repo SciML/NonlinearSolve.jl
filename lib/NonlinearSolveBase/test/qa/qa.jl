@@ -71,8 +71,8 @@ run_qa(
         #   ForwardDiff: Dual, pickchunksize;  SparseArrays: AbstractSparseMatrixCSC
         #   StaticArraysCore: StaticArray
         #   NonlinearSolveBase (own internal): NonlinearSolveForwardDiffCache,
-        #     NonlinearSolveTag, Utils, is_fw_wrapped, jacobian_batch_width, standardize_forwarddiff_tag,
-        #     wrapfun_iip
+        #     NonlinearSolveTag, Utils, is_fw_wrapped, jacobian_batch_width, prepare_forwarddiff_batch,
+        #     standardize_forwarddiff_tag, wrapfun_iip
         all_explicit_imports_are_public = (;
             ignore = (
                 :ImmutableNonlinearProblem, :KeywordArgError,
@@ -82,7 +82,7 @@ run_qa(
                 :promote_u0, :wrap_sol, :Dual, :pickchunksize,
                 :AbstractSparseMatrixCSC, :StaticArray, :NonlinearSolveForwardDiffCache,
                 :NonlinearSolveTag, :Utils, :is_fw_wrapped, :standardize_forwarddiff_tag,
-                :jacobian_batch_width, :wrapfun_iip,
+                :jacobian_batch_width, :prepare_forwarddiff_batch, :wrapfun_iip,
             ),
         ),
     ),

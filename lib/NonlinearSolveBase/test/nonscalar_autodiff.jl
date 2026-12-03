@@ -3,6 +3,8 @@ using SciMLBase
 using ADTypes: AutoForwardDiff
 using ArrayInterface
 using ForwardDiff
+using JLArrays
+using LinearAlgebra: I
 using Test
 
 struct SlowScalarVector{T} <: AbstractVector{T}
@@ -69,4 +71,24 @@ end
     end
     @test cache(u) === J
     @test J ≈ expected
+end
+
+@testset "Coupled JLArray Jacobian with a partial batch" begin
+    n, width = 257, 8
+    u = JLArray(ones(n))
+    prob = NonlinearProblem(dense_coupled, u, 3.0)
+    backend = AutoForwardDiff(; chunksize = width, tag = ForwardDiff.Tag(dense_coupled, Float64))
+    cache = NonlinearSolveBase.construct_jacobian_cache(
+        prob, DenseJacobianAlgorithm(), prob.f, dense_coupled(u, prob.p), u;
+        stats = SciMLBase.NLStats(0, 0, 0, 0, 0), autodiff = backend
+    )
+    J = cache(u)
+    @test J isa JLArray
+    @test Array(J) ≈ fill(1 / n, n, n) + (cos(1.0) + prob.p) * I
+    @test cache.autodiff === backend
+    @test warmed_jacobian_bytes(cache, u) < 32 * 2^20
+
+    NonlinearSolveBase.InternalAPI.reinit!(cache; p = 5.0)
+    @test cache(u) === J
+    @test Array(J) ≈ fill(1 / n, n, n) + (cos(1.0) + 5.0) * I
 end
