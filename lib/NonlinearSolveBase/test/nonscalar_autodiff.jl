@@ -33,3 +33,40 @@ u = SlowScalarVector([1.0, 3.0])
     @test cache(u) == [3.0 1.0; 1.0 7.0]
     @test cache(SlowScalarVector([2.0, 5.0])) == [5.0 1.0; 1.0 11.0]
 end
+
+dense_coupled(u, p) = sin.(u) .+ p .* u .+ sum(u) / length(u)
+dense_coupled!(du, u, p) = (du .= dense_coupled(u, p); nothing)
+
+function warmed_jacobian_bytes(cache, u)
+    cache(u)
+    return @allocated cache(u)
+end
+
+@testset "Batched dense ForwardDiff Jacobians, $(nameof(f))" for f in
+    (dense_coupled, dense_coupled!)
+    n, width = 1024, 7
+    u = SlowScalarVector(collect(range(-0.5, 0.5; length = n)))
+    prob = NonlinearProblem(f, u, 3.0)
+    backend = AutoForwardDiff(; chunksize = width, tag = ForwardDiff.Tag(f, Float64))
+    cache = NonlinearSolveBase.construct_jacobian_cache(
+        prob, DenseJacobianAlgorithm(), prob.f, zeros(n), u;
+        stats = SciMLBase.NLStats(0, 0, 0, 0, 0), autodiff = backend
+    )
+
+    expected = fill(1 / n, n, n)
+    for i in 1:n
+        expected[i, i] += cos(u[i]) + prob.p
+    end
+    J = cache(u)
+    @test J ≈ expected
+    @test cache.autodiff === backend
+    @test Base.summarysize(cache.di_extras) < 8 * width * n * sizeof(Float64)
+    @test warmed_jacobian_bytes(cache, u) < 4 * sizeof(expected)
+
+    NonlinearSolveBase.InternalAPI.reinit!(cache; p = 5.0)
+    for i in 1:n
+        expected[i, i] += 2
+    end
+    @test cache(u) === J
+    @test J ≈ expected
+end

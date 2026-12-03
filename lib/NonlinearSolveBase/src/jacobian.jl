@@ -56,7 +56,7 @@ function construct_jacobian_cache(
                                  automatic backend selection."))
         end
         autodiff = standardize_forwarddiff_tag(autodiff, prob)
-        autodiff = scalar_free_jacobian_adtype(construct_concrete_adtype(f, autodiff), u)
+        autodiff = construct_concrete_adtype(f, autodiff)
         # Enzyme cannot differentiate through FunctionWrappers' llvmcall, and AD-based
         # sparsity detection (DenseSparsityDetector) differentiates with a foreign tag the
         # wrapper has no entry for. In both cases unwrap AutoSpecializeCallable so DI sees
@@ -65,11 +65,15 @@ function construct_jacobian_cache(
                 (_uses_enzyme_ad(autodiff) || _uses_ad_sparsity_detector(autodiff))
             f = @set f.f = get_raw_f(f.f)
         end
-        di_extras = if SciMLBase.isinplace(f)
-            fu_cache = Utils.safe_similar(fu)
-            DI.prepare_jacobian(f, fu_cache, autodiff, u, Constant(p), strict = Val(false))
+        fu_cache = SciMLBase.isinplace(f) ? Utils.safe_similar(fu) : fu
+        args = jacobian_residual_args(f, fu_cache)
+        di_extras = if needs_batched_forwarddiff(autodiff, u)
+            prepare_batched_jacobian(
+                jacobian_batch_width(autodiff, length(u)), args, fu_cache, autodiff, u,
+                Constant(p)
+            )
         else
-            DI.prepare_jacobian(f, autodiff, u, Constant(p), strict = Val(false))
+            DI.prepare_jacobian(args..., autodiff, u, Constant(p); strict = Val(false))
         end
     else
         di_extras = nothing
@@ -110,12 +114,11 @@ function construct_jacobian_cache(
                 Utils.safe_similar(
                     fu, promote_type(eltype(fu), eltype(u)), length(fu), length(u)
                 )
+            elseif di_extras isa BatchedJacobianPrep
+                J = similar(fu, promote_type(eltype(fu), eltype(u)), length(fu), length(u))
+                batched_jacobian!(J, jacobian_residual_args(f, fu_cache), di_extras, autodiff, u, Constant(p))
             else
-                if SciMLBase.isinplace(f)
-                    DI.jacobian(f, fu_cache, di_extras, autodiff, u, Constant(p))
-                else
-                    DI.jacobian(f, di_extras, autodiff, u, Constant(p))
-                end
+                DI.jacobian(jacobian_residual_args(f, fu_cache)..., di_extras, autodiff, u, Constant(p))
             end
         else
             if eltype(f.jac_prototype) <: Bool
@@ -261,6 +264,11 @@ end
 function (cache::JacobianCache)(u)
     cache.stats.njacs += 1
     (; f, J, p) = cache
+    if cache.di_extras isa BatchedJacobianPrep
+        return batched_jacobian!(
+            J, jacobian_residual_args(f, cache.fu), cache.di_extras, cache.autodiff, u, Constant(p)
+        )
+    end
     if SciMLBase.isinplace(f)
         if SciMLBase.has_jac(f)
             f.jac(J, u, p)
@@ -306,14 +314,50 @@ function (cache::JacobianCache{<:AbstractSciMLOperator})(u)
     return cache.J
 end
 
-# `ForwardDiff.jacobian` seeds its duals elementwise, which GPU arrays reject under
-# `allowscalar(false)`. ForwardDiff pushforwards are seeded by broadcasting.
-scalar_free_jacobian_adtype(ad::AbstractADType, u) = ad
-function scalar_free_jacobian_adtype(
-        ad::Union{AutoForwardDiff, ADTypes.AutoPolyesterForwardDiff}, u
-    )
-    ArrayInterface.fast_scalar_indexing(u) && return ad
-    return DI.AutoForwardFromPrimitive(ad)
+struct BatchedJacobianPrep{D, O, P}
+    directions::D
+    outputs::O
+    pushforward_prep::P
+end
+
+jacobian_residual_args(f, fu) = SciMLBase.isinplace(f) ? (f, fu) : (f,)
+
+needs_batched_forwarddiff(ad, u) = false
+# ForwardDiff.jacobian seeds duals with scalar writes. Pushforwards seed them by broadcast.
+needs_batched_forwarddiff(::Union{AutoForwardDiff, ADTypes.AutoPolyesterForwardDiff}, u) =
+    !ArrayInterface.fast_scalar_indexing(u)
+
+function jacobian_batch_width(
+        ::Union{AutoForwardDiff{C}, ADTypes.AutoPolyesterForwardDiff{C}}, n
+    ) where {C}
+    return Val(min(C, max(1, n)))
+end
+
+function prepare_batched_jacobian(width, args, fu, autodiff, u, p)
+    directions = ntuple(_ -> similar(u), width)
+    outputs = ntuple(_ -> similar(fu), width)
+    prep = DI.prepare_pushforward(args..., autodiff, u, directions, p; strict = Val(false))
+    return BatchedJacobianPrep(directions, outputs, prep)
+end
+
+function batched_jacobian!(J, args, prep::BatchedJacobianPrep, autodiff, u, p)
+    (; directions, outputs, pushforward_prep) = prep
+    width = length(directions)
+    indices = LinearIndices(first(directions))
+    first_index = firstindex(first(directions))
+    n = length(u)
+    m = size(J, 1)
+    for start in 1:width:n
+        for b in 1:width
+            directions[b] .= indices .== (first_index + start + b - 2)
+        end
+        DI.pushforward!(args..., outputs, pushforward_prep, autodiff, u, directions, p)
+        for b in 1:min(width, n - start + 1)
+            output = outputs[b]
+            copyto!(J, (start + b - 2) * m + 1, output, firstindex(output), m)
+        end
+    end
+    return J
 end
 
 # Sparse Automatic Differentiation

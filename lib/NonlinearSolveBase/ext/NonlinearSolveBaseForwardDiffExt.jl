@@ -17,9 +17,16 @@ using NonlinearSolveBase: NonlinearSolveBase, Utils, InternalAPI,
     NonlinearSolvePolyAlgorithm, NonlinearSolveForwardDiffCache,
     NonlinearSolveTag, is_fw_wrapped
 
-import NonlinearSolveBase: wrapfun_iip, standardize_forwarddiff_tag
+import NonlinearSolveBase: wrapfun_iip, standardize_forwarddiff_tag, jacobian_batch_width
 
 const DI = DifferentiationInterface
+
+function jacobian_batch_width(
+        ::Union{AutoForwardDiff{nothing}, AutoPolyesterForwardDiff{nothing}}, n
+    )
+    return jacobian_batch_width(ForwardDiff.Chunk(max(1, n)))
+end
+jacobian_batch_width(::ForwardDiff.Chunk{N}) where {N} = Val(N)
 
 _cache_storage_type(
     ::FunctionWrappersWrappers.FunctionWrappersWrapper{FW, P, CS}

@@ -2,7 +2,6 @@ using JLArrays, NonlinearSolveFirstOrder, LinearSolve
 using ADTypes: AutoFiniteDiff, AutoForwardDiff, AutoPolyesterForwardDiff
 using ForwardDiff: value
 using GPUArraysCore: allowscalar
-using PolyesterForwardDiff: PolyesterForwardDiff
 
 allowscalar(false)
 
@@ -11,11 +10,23 @@ quadratic!(du, u, p) = (du .= u .^ 2 .- p; nothing)
 u0 = JLArray([1.0, 2.0])
 @test_throws ErrorException u0[1]
 
+function test_quadratic(f, u0, alg)
+    cache = init(NonlinearProblem(f, u0, 4.0), alg)
+    sol = solve!(cache)
+    @test sol.retcode == ReturnCode.Success
+    @test sol.u isa JLArray
+    @test Array(sol.u) ≈ [2.0, 2.0]
+    @test !(sol.alg.jvp_autodiff isa AutoFiniteDiff)
+
+    reinit!(cache, u0; p = 9.0)
+    sol = solve!(cache)
+    @test sol.retcode == ReturnCode.Success
+    return @test Array(sol.u) ≈ [3.0, 3.0]
+end
+
 @testset "$(nameof(f)), $(name)" for f in (quadratic, quadratic!), (name, alg) in (
             "NewtonRaphson" => NewtonRaphson(),
             "NewtonRaphson, ForwardDiff" => NewtonRaphson(autodiff = AutoForwardDiff()),
-            "NewtonRaphson, PolyesterForwardDiff" =>
-            NewtonRaphson(autodiff = AutoPolyesterForwardDiff()),
             "NewtonRaphson, GMRES" => NewtonRaphson(linsolve = KrylovJL_GMRES()),
             "TrustRegion" => TrustRegion(),
             "TrustRegion, GMRES" => TrustRegion(
@@ -30,17 +41,7 @@ u0 = JLArray([1.0, 2.0])
                 vjp_autodiff = AutoFiniteDiff()
             ),
         )
-    cache = init(NonlinearProblem(f, u0, 4.0), alg)
-    sol = solve!(cache)
-    @test sol.retcode == ReturnCode.Success
-    @test sol.u isa JLArray
-    @test Array(sol.u) ≈ [2.0, 2.0]
-    @test !(sol.alg.jvp_autodiff isa AutoFiniteDiff)
-
-    reinit!(cache, u0; p = 9.0)
-    sol = solve!(cache)
-    @test sol.retcode == ReturnCode.Success
-    @test Array(sol.u) ≈ [3.0, 3.0]
+    test_quadratic(f, u0, alg)
 end
 
 @testset "Strided JLArray view" begin
@@ -70,4 +71,10 @@ end
     sol = allowscalar(() -> solve(prob, BoundedTrustRegion(; autodiff = ad)))
     @test sol.retcode == ReturnCode.Success
     @test Array(sol.u) ≈ [0.5, 0.5]
+end
+
+using PolyesterForwardDiff: PolyesterForwardDiff
+
+@testset "$(nameof(f)), NewtonRaphson, PolyesterForwardDiff" for f in (quadratic, quadratic!)
+    test_quadratic(f, u0, NewtonRaphson(autodiff = AutoPolyesterForwardDiff()))
 end
