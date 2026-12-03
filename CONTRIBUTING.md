@@ -1,5 +1,12 @@
   - This repository follows the [SciMLStyle](https://github.com/SciML/SciMLStyle) and the SciML [ColPrac](https://github.com/SciML/ColPrac).
-  - Install JuliaFormatter in a separate Julia project. Before committing, run `julia --project=/path/to/formatter-project -e 'using JuliaFormatter; format(pwd())'` from the repository root.
+  - Install [Runic](https://github.com/fredrikekre/Runic.jl) in its own Julia environment using
+    `julia --startup-file=no --project=@runic -e 'using Pkg; Pkg.add("Runic")'`.
+    Before committing, run the following command from the repository root.
+
+    ```sh
+    julia --startup-file=no --project=@runic -e 'using Runic; exit(Runic.main(ARGS))' -- --inplace .
+    ```
+
   - Add tests for any new features.
   - Additional help on contributing to the numerical solvers can be found at https://docs.sciml.ai/NonlinearSolve/stable/
 
@@ -30,7 +37,7 @@ using Pkg
 packages = (
     "SciMLJacobianOperators", "BracketingNonlinearSolve", "NonlinearSolveBase",
     "SimpleNonlinearSolve", "NonlinearSolveFirstOrder", "NonlinearSolveSpectralMethods",
-    "NonlinearSolveQuasiNewton"
+    "NonlinearSolveQuasiNewton",
 )
 Pkg.develop([Pkg.PackageSpec(; path = joinpath("lib", name)) for name in packages])
 Pkg.test()
