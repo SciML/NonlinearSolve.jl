@@ -400,6 +400,9 @@ run_tests(;
         @safetestset "AD selection for states without fast scalar indexing" include(
             "nonscalar_autodiff.jl"
         )
+        @safetestset "Jacobian evaluation leaves the residual untouched" include(
+            "jacobian_private_fu.jl"
+        )
         @safetestset "Non-finite objective protective break" include(
             "nonfinite_objective.jl"
         )

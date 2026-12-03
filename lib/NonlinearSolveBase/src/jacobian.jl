@@ -47,7 +47,7 @@ function construct_jacobian_cache(
     )
     needs_jac = linsolve_needs_jac || concrete_jac(alg)
 
-    fu_cache = Utils.safe_similar(fu)
+    fu_cache = fu
 
     if op_jac === nothing && !has_analytic_jac && needs_jac
         autodiff === nothing && (autodiff = _select_jacobian_autodiff(prob, u))
@@ -62,6 +62,7 @@ function construct_jacobian_cache(
             f = @set f.f = get_raw_f(f.f)
         end
         di_extras = if SciMLBase.isinplace(f)
+            fu_cache = Utils.safe_similar(fu)
             DI.prepare_jacobian(f, fu_cache, autodiff, u, Constant(p), strict = Val(false))
         else
             DI.prepare_jacobian(f, autodiff, u, Constant(p), strict = Val(false))
@@ -122,7 +123,7 @@ function construct_jacobian_cache(
     end
 
     J_destination = jacobian_destination(J, autodiff)
-    return JacobianCache(J, J_destination, f, fu, p, stats, autodiff, di_extras)
+    return JacobianCache(J, J_destination, f, fu_cache, p, stats, autodiff, di_extras)
 end
 
 function construct_jacobian_cache(
