@@ -84,13 +84,7 @@ function CommonSolve.init(
         prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg;
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
     )
-    probs = map(_concrete_scc_problem, prob.probs)
-    # Keep the caller's container eltype so homogeneous and heterogeneous
-    # block vectors share one `_scc_solve`/`step!` instance, matching `scc_solve_up`.
-    if probs isa AbstractVector && all(Base.Fix2(isa, eltype(prob.probs)), probs)
-        probs = copyto!(similar(prob.probs), probs)
-    end
-    concrete_prob = SciMLBase.remake(prob; probs)
+    concrete_prob = __scc_concretize(prob)
     return SCCNonlinearCache(concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1)
 end
 
@@ -110,14 +104,17 @@ function scc_solve_up(
         prob::SciMLBase.SCCNonlinearProblem, sensealg, u0, p, alg::SCCAlg;
         kwargs...
     )
+    return _scc_solve(__scc_concretize(prob), alg; kwargs...)
+end
+
+function __scc_concretize(prob::SciMLBase.SCCNonlinearProblem)
     probs = map(_concrete_scc_problem, prob.probs)
     # Keep the caller's container eltype so homogeneous and heterogeneous
-    # block vectors share one `_scc_solve` instance.
+    # block vectors share one `_scc_solve`/`step!` instance.
     if probs isa AbstractVector && all(Base.Fix2(isa, eltype(prob.probs)), probs)
         probs = copyto!(similar(prob.probs), probs)
     end
-    concrete_prob = SciMLBase.remake(prob; probs)
-    return _scc_solve(concrete_prob, alg; kwargs...)
+    return SciMLBase.remake(prob; probs)
 end
 
 function _concrete_scc_problem(prob::Union{NonlinearProblem, NonlinearLeastSquaresProblem})
@@ -317,8 +314,9 @@ Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
 block-sequential structure and the same limitation).
 """
-mutable struct SCCNonlinearCache{P, A, K}
-    prob::P
+mutable struct SCCNonlinearCache{A, K}
+    # `remake` in `reinit!` can change the problem's type.
+    prob::SciMLBase.SCCNonlinearProblem
     const alg::A
     const kwargs::K
     sols
@@ -326,12 +324,16 @@ mutable struct SCCNonlinearCache{P, A, K}
 end
 
 function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
-    probs = cache.prob.probs
+    return _scc_step!(cache, cache.prob; kwargs...)
+end
+
+function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem; kwargs...)
+    probs = prob.probs
     cache.idx > length(probs) && return cache
     i = cache.idx
     sols_so_far = probs isa Tuple ? cache.sols : view(cache.sols, 1:(i - 1))
     _sol = solve_single_scc(
-        cache.alg, probs[i], cache.prob.explicitfuns![i], sols_so_far;
+        cache.alg, probs[i], prob.explicitfuns![i], sols_so_far;
         cache.kwargs..., kwargs...
     )
     if probs isa Tuple
@@ -343,8 +345,10 @@ function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
     return cache
 end
 
-function CommonSolve.solve!(cache::SCCNonlinearCache)
-    probs = cache.prob.probs
+CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve!(cache, cache.prob)
+
+function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
+    probs = prob.probs
     if cache.idx == 1 && isempty(cache.sols)
         # No stepping has happened yet: build the per-block solutions with the same
         # driver `solve(prob, alg)` uses (the `@generated` Cartesian unrolling for a
@@ -353,18 +357,18 @@ function CommonSolve.solve!(cache::SCCNonlinearCache)
         # the cache so a *second* `solve!` (or a completion no-op `step!` followed by
         # `solve!`) recombines the real solutions instead of an empty history.
         sols = if probs isa Tuple
-            iteratively_build_sols(cache.alg, probs, Tuple(cache.prob.explicitfuns!), Val(length(probs)); cache.kwargs...)
+            iteratively_build_sols(cache.alg, probs, Tuple(prob.explicitfuns!), Val(length(probs)); cache.kwargs...)
         else
-            iteratively_build_sols(cache.alg, probs, cache.prob.explicitfuns!; cache.kwargs...)
+            iteratively_build_sols(cache.alg, probs, prob.explicitfuns!; cache.kwargs...)
         end
         cache.sols = sols
         cache.idx = length(probs) + 1
-        return __scc_combine_sols(cache.prob, cache.alg, sols)
+        return __scc_combine_sols(prob, cache.alg, sols)
     end
     while cache.idx <= length(probs)
-        SciMLBase.step!(cache)
+        _scc_step!(cache, prob)
     end
-    return __scc_combine_sols(cache.prob, cache.alg, cache.sols)
+    return __scc_combine_sols(prob, cache.alg, cache.sols)
 end
 
 """
@@ -386,7 +390,7 @@ function SciMLBase.reinit!(
         cache::SCCNonlinearCache, u0 = missing; p = missing
     )
     if u0 !== missing || p !== missing
-        cache.prob = SciMLBase.remake(cache.prob; u0, p)
+        cache.prob = __scc_concretize(SciMLBase.remake(cache.prob; u0, p))
     end
     cache.sols = __scc_fresh_sols(cache.prob.probs)
     cache.idx = 1

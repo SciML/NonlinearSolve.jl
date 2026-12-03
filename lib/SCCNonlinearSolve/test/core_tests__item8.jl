@@ -3,6 +3,50 @@ include("setup_corerootfindtesting.jl")
 
 using NonlinearSolveFirstOrder
 using FunctionWrappers: FunctionWrapper
+using ForwardDiff: ForwardDiff
+import NonlinearSolve
+
+struct ReinitParameters
+    target::Float64
+end
+
+struct ReinitOtherParameters
+    target::Float64
+    unused::Int
+end
+
+reinit_residual1!(du, u, p) = (du[1] = u[1]^2 - p.target; nothing)
+reinit_residual2!(du, u, p) = (du[1] = u[1]^2 - 4p.target; nothing)
+
+function despecialized_scc_problem(container)
+    p = ReinitParameters(4.0)
+    block(residual!, specialize) = NonlinearProblem(
+        NonlinearFunction{true, specialize}(residual!), [1.0], p
+    )
+    block1 = block(reinit_residual1!, SciMLBase.AutoDespecialize)
+    block2 = block(
+        reinit_residual2!,
+        container === :mixed_vector ? SciMLBase.AutoSpecialize : SciMLBase.AutoDespecialize
+    )
+    explicitfuns = (Returns(nothing), Returns(nothing))
+    probs = (block1, block2)
+    if container !== :tuple
+        probs, explicitfuns = collect(probs), collect(explicitfuns)
+    end
+    return SciMLBase.SCCNonlinearProblem(probs, explicitfuns, p, true)
+end
+
+function f_coupled_8(du, u, p)
+    du[1] = cos(u[2]) - u[1]
+    du[2] = sin(u[1] + u[2]) + u[2]
+    du[3] = 2u[4] + u[3] + 1.0
+    du[4] = u[5]^2 + u[4]
+    du[5] = u[3]^2 + u[5]
+    du[6] = u[1] + u[2] + u[3] + u[4] + u[5] + 2.0u[6] + 2.5u[7] + 1.5u[8]
+    du[7] = u[1] + u[2] + u[3] + 2.0u[4] + u[5] + 4.0u[6] - 1.5u[7] + 1.5u[8]
+    du[8] = u[1] + 2.0u[2] + 3.0u[3] + 5.0u[4] + 6.0u[5] + u[6] - u[7] - u[8]
+    return nothing
+end
 
 function manual_scc_problem()
     function f1(du, u, p)
@@ -26,7 +70,7 @@ function manual_scc_problem()
 
     p = zeros(3)
     A3 = [2.0 2.5 1.5; 4.0 -1.5 1.5; 1.0 -1.0 -1.0]
-    prob3 = LinearProblem(A3, p, zeros(3))
+    prob3 = LinearProblem(A3, p, p; u0 = zeros(3))
     function explicitfun3(p, sols)
         p[1] = -(sols[1][1] + sols[1][2] + sols[2][1] + sols[2][2] + sols[2][3])
         p[2] = -(sols[1][1] + sols[1][2] + sols[2][1] + 2.0sols[2][2] + sols[2][3])
@@ -62,10 +106,10 @@ end
     @test sol_init.u == sol_direct.u
     @test sol_init.resid == sol_direct.resid
     @test sol_init.retcode == sol_direct.retcode
+    @test sol_init.u ≈ solve(NonlinearProblem(f_coupled_8, zeros(8)), NewtonRaphson()).u
 
     # `init(prob)`/`init(prob, NewtonRaphson())` mirror `solve`'s own default-algorithm
     # dispatch chain.
-    import NonlinearSolve # Required for Default
     @test solve!(init(sccprob)).u == sol_direct.u
     @test solve!(init(sccprob, NewtonRaphson())).u == sol_direct.u
 end
@@ -306,6 +350,44 @@ end
         )
         cache = init(sccprob, alg)
         @test_throws ArgumentError SciMLBase.reinit!(cache; p = [4.0])
+    end
+
+    @testset "AutoDespecialize blocks, $container, $(nameof(typeof(blockalg)))" for container in
+            (:tuple, :vector, :mixed_vector),
+            blockalg in (NewtonRaphson(), NonlinearSolve.SimpleNewtonRaphson())
+
+        sccprob = despecialized_scc_problem(container)
+        replacements = (
+            (new_u0, missing),
+            (missing, ReinitParameters(9.0)),
+            (new_u0, ReinitOtherParameters(16.0, 7)),
+        )
+        for (u0, p) in replacements
+            fresh = solve(SciMLBase.remake(sccprob; u0, p), blockalg)
+            cache = init(sccprob, blockalg)
+            step!(cache)
+            SciMLBase.reinit!(cache, u0; p)
+            @test cache.prob.probs[1].p isa SciMLBase.DespecializedParameters
+            @test isempty(cache.sols)
+            @test solve!(cache).u ≈ fresh.u
+        end
+    end
+
+    @testset "type-changing reinit!: $name" for (name, u0, p) in (
+            ("Tuple p", missing, (9.0,)),
+            ("Float32 u0", Float32[-1.0, -1.0], missing),
+            ("Dual p", missing, [ForwardDiff.Dual(9.0, 1.0)]),
+        )
+        sccprob = make_aliased_prob()
+        fresh = solve(SciMLBase.remake(sccprob; u0, p), alg)
+
+        cache = init(sccprob, alg)
+        step!(cache)
+        SciMLBase.reinit!(cache, u0; p)
+        @test isempty(cache.sols)
+        sol = solve!(cache)
+        @test typeof(sol.u) == typeof(fresh.u)
+        @test sol.u == fresh.u
     end
 end
 
