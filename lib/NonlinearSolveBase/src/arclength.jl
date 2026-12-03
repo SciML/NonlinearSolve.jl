@@ -107,9 +107,10 @@ Keyword arguments:
     and it is what prevents the secant predictor from overshooting onto a different branch
     ("path jumping"). This is the analogue of OpenModelica's homotopy bend parameter.
   - `predictor`: how the initial guess for each corrector is extrapolated along the path.
-    `:secant` (default) uses the secant through the last two accepted points, bootstrapped
-    from a pure-``λ`` step — derivative-free, but the bootstrap step cannot round a fold
-    located within the very first step, and it is not curvature-checked. `:tangent`
+    `:secant` (default) uses the secant through the last two accepted points. Its first
+    step, which has no history yet, uses the true path tangent (below) with a short step
+    of `initial_step_factor / 100` of the span, so every step, including the first, is
+    curvature-checked and cannot silently jump to another branch. `:tangent`
     instead computes the true path tangent at the current point as the (oriented) null
     vector of the augmented Jacobian ``[∂H/∂u | ∂H/∂λ]``, which stays well-defined at a
     fold (where the tangent is vertical in ``λ``). It is obtained from the bordered
@@ -155,7 +156,8 @@ Keyword arguments:
 When the solver cannot reach `λspan[2]`, the returned solution carries a failure retcode
 and its `u` is the last converged curve point.
 
-With the default `:secant` predictor the continuation is derivative-free in the predictor;
+With the default `:secant` predictor the continuation is derivative-free in the predictor
+after the first step (which takes one tangent from the augmented Jacobian);
 the augmented corrector obtains the derivatives it needs through the inner solver's own
 differentiation, exactly as a standard `NonlinearProblem` would. The `:tangent` predictor
 additionally differentiates the homotopy through `autodiff` to build the augmented
@@ -714,6 +716,10 @@ function CommonSolve.solve(
     min_ds = alg.min_ds === nothing ? sqrt(eps(λT)) : λT(alg.min_ds)
     max_ds = λT(alg.max_step_factor) * abs(span)
     ds = min(λT(alg.initial_step_factor) * abs(span), max_ds)
+    # Take a cautious first step: a long first step can land on a neighbouring branch
+    # that the bend-angle test cannot distinguish (#1396). Adaptive growth recovers
+    # the nominal step size within a few accepted steps.
+    ds = max(min_ds, ds / 100)
     sλ = λT(sign(span))
     cos_reject = Tx(cos(alg.max_angle))         # turn beyond max_angle ⇒ reject + shrink
     cos_grow = Tx(cos(alg.max_angle / 3))       # turn below max_angle/3 ⇒ allow growth
@@ -738,12 +744,13 @@ function CommonSolve.solve(
     # one reusable Jacobian cache (via NonlinearSolve's own tooling) for the tangent
     # predictor; nothing for the derivative-free secant.
     stats = NLStats(0, 0, 0, 0, 0)
-    jac_cache = use_tangent ? _arclength_jac_cache(prob, alg, path_jac, xcur, n, stats) :
-        nothing
+    # The first step always uses the true tangent (the secant has no history yet, and a
+    # blind pure-λ bootstrap can jump branches, #1396), so both predictors need these.
+    jac_cache = _arclength_jac_cache(prob, alg, path_jac, xcur, n, stats)
     # Reused by every predictor step: the bordered-tangent workspace (matrix, rhs,
     # solution, and the shared linear-solver cache) for the tangent, and `tscratch` for
     # the secant chord. Allocated once here so the loop only reuses memory.
-    btc = use_tangent ? _bordered_tangent_cache(alg, prob.p, Tx, n, stats) : nothing
+    btc = _bordered_tangent_cache(alg, prob.p, Tx, n, stats)
     tscratch = Vector{Tx}(undef, n + 1)
     # orientation reference for the tangent predictor: seed toward λend so the first
     # tangent continues into the span (pure-λ direction picks the correct sign). A
@@ -805,11 +812,13 @@ function CommonSolve.solve(
 
     for _ in 1:(alg.maxsteps)
         # Predictor direction τ (θ-metric unit, length n+1).
-        if use_tangent
+        if use_tangent || !have_prev
             # True path tangent (null vector of the augmented Jacobian), oriented to
-            # continue τ; accurate from the first step and well-defined at a fold.
+            # continue τ; accurate from the first step and well-defined at a fold. Used
+            # every step for :tangent, and for the first step of :secant so the
+            # bend-angle test below applies from the start (#1396).
             _arclength_tangent!(btc, τ, jac_cache, xcur, wu, wλ, n)
-        elseif have_prev
+        else
             # Secant through the last two accepted points (chord built in scratch,
             # normalized into the reused τ buffer).
             @. tscratch = xcur - xprev
@@ -819,9 +828,6 @@ function CommonSolve.solve(
             else
                 copyto!(τ, τseed)
             end
-        else
-            # Bootstrap: a pure-λ step toward λend (no history for a secant yet).
-            copyto!(τ, τseed)
         end
 
         @. xpred = xcur + ds * τ
@@ -842,14 +848,13 @@ function CommonSolve.solve(
             # Curvature control: the realized step direction vs. the predictor measures the
             # path's turn. A large turn means either real high curvature or that the
             # corrector jumped to another branch — both call for a smaller step, so reject
-            # and bisect. The gate needs a trustworthy predictor: the tangent is accurate
-            # from the first step, but the secant only becomes meaningful once there is
-            # history (its pure-λ bootstrap is legitimately misaligned with a sloped branch).
-            trust = use_tangent || have_prev
-            cosang = (trust && nchord > 0) ?
+            # and bisect. Every predictor direction (including the first step, which
+            # always uses the true tangent) is a real path direction, so the gate always
+            # applies.
+            cosang = nchord > 0 ?
                 clamp(_theta_dot(τ, tscratch, wu, wλ, n) / nchord, -one(Tx), one(Tx)) :
                 one(Tx)
-            if trust && cosang < cos_reject && alg.adaptive && ds / 2 >= min_ds
+            if cosang < cos_reject && alg.adaptive && ds / 2 >= min_ds
                 ds = ds / 2
                 streak = 0
                 continue
