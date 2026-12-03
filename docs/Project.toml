@@ -60,6 +60,9 @@ path = "../lib/NonlinearSolveSciPy"
 [sources.NonlinearSolveSpectralMethods]
 path = "../lib/NonlinearSolveSpectralMethods"
 
+[sources.SCCNonlinearSolve]
+path = "../lib/SCCNonlinearSolve"
+
 [sources.SciMLJacobianOperators]
 path = "../lib/SciMLJacobianOperators"
 
@@ -84,7 +87,7 @@ MPI = "0.20"
 NonlinearSolve = "4"
 NonlinearSolveBase = "1.15, 2"
 NonlinearSolveFirstOrder = "1, 2"
-NonlinearSolveHomotopyContinuation = "0.1"
+NonlinearSolveHomotopyContinuation = "0.2"
 NonlinearSolveQuasiNewton = "1"
 NonlinearSolveSciPy = "1"
 NonlinearSolveSpectralMethods = "1"
