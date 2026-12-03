@@ -71,17 +71,24 @@ function check_termination(cache, fx, x, xo, _, ::AbstractNonlinearTerminationMo
     return solved, ifelse(solved, cache.retcode, ReturnCode.Default), fx, x
 end
 function check_termination(cache, fx, x, xo, _, ::AbstractSafeNonlinearTerminationMode)
-    return cache(fx, x, xo), cache.retcode, fx, x
+    solved = cache(fx, x, xo)
+    return solved, fresh_retcode(cache.retcode), fx, x
 end
 function check_termination(
         cache, fx, x, xo, prob, ::AbstractSafeBestNonlinearTerminationMode
     )
-    if cache(fx, x, xo)
+    solved = cache(fx, x, xo)
+    if !ReactantCore.within_compile()
+        solved || return false, ReturnCode.Default, fx, x
         x = cache.u
         fx = NLBUtils.evaluate_f!!(prob, fx, x)
         return true, cache.retcode, fx, x
     end
-    return false, ReturnCode.Default, fx, x
+    x_best = fresh(cache.u)
+    fx_best = NLBUtils.evaluate_f(prob, x_best)
+    return solved, ifelse(solved, cache.retcode, ReturnCode.Default),
+        NonlinearSolveBase.select(solved, fx_best, fx),
+        NonlinearSolveBase.select(solved, x_best, x)
 end
 
 abstract type AbstractJacobianMode end
@@ -223,18 +230,40 @@ end
     init_loop_state(retcode, xs...)
 
 Prepare the state carried by a solver loop: `retcode` and an iteration counter become
-traced under Reactant, and each array in `xs` is made distinct from every other one. Returns
-`(retcode, iterations, xs...)`.
+traced under Reactant, and the traced values reachable from `xs` (arrays, the termination
+cache) are made distinct from every other one. Returns `(retcode, iterations, xs...)`.
 """
 function init_loop_state(retcode, xs...)
     code = retcode isa ReturnCode.T ? NonlinearSolveBase.maybe_traced(retcode) : retcode
-    return code, NonlinearSolveBase.maybe_traced(0),
+    return fresh_retcode(code), NonlinearSolveBase.maybe_traced(0),
         map(fresh, xs)...
 end
 
 # Also needed after `@bb copyto!(dst, src)`, which rebinds `dst = src` for arrays that
 # cannot be indexed into (traced arrays included) and so would alias the two.
 fresh(x) = NonlinearSolveBase.dealias_traced!(x)
+
+# A traced return code is a mutable wrapper, which `fresh` would update in place.
+fresh_retcode(code::ReturnCode.T) = code
+fresh_retcode(code) = ifelse(NonlinearSolveBase.maybe_traced(true), code, code)
+
+"""
+    compiled_linear_solve(J, b)
+
+`J \\ b` during a Reactant compilation. Dense Jacobians, including a constant host matrix
+paired with a traced residual, are solved with the traced least-squares-capable solve that
+the cached solvers use, so non-square least-squares Jacobians work as well.
+"""
+function compiled_linear_solve(J, b)
+    J isa Number && return J \ b
+    if !(J isa AbstractMatrix{eltype(b)})
+        J_traced = similar(b, eltype(b), size(J))
+        J_traced .= J
+        J = J_traced
+    end
+    J isa DenseMatrix || return J \ b
+    return NLBUtils.traced_matrix_solve(J, b)
+end
 
 function factorization_succeeded(fact)
     if ReactantCore.within_compile()

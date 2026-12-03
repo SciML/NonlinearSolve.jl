@@ -74,7 +74,9 @@ function SciMLBase.__solve(
     jac_cache = Utils.prepare_jacobian(prob, autodiff, fx_cache, x)
     J = nothing
 
-    retcode, iterations, x, fx, xo = Utils.init_loop_state(retcode, x, fx, xo)
+    retcode, iterations, tc_cache, x, fx, xo = Utils.init_loop_state(
+        retcode, tc_cache, x, fx, xo
+    )
     fx_sol, x_sol = Utils.fresh(fx_sol), Utils.fresh(x_sol)
 
     ReactantCore.@trace track_numbers = false while (!solved) & (iterations < maxiters)
@@ -104,5 +106,5 @@ end
 
 function compiled_newton_direction(prob, autodiff, fx_cache, x, jac_cache, fx)
     J = Utils.compute_jacobian!!(nothing, prob, autodiff, fx_cache, x, jac_cache)
-    return NLBUtils.restructure(x, J \ NLBUtils.safe_vec(fx))
+    return NLBUtils.restructure(x, Utils.compiled_linear_solve(J, NLBUtils.safe_vec(fx)))
 end

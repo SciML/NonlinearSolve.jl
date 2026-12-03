@@ -33,8 +33,8 @@ function SciMLBase.__solve(
     J = one.(x)
     @bb δx² = similar(x)
 
-    retcode, iterations, x, δx, fprev, xo, J, δx² = Utils.init_loop_state(
-        ReturnCode.Default, x, δx, fprev, xo, J, δx²
+    retcode, iterations, tc_cache, x, δx, fprev, xo, J, δx² = Utils.init_loop_state(
+        ReturnCode.Default, tc_cache, x, δx, fprev, xo, J, δx²
     )
 
     ReactantCore.@trace track_numbers = false while (!solved) & (iterations < maxiters)

@@ -159,3 +159,81 @@ end
         end
     end
 end
+
+@testset "Simple solvers with safe termination modes" begin
+    f(u, p) = u .* u .- p
+    jac(u, p) = diagm(2 .* u)
+    modes = (
+        AbsNormSafeTerminationMode(Base.Fix1(maximum, abs)),
+        RelNormSafeTerminationMode(Base.Fix1(maximum, abs)),
+        AbsNormSafeBestTerminationMode(Base.Fix1(maximum, abs)),
+        RelNormSafeBestTerminationMode(Base.Fix1(maximum, abs)),
+    )
+    algs = (SimpleNewtonRaphson(), SimpleBroyden(), SimpleKlement(), SimpleTrustRegion(), SimpleHalley())
+    u = Float32[1, 1]
+    @testset "$(nameof(typeof(alg))) $(nameof(typeof(mode)))" for alg in algs, mode in modes
+        run(u, p) = solve(
+            NonlinearProblem(NonlinearFunction(f; jac), u, p), alg;
+            termination_condition = mode, abstol = 1.0f-5, reltol = 1.0f-5
+        )
+        compiled = Reactant.@compile run(Reactant.to_rarray(u), Reactant.to_rarray(Float32[2]))
+        for (p, code) in ((Float32[2], ReturnCode.Success), (Float32[NaN], ReturnCode.Unstable))
+            host = run(u, p)
+            sol = compiled(Reactant.to_rarray(u), Reactant.to_rarray(p))
+            @test host.retcode == sol.retcode == code
+            @test isapprox(Array(sol.u), host.u; nans = true)
+            @test isapprox(Array(sol.resid), host.resid; atol = 1.0f-5, nans = true)
+            if code == ReturnCode.Success
+                @test host.u ≈ fill(sqrt(2.0f0), 2)
+            end
+        end
+    end
+end
+
+@testset "One-shot Simple solve with auxiliary initialization" begin
+    function simple_initialized_solve(u, target)
+        residual(x, p) = x .^ 2 .- p.value
+        aux = NonlinearProblem(
+            NonlinearFunction(residual; jac = (x, p) -> diagm(2 .* x)), one.(u),
+            AuxiliaryTarget(target); maxiters = 1
+        )
+        data = SciMLBase.OverrideInitData(aux, nothing, sol -> sol.u, nothing)
+        outer = NonlinearFunction(
+            (x, p) -> x .- 2; jac = (x, p) -> diagm(one.(x)), initialization_data = data
+        )
+        return solve(
+            NonlinearProblem(outer, u), SimpleNewtonRaphson();
+            initializealg = SciMLBase.OverrideInit()
+        )
+    end
+    u = fill(3.0f0, 2)
+    compiled = Reactant.@compile simple_initialized_solve(Reactant.to_rarray(u), Reactant.to_rarray(u))
+    for target in (-1.0f0, 1.0f0)
+        p = fill(target, 2)
+        host = simple_initialized_solve(u, p)
+        sol = compiled(Reactant.to_rarray(u), Reactant.to_rarray(p))
+        @test host.retcode == sol.retcode ==
+            (target < 0 ? ReturnCode.InitialFailure : ReturnCode.Success)
+        @test Array(sol.u) == host.u == fill(target < 0 ? 0.0f0 : 2.0f0, 2)
+        @test Array(sol.resid) == host.resid == host.u .- 2
+    end
+end
+
+@testset "Overdetermined least squares with Simple solvers" begin
+    A = Float32[1 0; 0 1; 1 1]
+    traced = NonlinearFunction((u, p) -> A * (u .^ 2 .- p); jac = (u, p) -> A * diagm(2 .* u))
+    constant = NonlinearFunction((u, p) -> A * u .- p; jac = (u, p) -> A)
+    cases = (
+        (traced, Float32[1.5, 1.5], Float32[1, 4]),
+        (constant, Float32[0, 0], A * Float32[1, 2]),
+    )
+    @testset "$(nameof(typeof(alg))) $(i == 1 ? "traced" : "constant") Jacobian" for alg in (SimpleGaussNewton(), SimpleTrustRegion()), (i, (nf, u, p)) in enumerate(cases)
+        run(u, p) = solve(NonlinearLeastSquaresProblem(nf, u, p), alg; abstol = 1.0f-5)
+        host = run(u, p)
+        sol = Reactant.@jit run(Reactant.to_rarray(u), Reactant.to_rarray(p))
+        @test host.retcode == sol.retcode == ReturnCode.Success
+        @test Array(sol.u) ≈ host.u
+        @test host.u ≈ Float32[1, 2]
+        @test Array(sol.resid) ≈ host.resid atol = 1.0f-4
+    end
+end

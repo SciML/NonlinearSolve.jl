@@ -183,7 +183,7 @@ function internal_static_solve(
     if alg.alpha === nothing
         fx_norm = L2_NORM(fx)
         x_norm = L2_NORM(x)
-        init_α = ifelse(fx_norm ≥ 1.0e-5, max(x_norm, T(true)) / (2 * fx_norm), T(true))
+        init_α = T(ifelse(fx_norm ≥ 1.0e-5, max(x_norm, one(x_norm)) / (2 * fx_norm), one(x_norm)))
     else
         init_α = inv(alg.alpha)
     end

@@ -40,3 +40,22 @@ end
     @test sol.u == [1, 99 // 100]
     @test sol.resid == resid
 end
+
+@testset "SimpleBroyden real dense updates allocate nothing per iteration" begin
+    prob = NonlinearProblem(quadratic_f!, ones(128), 2.0)
+    for maxiters in (2, 5)
+        @test solve(prob, SimpleBroyden(); maxiters).retcode == ReturnCode.MaxIters
+    end
+    short = @allocated solve(prob, SimpleBroyden(); maxiters = 2)
+    long = @allocated solve(prob, SimpleBroyden(); maxiters = 5)
+    @test long == short
+end
+
+@testset "$(nameof(typeof(alg))) default alpha with complex states" for alg in (
+        SimpleBroyden(), SimpleLimitedMemoryBroyden(),
+    )
+    prob = NonlinearProblem(quadratic_f, ComplexF64[1 + 0.5im, 0.5 + 1im], 2im)
+    sol = solve(prob, alg)
+    @test sol.retcode == ReturnCode.Success
+    @test maximum(abs, quadratic_f(sol.u, 2im)) < 1.0e-9
+end

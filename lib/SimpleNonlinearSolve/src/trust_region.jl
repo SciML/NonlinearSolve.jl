@@ -136,8 +136,9 @@ function SciMLBase.__solve(
     solved, retcode, fx_sol, x_sol = Utils.check_termination(
         tc_cache, fx, x, xo, prob
     )
-    retcode, iterations, x, xo, fx, J, H, g, Hδ, δsd, δN_δsd, δN = Utils.init_loop_state(
-        retcode, x, xo, fx, J, H, g, Hδ, δsd, δN_δsd, δN
+    retcode, iterations, tc_cache, x, xo, fx, J, H, g, Hδ, δsd, δN_δsd,
+        δN = Utils.init_loop_state(
+        retcode, tc_cache, x, xo, fx, J, H, g, Hδ, δsd, δN_δsd, δN
     )
     dogleg_cache = (; δsd, δN_δsd, δN)
     fx_sol, x_sol = Utils.fresh(fx_sol), Utils.fresh(x_sol)
@@ -203,7 +204,12 @@ function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
     end
 
     # Compute the Newton step
-    @bb δN .= NLBUtils.restructure(δN, J \ NLBUtils.safe_vec(f))
+    δN_dir = if ReactantCore.within_compile()
+        Utils.compiled_linear_solve(J, NLBUtils.safe_vec(f))
+    else
+        J \ NLBUtils.safe_vec(f)
+    end
+    @bb δN .= NLBUtils.restructure(δN, δN_dir)
     @bb δN .*= -1
 
     # Under Reactant no branch can be taken on the traced norms, so every candidate step is

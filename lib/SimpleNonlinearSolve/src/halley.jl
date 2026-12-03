@@ -71,8 +71,8 @@ function SciMLBase.__solve(
     end
 
     J = Utils.compute_jacobian!!(nothing, prob, autodiff, fx_cache, x, jac_cache)
-    retcode, iterations, x, fx, xo, J, cᵢ = Utils.init_loop_state(
-        ReturnCode.Default, x, fx, xo, J, cᵢ
+    retcode, iterations, tc_cache, x, fx, xo, J, cᵢ = Utils.init_loop_state(
+        ReturnCode.Default, tc_cache, x, fx, xo, J, cᵢ
     )
     fx_sol, x_sol = Utils.fresh(fx), Utils.fresh(x)
     unstable = NonlinearSolveBase.maybe_traced(false)
