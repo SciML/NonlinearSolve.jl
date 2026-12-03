@@ -35,6 +35,14 @@ algs = (
         @test SciMLBase.successful_retcode(CommonSolve.solve!(cache))
     end
 
+    for prob in probs, recompute in (true, false)
+        cache = CommonSolve.init(prob, alg)
+        calls, njacs = ad_calls[], cache.stats.njacs
+        CommonSolve.step!(cache; recompute_jacobian = recompute)
+        @test (ad_calls[] > calls) == recompute
+        @test cache.stats.njacs - njacs == recompute
+    end
+
     cache = CommonSolve.init(probs[1], alg)
     cache.u .= 2 .* u0
     calls = ad_calls[]

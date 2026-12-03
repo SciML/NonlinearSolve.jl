@@ -75,6 +75,16 @@ end
     @test njacs == 0
 end
 
+@testset "recompute_jacobian overrides reuse of the Jacobian from init" begin
+    for alg in algs, prob in dense_probs, recompute in (true, false)
+        cache = CommonSolve.init(prob, alg)
+        calls, njacs = ad_calls[], cache.stats.njacs
+        CommonSolve.step!(cache; recompute_jacobian = recompute)
+        @test (ad_calls[] > calls) == recompute
+        @test cache.stats.njacs - njacs == recompute
+    end
+end
+
 @testset "a moved or reinitialized state invalidates the Jacobian from init" begin
     cache = CommonSolve.init(dense_probs[1], NewtonRaphson())
     cache.u .= 2 .* u0

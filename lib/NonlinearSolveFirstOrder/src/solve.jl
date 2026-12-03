@@ -417,7 +417,9 @@ function InternalAPI.step!(
         new_jacobian = policy_driven ? cache.make_new_jacobian : recompute_jacobian
         # `u_cache` is compared because a polyalgorithm with `alias_u0 = true` shares `u`
         # between its subcaches, so an earlier subalgorithm may have moved it.
-        if new_jacobian && !(cache.initial_jacobian_valid && cache.u == cache.u_cache)
+        reuse_initial = policy_driven && cache.initial_jacobian_valid &&
+            cache.u == cache.u_cache
+        if new_jacobian && !reuse_initial
             J = cache.jac_cache(cache.u)
         else
             J = reused_jacobian(cache.jac_cache, cache.u)
