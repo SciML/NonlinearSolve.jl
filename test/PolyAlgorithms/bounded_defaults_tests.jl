@@ -31,10 +31,12 @@ end
         NonlinearLeastSquaresProblem((u, p) -> sum(u) - p, [0.25, 0.25], 1.0; lb = 0.0, ub = 1.0),
     )
     for prob in problems, cached in (false, true)
-        sol = cached ? solve!(init(prob)) : solve(prob)
-        @test SciMLBase.successful_retcode(sol)
-        @test sol.u ≈ (prob.u0 isa Number ? 1.0 : [0.5, 0.5])
-        @test typeof(sol.u) == typeof(prob.u0)
+        @testset "State $(typeof(prob.u0)), cached = $cached" begin
+            sol = cached ? solve!(init(prob)) : solve(prob)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.u ≈ (prob.u0 isa Number ? 1.0 : [0.5, 0.5])
+            @test typeof(sol.u) == typeof(prob.u0)
+        end
     end
 end
 
@@ -60,72 +62,6 @@ end
     end
 end
 
-@testset "Mixed-shape recovery preserves compatible nested stages" begin
-    f(u, p) = [u - 0.75]
-    jac(u, p) = u < 0.25 ? throw(DomainError(u)) : reshape([1.0], 1, 1)
-    prob = NonlinearProblem(NonlinearFunction{false}(f; jac), 0.0; lb = 0.0, ub = 1.0)
-    preferred = NonlinearSolvePolyAlgorithm((BoundedGaussNewton(),))
-    slow = BoundedGaussNewton(;
-        globalization = :trustregion, initial_trust_radius = 0.01, max_trust_radius = 0.01
-    )
-    alg = SobolMultistart(
-        NonlinearSolvePolyAlgorithm((preferred, slow)); nstarts = 2, restoration = false
-    )
-    for cached in (false, true)
-        sol = cached ? solve!(init(prob, alg; maxiters = 1)) : solve(prob, alg; maxiters = 1)
-        @test SciMLBase.successful_retcode(sol)
-        @test sol.u == 0.75
-        @test sol.resid == [0.0]
-    end
-end
-
-@testset "Mixed-shape recovery filters nested doglegs" begin
-    prob = NonlinearProblem((u, p) -> [u - 0.75], 0.25; lb = 0.0, ub = 1.0)
-    dogleg = BoundedTrustRegion()
-    gauss_newton = BoundedGaussNewton()
-    direct_alg = solve(prob, gauss_newton).alg
-    dogleg_only = NonlinearSolvePolyAlgorithm((dogleg,))
-    excluded = NonlinearSolvePolyAlgorithm((gauss_newton, dogleg); start_index = 2)
-    nested = NonlinearSolvePolyAlgorithm((dogleg, gauss_newton); store_original = Val(true))
-    cases = (
-        drop_nested = (dogleg_only, gauss_newton),
-        drop_direct_and_nested = (dogleg, dogleg_only, gauss_newton),
-        skip_ineligible = (excluded, gauss_newton),
-        keep_nested = (nested, gauss_newton),
-    )
-    for (name, stages) in pairs(cases), cached in (false, true)
-        @testset "$name (cached = $cached)" begin
-            local_alg = NonlinearSolvePolyAlgorithm(stages; store_original = Val(true))
-            alg = SobolMultistart(local_alg; nstarts = 2, restoration = false)
-            sol = cached ? solve!(init(prob, alg)) : solve(prob, alg)
-            @test SciMLBase.successful_retcode(sol)
-            @test sol.u == 0.75
-            @test sol.resid == [0.0]
-            winner = sol.original.original
-            if name === :keep_nested
-                @test winner.alg isa NonlinearSolvePolyAlgorithm
-                winner = winner.original
-            end
-            @test winner.alg === direct_alg
-        end
-    end
-end
-
-@testset "Mixed-shape recovery filters nested restoration doglegs" begin
-    prob = NonlinearProblem((u, p) -> [u - 0.75], 0.0; lb = 0.0, ub = 1.0)
-    dogleg = BoundedTrustRegion()
-    local_alg = NonlinearSolvePolyAlgorithm((dogleg, BoundedGaussNewton(; gtol = 10.0)))
-    nested = NonlinearSolvePolyAlgorithm((dogleg,))
-    restoration_alg = NonlinearSolvePolyAlgorithm((nested, BoundedGaussNewton()))
-    alg = SobolMultistart(local_alg; nstarts = 1, restoration_alg)
-    for cached in (false, true)
-        sol = cached ? solve!(init(prob, alg)) : solve(prob, alg)
-        @test SciMLBase.successful_retcode(sol)
-        @test sol.u == 0.75
-        @test sol.resid == [0.0]
-    end
-end
-
 @testset "One-sided bounds never accept infeasible restoration roots" begin
     residuals = (
         matching = ((u, p) -> u .- p, [0.5]),
@@ -142,29 +78,6 @@ end
         @test SciMLBase.successful_retcode(sol) == (constructor === NonlinearLeastSquaresProblem)
         @test all(sol.u .≈ bound)
         @test typeof(sol.u) == typeof(u0)
-    end
-end
-
-@testset "Mixed-shape fallback keeps polyalgorithm options" begin
-    prob = NonlinearLeastSquaresProblem((u, p) -> [u - p, 1.0], 0.5, 2.0; lb = 0.0, ub = 1.0)
-    for cached in (false, true)
-        excluded = SobolMultistart(
-            NonlinearSolvePolyAlgorithm(
-                (BoundedGaussNewton(), BoundedTrustRegion()); start_index = 2
-            );
-            nstarts = 1
-        )
-        @test_throws MethodError cached ? solve!(init(prob, excluded)) : solve(prob, excluded)
-        stored = SobolMultistart(
-            NonlinearSolvePolyAlgorithm(
-                (BoundedTrustRegion(), BoundedGaussNewton()); store_original = Val(true)
-            );
-            nstarts = 1
-        )
-        sol = cached ? solve!(init(prob, stored)) : solve(prob, stored)
-        @test SciMLBase.successful_retcode(sol)
-        @test sol.u ≈ 1.0
-        @test sol.original.original !== nothing
     end
 end
 
@@ -286,15 +199,20 @@ end
     initprob = NonlinearProblem((u, p) -> u .- 0.75, [0.5]; lb = 0.0, ub = 1.0)
     calls = Ref(0)
     update_init! = (prob, context) -> (calls[] += 1; nothing)
-    initdata = SciMLBase.OverrideInitData(initprob, update_init!, sol -> sol.u, (_, sol) -> 0.75)
-    residual(u, p) = (p == 0.75 || error("initializer has not run"); u .- p)
-    nf = NonlinearFunction(residual; initialization_data = initdata)
-    for constructor in (NonlinearProblem, NonlinearLeastSquaresProblem), cached in (false, true)
-        prob = constructor(nf, [0.1], 0.0; lb = 0.0, ub = 1.0)
+    function residual(u, p)
+        p == 0.75 || error("initializer has not run")
+        return u isa Number ? [u - p] : u .- p
+    end
+    for constructor in (NonlinearProblem, NonlinearLeastSquaresProblem), u0 in (0.1, [0.1]),
+            cached in (false, true)
+        initial_u(sol) = u0 isa Number ? only(sol.u) : sol.u
+        initdata = SciMLBase.OverrideInitData(initprob, update_init!, initial_u, (_, sol) -> 0.75)
+        nf = NonlinearFunction(residual; initialization_data = initdata)
+        prob = constructor(nf, u0, 0.0; lb = 0.0, ub = 1.0)
         before = calls[]
         sol = cached ? solve!(init(prob)) : solve(prob)
         @test SciMLBase.successful_retcode(sol)
-        @test sol.u ≈ [0.75]
+        @test sol.u ≈ (u0 isa Number ? 0.75 : [0.75])
         @test calls[] == before + 1
     end
 end
