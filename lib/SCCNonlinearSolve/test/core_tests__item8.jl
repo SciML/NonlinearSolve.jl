@@ -98,9 +98,10 @@ end
 
 @testset "solve!(init(prob, alg)) matches solve(prob, alg)" begin
     alg = SCCNonlinearSolve.SCCAlg(nlalg = NewtonRaphson(), linalg = nothing)
-    sccprob = manual_scc_problem()
-    sol_direct = solve(sccprob, alg)
+    sol_direct = solve(manual_scc_problem(), alg)
 
+    sccprob = manual_scc_problem()
+    @test iszero(sccprob.probs[3].b)
     cache = init(sccprob, alg)
     sol_init = solve!(cache)
     @test sol_init.u == sol_direct.u
@@ -110,15 +111,16 @@ end
 
     # `init(prob)`/`init(prob, NewtonRaphson())` mirror `solve`'s own default-algorithm
     # dispatch chain.
-    @test solve!(init(sccprob)).u == sol_direct.u
-    @test solve!(init(sccprob, NewtonRaphson())).u == sol_direct.u
+    @test solve!(init(manual_scc_problem())).u == sol_direct.u
+    @test solve!(init(manual_scc_problem(), NewtonRaphson())).u == sol_direct.u
 end
 
 @testset "stepping to completion equals solve!" begin
     alg = SCCNonlinearSolve.SCCAlg(nlalg = NewtonRaphson(), linalg = nothing)
-    sccprob = manual_scc_problem()
-    sol_direct = solve(sccprob, alg)
+    sol_direct = solve(manual_scc_problem(), alg)
 
+    sccprob = manual_scc_problem()
+    @test iszero(sccprob.probs[3].b)
     cache = init(sccprob, alg)
     for _ in 1:3
         step!(cache)
@@ -130,14 +132,14 @@ end
     @test sol_stepped.retcode == sol_direct.retcode
 
     # Partial stepping, then `solve!` finishes the remaining blocks.
-    cache2 = init(sccprob, alg)
+    cache2 = init(manual_scc_problem(), alg)
     step!(cache2)
     @test length(cache2.sols) == 1
     sol_partial = solve!(cache2)
     @test sol_partial.u == sol_direct.u
 
     # `step!` past completion is a no-op.
-    cache3 = init(sccprob, alg)
+    cache3 = init(manual_scc_problem(), alg)
     for _ in 1:5
         step!(cache3)
     end
@@ -388,6 +390,22 @@ end
         sol = solve!(cache)
         @test typeof(sol.u) == typeof(fresh.u)
         @test sol.u == fresh.u
+    end
+
+    @testset "successive ForwardDiff tags and a real reset on one cache" begin
+        p = [4.0]
+        residual!(du, u, p) = (du[1] = u[1]^2 - p[1]; nothing)
+        block = NonlinearProblem(
+            NonlinearFunction{true, SciMLBase.AutoDespecialize}(residual!), [1.0], p
+        )
+        cache = init(SciMLBase.SCCNonlinearProblem((block,), (Returns(nothing),), p, true), alg)
+        root(p) = solve!(SciMLBase.reinit!(cache; p = [p])).u[1]
+
+        @test ForwardDiff.derivative(p -> root(p), 9.0) ≈ 1 / 6
+        primal = root(16.0)
+        @test primal isa Float64
+        @test primal ≈ 4.0
+        @test ForwardDiff.derivative(p -> root(p), 16.0) ≈ 1 / 8
     end
 end
 

@@ -85,7 +85,9 @@ function CommonSolve.init(
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
     )
     concrete_prob = __scc_concretize(prob)
-    return SCCNonlinearCache(concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1)
+    return SCCNonlinearCache(
+        prob, concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1
+    )
 end
 
 # An empty, per-block solution container in exactly the representation the driver
@@ -315,7 +317,9 @@ Does not support symbolic indexing or state access mid-solve (consistent with
 block-sequential structure and the same limitation).
 """
 mutable struct SCCNonlinearCache{A, K}
-    # `remake` in `reinit!` can change the problem's type.
+    # `remake` in `reinit!` can change the problems' types. Concretization can promote
+    # `u0` to match `p`, so `reinit!` remakes `input_prob` and the blocks solve `prob`.
+    input_prob::SciMLBase.SCCNonlinearProblem
     prob::SciMLBase.SCCNonlinearProblem
     const alg::A
     const kwargs::K
@@ -377,22 +381,27 @@ end
 Reset `cache` to an `init`-fresh state: discards every block's recorded
 solution and rewinds `step!`/`solve!` progress back to the first block.
 
-If `u0` and/or `p` are given (anything other than the default `missing`), the
-underlying `SCCNonlinearProblem` is first replaced with
-`SciMLBase.remake(cache.prob; u0, p)` — `u0` is the whole-problem state vector,
-chunked and distributed across blocks; `p` updates every block's parameters,
-and requires the problem's `parameters_alias` to be `true` (see
+If `u0` and/or `p` are given (anything other than the default `missing`), they
+are first applied with `SciMLBase.remake` to the `SCCNonlinearProblem` last
+supplied to the cache — `u0` is the whole-problem state vector, chunked and
+distributed across blocks; `p` updates every block's parameters, and requires
+the problem's `parameters_alias` to be `true` (see
 `remake(::SCCNonlinearProblem)`'s docstring) — before progress is reset on the
-updated problem. Omitting both resets progress on the current problem
-unchanged.
+updated problem. An omitted `u0` or `p` keeps the latest value supplied to the
+cache, through `init` or an earlier `reinit!`.
 """
 function SciMLBase.reinit!(
         cache::SCCNonlinearCache, u0 = missing; p = missing
     )
+    input_prob, prob = cache.input_prob, cache.prob
     if u0 !== missing || p !== missing
-        cache.prob = __scc_concretize(SciMLBase.remake(cache.prob; u0, p))
+        input_prob = SciMLBase.remake(input_prob; u0, p)
+        prob = __scc_concretize(input_prob)
     end
-    cache.sols = __scc_fresh_sols(cache.prob.probs)
+    sols = __scc_fresh_sols(prob.probs)
+    cache.input_prob = input_prob
+    cache.prob = prob
+    cache.sols = sols
     cache.idx = 1
     return cache
 end
