@@ -1,22 +1,55 @@
-using NonlinearSolveBase, SciMLBase, ADTypes, ForwardDiff, LinearAlgebra, Test
+using NonlinearSolveBase, SciMLBase, ADTypes, ForwardDiff, SparseArrays,
+    SparseMatrixColorings, Test
 
-# The dual-number primal of `sin` is not bitwise equal to a plain `sin` call, so a Jacobian
-# evaluation that wrote its f(u) into the residual would perturb it.
-const N = 100
-const A = [1 / (1 + abs(i - j)) for i in 1:N, j in 1:N] + 2N * I
-f!(du, u, p) = (mul!(du, A, u); du .+= 1.5N .* sin.(u) .- p; nothing)
+f!(du, u, p) = (du .= 2 .* u .^ 2; nothing)
+function analytic_jac!(J, u, p)
+    nonzeros(J) .= 4 .* u
+    return nothing
+end
 
-prob = NonlinearProblem(NonlinearFunction{true}(f!), fill(0.7, N), 1.0)
-fu = similar(prob.u0)
-f!(fu, prob.u0, prob.p)
-jac_cache = NonlinearSolveBase.construct_jacobian_cache(
-    prob, nothing, prob.f, fu; stats = SciMLBase.NLStats(0, 0, 0, 0, 0),
-    autodiff = AutoForwardDiff(), linsolve = nothing
-)
-for u in (prob.u0, fill(-0.3, N))
-    f!(fu, u, prob.p)
-    fu_plain = copy(fu)
-    J = jac_cache(u)
-    @test fu == fu_plain
-    @test J ≈ A + Diagonal(1.5N .* cos.(u))
+stats() = SciMLBase.NLStats(0, 0, 0, 0, 0)
+diagonal_prototype() = sparse([1, 2], [1, 2], [0.0, 0.0])
+
+function test_jacobian_cache(nf)
+    prob = NonlinearProblem(nf, [1.0, 2.0], nothing)
+    fu = copy(prob.u0)
+    f!(fu, prob.u0, prob.p)
+    cache = NonlinearSolveBase.construct_jacobian_cache(
+        prob, nothing, nf, fu; stats = stats(), autodiff = AutoForwardDiff(),
+        linsolve = nothing
+    )
+    return fu, cache
+end
+
+@testset "in-place AD evaluation uses a private residual" begin
+    for (case, prototype) in (("dense", nothing), ("sparse", diagonal_prototype()))
+        @testset "$case" begin
+            nf = if prototype === nothing
+                NonlinearFunction{true}(f!)
+            else
+                NonlinearFunction{true}(f!; jac_prototype = prototype)
+            end
+            fu, cache = test_jacobian_cache(nf)
+            @test cache.fu !== fu
+            J = cache([3.0, 4.0])
+            @test fu == [2.0, 8.0]
+            @test Matrix(J) == [12.0 0.0; 0.0 16.0]
+            if prototype !== nothing
+                @test cache.autodiff isa AutoSparse
+                @test J isa SparseMatrixCSC
+            end
+        end
+    end
+end
+
+@testset "analytic sparse Jacobian reuses the residual prototype" begin
+    nf = NonlinearFunction{true}(
+        f!; jac = analytic_jac!, jac_prototype = diagonal_prototype()
+    )
+    fu, cache = test_jacobian_cache(nf)
+    @test cache.fu === fu
+    J = cache([3.0, 4.0])
+    @test fu == [2.0, 8.0]
+    @test J isa SparseMatrixCSC
+    @test Matrix(J) == [12.0 0.0; 0.0 16.0]
 end

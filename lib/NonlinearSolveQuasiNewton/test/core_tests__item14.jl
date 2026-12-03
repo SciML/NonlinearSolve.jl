@@ -1,58 +1,50 @@
-using NonlinearSolveQuasiNewton, ForwardDiff, SciMLBase, StaticArrays, Test
-import CommonSolve
+using NonlinearSolveQuasiNewton, NonlinearSolveBase, LinearSolve, ForwardDiff, SciMLBase, Test
 
-# `ad_calls[]` counts evaluations of `f` on dual numbers, i.e. the work of AD Jacobians.
-const ad_calls = Ref(0)
-function f!(du, u, p)
-    eltype(u) <: ForwardDiff.Dual && (ad_calls[] += 1)
-    du .= u .^ 3 .+ 2 .* u .- p
-    return nothing
+f(u, p) = [u[1]^2 - p, u[1] * u[2] - 1.0]
+prob = NonlinearProblem(f, [1.0, 1.0], 2.0)
+root(p) = [sqrt(p), inv(sqrt(p))]
+
+# the linear-solve cache that inverts the Jacobian when Broyden (re)builds its inverse
+inverse_solver(cache) = cache.linsolve_workspace.lincache.lincache.alg
+
+default_alg = Broyden(; init_jacobian = Val(:true_jacobian))
+alg = Broyden(; init_jacobian = Val(:true_jacobian), linsolve = LUFactorization())
+
+@testset "linsolve selects the inverse-Jacobian solver" begin
+    @test inverse_solver(init(prob, alg)) isa LUFactorization
+    @test !(inverse_solver(init(prob, default_alg)) isa LUFactorization)
+
+    sol = solve(prob, alg; abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(2.0) atol = 1.0e-8
+    @test maximum(abs, f(sol.u, 2.0)) < 1.0e-8
 end
-function f(u, p)
-    eltype(u) <: ForwardDiff.Dual && (ad_calls[] += 1)
-    return u .^ 3 .+ 2 .* u .- p
+
+@testset "linsolve is used again when the inverse is rebuilt" begin
+    cache = init(prob, alg; abstol = 1.0e-10)
+    solve!(cache)
+    reinit!(cache; u0 = [1.0, 1.0], p = 3.0)
+    SciMLBase.step!(cache)
+    SciMLBase.step!(cache; recompute_jacobian = true)
+    @test inverse_solver(cache) isa LUFactorization
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(3.0) atol = 1.0e-8
 end
 
-u0, p = collect(range(0.5, 1.5; length = 8)), 3.0
-probs = (
-    NonlinearProblem(NonlinearFunction{true}(f!), u0, p),
-    NonlinearProblem(NonlinearFunction{false}(f), u0, p),
-    NonlinearProblem(NonlinearFunction{false}(f), SVector{8}(u0), p),
-)
-algs = (
-    Broyden(; init_jacobian = Val(:true_jacobian)),
-    Klement(; init_jacobian = Val(:true_jacobian)),
-    Klement(; init_jacobian = Val(:true_jacobian_diagonal)),
-)
-
-@testset "first step reuses the true Jacobian from init: $(alg.name)" for alg in algs
-    for prob in probs
-        cache = CommonSolve.init(prob, alg)
-        calls, njacs = ad_calls[], cache.stats.njacs
-        CommonSolve.step!(cache)
-        @test ad_calls[] == calls
-        @test cache.stats.njacs == njacs
-        @test SciMLBase.successful_retcode(CommonSolve.solve!(cache))
-    end
-
-    cache = CommonSolve.init(probs[1], alg)
-    cache.u .= 2 .* u0
-    calls = ad_calls[]
-    CommonSolve.step!(cache)
-    @test ad_calls[] > calls
-
-    for (u0_new, p_new) in ((2 .* u0, p), (u0, 5.0), (2 .* u0, 5.0))
-        fresh = solve(remake(probs[1]; u0 = u0_new, p = p_new), alg)
-        cache = CommonSolve.init(probs[1], alg)
-        CommonSolve.solve!(cache)
-        reinit!(cache, u0_new; p = p_new)
-        calls = ad_calls[]
-        CommonSolve.step!(cache)
-        @test ad_calls[] > calls
-        reinit!(cache, u0_new; p = p_new)
-        reinit_sol = CommonSolve.solve!(cache)
-        @test reinit_sol.u == fresh.u
-        @test reinit_sol.retcode == fresh.retcode
-        @test reinit_sol.stats.njacs == fresh.stats.njacs
-    end
+@testset "a descent's linsolve does not select the inverse-Jacobian solver" begin
+    # an inverse-storing QuasiNewtonAlgorithm whose descent carries a linear solver keeps
+    # LinearSolve's default algorithm for the inverse, as Broyden without `linsolve` does
+    legacy = QuasiNewtonAlgorithm(;
+        default_alg.linesearch, default_alg.update_rule, default_alg.reinit_rule,
+        default_alg.initialization, default_alg.max_resets, default_alg.concrete_jac,
+        default_alg.name,
+        descent = NonlinearSolveBase.NewtonDescent(; linsolve = LUFactorization())
+    )
+    @test typeof(inverse_solver(init(prob, legacy))) ==
+        typeof(inverse_solver(init(prob, default_alg)))
+    @test !(inverse_solver(init(prob, legacy)) isa LUFactorization)
+    sol = solve(prob, legacy; abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(2.0) atol = 1.0e-8
 end

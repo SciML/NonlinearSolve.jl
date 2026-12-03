@@ -1,99 +1,86 @@
-using ADTypes, ForwardDiff, LinearAlgebra, LinearSolve, NonlinearSolveFirstOrder, SciMLBase
-using SparseArrays, SparseConnectivityTracer, SparseMatrixColorings, StaticArrays
-import CommonSolve
+using NonlinearSolveFirstOrder, LinearSolve, SciMLBase, Test
+using NonlinearSolveBase: NonlinearSolveBase, AbsNormTerminationMode, get_fu,
+    not_terminated, refresh_residual!, supports_deferred_residual
+using LineSearch: BackTracking
 
-# `ad_calls[]` counts evaluations of `f` on dual numbers, i.e. the work of AD Jacobians.
-function counted_residual(ad_calls)
-    function f!(du, u, p)
-        eltype(u) <: ForwardDiff.Dual && (ad_calls[] += 1)
-        du .= u .^ 3 .+ 2 .* u .- p
-        return nothing
+f!(du, u, p) = (@. du = u^3 - 1.0; nothing)
+prob = NonlinearProblem(f!, fill(3.0, 20), nothing)
+forcing = EisenstatWalkerForcing2()
+alg = NewtonRaphson(; forcing, linsolve = KrylovJL_GMRES())
+
+function expected_eta(p, ηprev, ratio)
+    η = p.γ * ratio^p.α
+    if p.safeguard
+        ηsg = p.γ * ηprev^p.α
+        if ηsg > p.safeguard_threshold && ηsg > η
+            η = ηsg
+        end
     end
-    function f(u, p)
-        eltype(u) <: ForwardDiff.Dual && (ad_calls[] += 1)
-        return u .^ 3 .+ 2 .* u .- p
-    end
-    return f!, f
+    return clamp(η, 0.0, p.ηₘₐₓ)
 end
 
-# Number of AD evaluations and Jacobian counts spent by the first `step!` after `init`.
-function first_step_cost(prob, alg, ad_calls)
-    cache = CommonSolve.init(prob, alg)
-    calls, njacs = ad_calls[], cache.stats.njacs
-    CommonSolve.step!(cache)
-    return ad_calls[] - calls, cache.stats.njacs - njacs, cache
-end
+@testset "forcing residual matches the current iterate after each step" begin
+    cache = init(prob, alg; abstol = 1.0e-10, reltol = 1.0e-10)
+    fc = cache.forcing_cache
+    prev_true_ratio = nothing
+    prev_η = fc.η
+    prev_fu_norm = fc.internalnorm(get_fu(cache))
+    @test fc.rnorm == prev_fu_norm
+    @test fc.rnorm_prev == prev_fu_norm
 
-ad_calls = Ref(0)
-f!, f = counted_residual(ad_calls)
-u0, p = collect(range(0.5, 1.5; length = 8)), 3.0
-algs = (NewtonRaphson(), TrustRegion(), LevenbergMarquardt(), PseudoTransient())
-dense_probs = (
-    NonlinearProblem(NonlinearFunction{true}(f!), u0, p),
-    NonlinearProblem(NonlinearFunction{false}(f), u0, p),
-    NonlinearProblem(NonlinearFunction{false}(f), SVector{8}(u0), p),
-)
-sparse_prob = NonlinearProblem(
-    NonlinearFunction{true}(f!; sparsity = TracerSparsityDetector()), u0, p
-)
-cases = (
-    ((alg, prob) for alg in algs for prob in (dense_probs..., sparse_prob))...,
-    (
-        (NewtonRaphson(; autodiff = AutoForwardDiff(; chunksize = 2)), prob)
-            for prob in dense_probs
-    )...,
-)
-
-@testset "first step reuses the Jacobian from init" begin
-    for (alg, prob) in cases
-        calls, njacs, cache = first_step_cost(prob, alg, ad_calls)
-        @test calls == 0
-        @test njacs == 0
-        @test SciMLBase.successful_retcode(CommonSolve.solve!(cache))
+    for k in 1:8
+        not_terminated(cache) || break
+        ratio_used = fc.rnorm / fc.rnorm_prev
+        if k == 1
+            @test ratio_used == 1
+        else
+            @test ratio_used ≈ prev_true_ratio
+        end
+        step!(cache)
+        if k == 1
+            @test fc.η == fc.p.η₀
+        else
+            @test fc.η ≈ expected_eta(fc.p, prev_η, ratio_used)
+        end
+        prev_η = fc.η
+        cur = fc.internalnorm(get_fu(cache))
+        @test fc.rnorm == cur
+        prev_true_ratio = cur / prev_fu_norm
+        prev_fu_norm = cur
     end
+    @test cache.nsteps ≥ 2
 end
 
-@testset "Jacobians not evaluated at init are evaluated on the first step" begin
-    prototype = sparse(Diagonal(ones(length(u0))))
-    prototype_prob = NonlinearProblem(
-        NonlinearFunction{true}(f!; jac_prototype = prototype), u0, p
+@testset "line-search path also records the post-step residual" begin
+    ls_alg = NewtonRaphson(;
+        forcing, linsolve = KrylovJL_GMRES(), linesearch = BackTracking()
     )
-    calls, njacs, _ = first_step_cost(prototype_prob, NewtonRaphson(), ad_calls)
-    @test calls > 0
-    @test njacs == 1
-
-    jac_calls = Ref(0)
-    jac!(J, u, p) = (jac_calls[] += 1; J .= Diagonal(3 .* u .^ 2 .+ 2); nothing)
-    jac_prob = NonlinearProblem(NonlinearFunction{true}(f!; jac = jac!), u0, p)
-    cache = CommonSolve.init(jac_prob, NewtonRaphson())
-    @test jac_calls[] == 0
-    CommonSolve.step!(cache)
-    @test jac_calls[] == 1
-
-    # Matrix-free Krylov solves differentiate through JVPs, never a Jacobian.
-    _, njacs, _ = first_step_cost(dense_probs[1], NewtonRaphson(; linsolve = KrylovJL_GMRES()), ad_calls)
-    @test njacs == 0
+    cache = init(prob, ls_alg; abstol = 1.0e-10, reltol = 1.0e-10)
+    fc = cache.forcing_cache
+    for _ in 1:8
+        not_terminated(cache) || break
+        step!(cache)
+        @test fc.rnorm == fc.internalnorm(get_fu(cache))
+    end
+    @test cache.nsteps ≥ 2
 end
 
-@testset "a moved or reinitialized state invalidates the Jacobian from init" begin
-    cache = CommonSolve.init(dense_probs[1], NewtonRaphson())
-    cache.u .= 2 .* u0
-    calls = ad_calls[]
-    CommonSolve.step!(cache)
-    @test ad_calls[] > calls
-
-    for alg in algs, (u0_new, p_new) in ((2 .* u0, p), (u0, 5.0), (2 .* u0, 5.0))
-        fresh = solve(remake(dense_probs[1]; u0 = u0_new, p = p_new), alg)
-        cache = CommonSolve.init(dense_probs[1], alg)
-        CommonSolve.solve!(cache)
-        reinit!(cache, u0_new; p = p_new)
-        calls = ad_calls[]
-        CommonSolve.step!(cache)
-        @test ad_calls[] > calls
-        reinit!(cache, u0_new; p = p_new)
-        reinit_sol = CommonSolve.solve!(cache)
-        @test reinit_sol.u == fresh.u
-        @test reinit_sol.retcode == fresh.retcode
-        @test reinit_sol.stats.njacs == fresh.stats.njacs
-    end
+@testset "deferred residual defers the forcing-norm update" begin
+    cache = init(
+        prob, alg;
+        termination_condition = AbsNormTerminationMode(Base.Fix1(maximum, abs))
+    )
+    @test supports_deferred_residual(cache)
+    fc = cache.forcing_cache
+    rnorm0 = fc.rnorm
+    fu0 = copy(get_fu(cache))
+    step!(cache; evaluate_residual = false)
+    @test cache.fu_deferred
+    @test get_fu(cache) == fu0
+    @test fc.rnorm == rnorm0
+    refresh_residual!(cache)
+    @test !cache.fu_deferred
+    @test fc.rnorm == fc.internalnorm(get_fu(cache))
+    @test fc.rnorm != rnorm0
+    @test fc.rnorm_prev == rnorm0
 end
