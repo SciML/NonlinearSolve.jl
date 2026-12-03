@@ -169,6 +169,28 @@ end
     end
 end
 
+@testset "init/step!/solve!/reinit! with a FunctionWrapper on the stripped type" begin
+    SSol = ConcreteSol
+    direct = [wrapped_transfer(f, SSol) for f in (explicitfun1_raw, explicitfun2_raw)]
+    sccprob = SciMLBase.SCCNonlinearProblem(probs, direct)
+    scc_sol = solve(sccprob, scc_alg)
+    scc_sol_debug = solve(sccprob, scc_alg_debug)
+    cache = init(sccprob, scc_alg_debug)
+    @test eltype(cache.sols) === SSol
+    step!(cache)
+    @test length(cache.sols) == 1
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ scc_sol_debug.u atol = 1.0e-10
+    @test isconcretetype(eltype(sol.original))
+
+    SciMLBase.reinit!(cache)
+    @test isempty(cache.sols)
+    @test eltype(cache.sols) === SSol
+    @test solve!(cache).u ≈ scc_sol_debug.u atol = 1.0e-10
+    @test solve!(init(sccprob, scc_alg)).u ≈ scc_sol.u atol = 1.0e-10
+end
+
 @testset "Forwarding to an explicit FunctionWrapper" begin
     forwarded_probs = [
         NonlinearProblem(nf1, zeros(2), zeros(3)),
