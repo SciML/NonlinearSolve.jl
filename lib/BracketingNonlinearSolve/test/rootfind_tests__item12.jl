@@ -258,16 +258,16 @@ end
 @testset "Sensitivity where jac is $d at the root" for d in (NaN, Inf, 0.0)
     p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0.0, Partials((1.0,)))
     df(u, _) = iszero(u) ? d : cos(u)
-    # The fallback slope only uses points of the bracket, however narrow.
     @testset for hi in (0.25, 1.0e-9), tspan in ((-hi + 0p, hi + 0p), (hi + 0p, -hi + 0p))
         f(u, q) = (abs(u) ≤ hi || throw(DomainError(u)); sin(u) + q)
-        for sol in (
-                newton((u, _) -> f(u, p), df, tspan; abstol = 0.0),
-                newton(f, df, tspan, p; abstol = 0.0),
-                newton(f, df, value.(tspan), p; abstol = 0.0),
+        @testset "$layout" for (layout, residual, endpoints, parameter) in (
+                ("closure and endpoints", (u, _) -> f(u, p), tspan, nothing),
+                ("parameter and endpoints", f, tspan, p),
+                ("parameter", f, value.(tspan), p),
             )
+            sol = newton(residual, df, endpoints, parameter; abstol = 0.0)
             @test value(sol.u) == 0.0
-            if iszero(d)
+            if iszero(d) || parameter === nothing
                 @test sol.retcode == ReturnCode.Failure
                 @test isnan(partials(sol.u, 1))
             else
@@ -275,6 +275,48 @@ end
                 @test partials(sol.u, 1) ≈ -1 atol = 1.0e-10
             end
         end
+    end
+end
+
+@testset "Steep residual whose jac is 0/0 at the root" begin
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0.0, 1.0)
+    k = 1.0e8
+    f(u, q) = tanh(k * (u - q))
+    removable(u, q) = (z = k * (u - q); k * tanh(z) / (sinh(z) * cosh(z)))
+    finite(u, q) = k * sech(k * (u - q))^2
+    @testset for tspan in ((-1.0e-7, 1.0e-7), (1.0e-7, -1.0e-7))
+        dual_tspan = tspan .+ 0p
+        sol = newton((u, _) -> f(u, p), (u, _) -> removable(u, p), dual_tspan)
+        @test sol.retcode == ReturnCode.Failure
+        @test value(sol.u) == 0.0
+        @test all(x -> isnan(partials(x, 1)), (sol.u, sol.left, sol.right))
+        for sol in (
+                newton((u, _) -> f(u, p), (u, _) -> finite(u, p), dual_tspan),
+                newton(f, removable, dual_tspan, p),
+                newton(f, removable, tspan, p),
+            )
+            @test SciMLBase.successful_retcode(sol)
+            @test value(sol.u) == 0.0
+            @test partials(sol.u, 1) ≈ 1
+        end
+    end
+end
+
+@testset "Sensitivity at an exact Rational endpoint" begin
+    T = typeof(Tag(NewtonBisectionTestTag(), Float64))
+    root = 4 // 5
+    f(u, q) = u - root - q
+    @testset for q in (Dual{T}(0 // 1, 1 // 1), Dual{T}(0.0, 1.0)), (tspan, retcode) in (
+                ((0.0, root), ReturnCode.ExactSolutionRight),
+                ((root, 0.0), ReturnCode.ExactSolutionLeft),
+            )
+        sol = newton(f, (u, _) -> one(u), tspan, q)
+        @test sol.retcode == retcode
+        @test all(x -> value(x) === root && partials(x, 1) == 1, (sol.u, sol.left, sol.right))
+
+        sol = newton(f, (u, _) -> zero(u), tspan, q)
+        @test sol.retcode == ReturnCode.Failure
+        @test all(x -> value(x) === root && isnan(partials(x, 1)), (sol.u, sol.left, sol.right))
     end
 end
 
@@ -358,13 +400,16 @@ end
     @testset "$layout" for (layout, residual, endpoints, parameter) in (
             ("parameter", f, tspan, p),
             ("parameter and endpoints", f, dual_tspan, p),
-            ("closure and endpoints", (u, _) -> f(u, p), dual_tspan, nothing),
         )
         sol = newton(residual, jac, endpoints, parameter)
         @test sol.retcode == ReturnCode.ExactSolutionRight
         @test value(sol.u) == hi
         @test partials(sol.u, 1) == -1
     end
+    sol = newton((u, _) -> f(u, p), jac, dual_tspan)
+    @test sol.retcode == ReturnCode.Failure
+    @test value(sol.u) == hi
+    @test isnan(partials(sol.u, 1))
 end
 
 @testset "Failed primal solve bypasses sensitivity callbacks" begin
