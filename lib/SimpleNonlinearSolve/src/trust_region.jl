@@ -130,10 +130,11 @@ function SciMLBase.__solve(
     shrink_counter = 0
 
     if compiling
-        δsd = Utils.compiled_model_buffer(g)
-        δN_δsd = Utils.compiled_model_buffer(g)
-        δN = Utils.compiled_model_buffer(g)
-        Hδ = Utils.compiled_model_buffer(g)
+        workspace_type = promote_type(eltype(g), typeof(Δ))
+        δsd = Utils.compiled_model_buffer(g, workspace_type)
+        δN_δsd = Utils.compiled_model_buffer(g, workspace_type)
+        δN = Utils.compiled_model_buffer(g, workspace_type)
+        Hδ = Utils.compiled_model_buffer(g, workspace_type)
     else
         @bb δsd = copy(x)
         @bb δN_δsd = copy(x)
@@ -165,7 +166,11 @@ function SciMLBase.__solve(
         fₖ₊₁ = L2_NORM(fx)^2 / T(2)
 
         # Compute the ratio of the actual to predicted reduction.
-        @bb Hδ = H × vec(δ)
+        if compiling
+            Hδ = oftype(Hδ, NLBUtils.restructure(Hδ, H * NLBUtils.safe_vec(δ)))
+        else
+            @bb Hδ = H × vec(δ)
+        end
         r = (fₖ₊₁ - fₖ) / (dot(δ, g) + (dot(δ, Hδ) / T(2)))
 
         shrink = !(r ≥ η₂)
@@ -193,6 +198,9 @@ function SciMLBase.__solve(
 
         if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
             expanded = t₂ * L2_NORM(δ)
+            if compiling
+                expanded = oftype(Δ, expanded)
+            end
             Δ = ifelse(r > η₃, expanded, ifelse(r > T(0.5), max(Δ, expanded), Δ))
         end
         iterations += 1
@@ -209,32 +217,41 @@ end
 
 function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
     (; δsd, δN_δsd, δN) = cache
+    compiling = ReactantCore.within_compile()
 
     # Reactant tests triangularity on a materialized matrix during the linear solve.
-    if ReactantCore.within_compile() && J isa AbstractMatrix && !(J isa DenseMatrix)
+    if compiling && J isa AbstractMatrix && !(J isa DenseMatrix)
         J = copy(J)
     end
 
     # Compute the Newton step
-    δN_dir = if ReactantCore.within_compile()
+    δN_dir = if compiling
         Utils.compiled_linear_solve(J, NLBUtils.safe_vec(f))
     else
         J \ NLBUtils.safe_vec(f)
     end
-    @bb δN .= NLBUtils.restructure(δN, δN_dir)
-    @bb δN .*= -1
+    if compiling
+        δN = oftype(δN, -NLBUtils.restructure(δN, δN_dir))
+    else
+        @bb δN .= NLBUtils.restructure(δN, δN_dir)
+        @bb δN .*= -1
+    end
 
     # Under Reactant no branch can be taken on the traced norms, so every candidate step is
     # formed and the result selected at the end; on the ordinary path the early returns
     # avoid the extra work.
     newton_step = L2_NORM(δN) ≤ Δ
-    !ReactantCore.within_compile() && newton_step && return δN
+    !compiling && newton_step && return δN
 
     # Calculate Cauchy point, optimum along the steepest descent direction
-    @bb @. δsd = -g
+    if compiling
+        δsd = oftype(δsd, -g)
+    else
+        @bb @. δsd = -g
+    end
     norm_δsd = L2_NORM(δsd)
     cauchy_step = norm_δsd ≥ Δ
-    if !ReactantCore.within_compile() && cauchy_step
+    if !compiling && cauchy_step
         @bb @. δsd *= Δ / norm_δsd
         return δsd
     end
@@ -246,6 +263,11 @@ function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
     dot_δsd = dot(δsd, δsd)
     fact = dot_δsd_δN_δsd^2 - dot_δN_δsd * (dot_δsd - Δ^2)
     tau = (-dot_δsd_δN_δsd + sqrt(max(zero(fact), fact))) / dot_δN_δsd
+    if compiling
+        δN_δsd = oftype(δN_δsd, δsd + tau * δN_δsd)
+        δC = oftype(δsd, δsd .* Δ ./ norm_δsd)
+        return @. ifelse(newton_step, δN, ifelse(cauchy_step, δC, δN_δsd))
+    end
     @bb @. δN_δsd = δsd + tau * δN_δsd
     @bb @. δN = ifelse(newton_step, δN, ifelse(cauchy_step, δsd * Δ / norm_δsd, δN_δsd))
     return δN

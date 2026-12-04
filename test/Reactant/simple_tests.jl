@@ -238,18 +238,17 @@ end
     end
 end
 
-@testset "Mixed-precision rectangular least squares with $(label)" for (label, alg) in (
+@testset "Mixed-precision rectangular least squares with $(label)" for (label, default_alg) in (
         ("SimpleGaussNewton", SimpleGaussNewton()),
-        (
-            "SimpleTrustRegion",
-            SimpleTrustRegion(; initial_trust_radius = 2.0, max_trust_radius = 4.0),
-        ),
+        ("SimpleTrustRegion", SimpleTrustRegion()),
     )
     cases = (
         ("near-collinear", Float64[1 1; 1 1 + 1.0e-8; 1 1 - 1.0e-8]),
         ("well-conditioned", Float64[2 0; 0 3; 1 1]),
     )
     @testset "$(case)" for (case, A) in cases
+        alg = default_alg isa SimpleTrustRegion && case == "near-collinear" ?
+            SimpleTrustRegion(; initial_trust_radius = 2.0, max_trust_radius = 4.0) : default_alg
         f(u, p) = Float32.(A * Float64.(u) .- p)
         jac(u, p) = A
         function run(u, p)
@@ -264,5 +263,45 @@ end
         @test eltype(state) === Float32
         @test state == Float32[1, -1]
         @test maximum(abs, A * Float64.(state) .- p) ≤ 1.0f-10
+    end
+end
+
+@testset "Mixed-precision trust region (state $T, Jacobian $TJ, alternate radius rule: $alternate)" for (T, TJ, alternate) in (
+        (Float64, Float32, false), (Float64, Float32, true), (Float32, Float64, true),
+    )
+    A = TJ[2 0; 0 3; 1 1]
+    function f(u, p)
+        v = TJ.(u)
+        return Float32.(A * (v .^ 2 .- p))
+    end
+    function jac(u, p)
+        v = TJ.(u)
+        return A * diagm(2 .* v)
+    end
+    alg = SimpleTrustRegion(; nlsolve_update_rule = Val(alternate))
+    tol = 1.0f-6
+    function run(u, p, maxiters)
+        prob = NonlinearLeastSquaresProblem(NonlinearFunction(f; jac), u, p)
+        return solve(prob, alg; abstol = tol, reltol = tol, maxiters)
+    end
+    u, p = T[1, 1], TJ[4, 9]
+    ru, rp = Reactant.to_rarray(u), Reactant.to_rarray(p)
+    sol = Reactant.@jit run(ru, rp, 100)
+    state = Array(sol.u)
+    @test sol.retcode == ReturnCode.Success
+    @test eltype(state) === T
+    @test maximum(abs, f(state, p)) < tol
+
+    if alternate && T === Float32
+        first = Reactant.@jit run(ru, rp, 1)
+        trial = Array(first.u)
+        initial_resid = f(u, p)
+        trial_resid = f(trial, p)
+        model_resid = initial_resid + jac(u, p) * (trial - u)
+        ratio = (sum(abs2, trial_resid) - sum(abs2, initial_resid)) /
+            (sum(abs2, model_resid) - sum(abs2, initial_resid))
+        @test first.retcode == ReturnCode.MaxIters
+        @test maximum(abs, trial_resid) > tol
+        @test ratio > 0.05
     end
 end

@@ -269,8 +269,8 @@ function compiled_linear_solve(J, b)
     return NLBUtils.traced_matrix_solve(J, b)
 end
 
-compiled_model_buffer(x::Number) = zero(x)
-compiled_model_buffer(x) = NLBUtils.safe_similar(x)
+compiled_model_buffer(::Number, ::Type{T}) where {T} = zero(T)
+compiled_model_buffer(x, ::Type{T}) where {T} = NLBUtils.safe_similar(x, T)
 
 function factorization_succeeded(fact)
     if ReactantCore.within_compile()
