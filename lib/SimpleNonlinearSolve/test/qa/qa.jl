@@ -31,14 +31,13 @@ run_qa(
         #   Tracker: @grad, data, track;  ReverseDiff: value;  Base: setindex
         #   NonlinearSolveBase(.Utils): can_setindex, Utils, build_null_solution, evaluate_f,
         #     evaluate_f!!, init_termination_cache, maybe_unaliased, restructure, safe_similar,
-        #     safe_vec, unwrap_val, standardize_forwarddiff_tag
+        #     safe_vec, unwrap_val
         #   SimpleNonlinearSolve (own internal): simplenonlinearsolve_solve_up
         all_qualified_accesses_are_public = (;
             ignore = (
                 Symbol("@grad"), :data, :track, :value, :can_setindex,
                 :Utils, :build_null_solution,
                 :evaluate_f, :evaluate_f!!, :init_termination_cache, :maybe_unaliased,
-                :standardize_forwarddiff_tag,
                 :restructure, :safe_similar, :safe_vec, :unwrap_val, :setindex,
                 :simplenonlinearsolve_solve_up,
             ),

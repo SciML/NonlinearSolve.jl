@@ -29,6 +29,20 @@ end
     @test SciMLBase.successful_retcode(sol2) && sol2.u ≈ [3.0, 3.0]
     @test typeof(sol1.prob.f) === typeof(sol2.prob.f)
 
+    wrapped = solve(NonlinearProblem(sq!, ones(8), 4.0), SimpleNewtonRaphson())
+    for alg in (
+            SimpleNewtonRaphson(; autodiff = AutoForwardDiff(; tag = ForwardDiff.Tag(identity, Float64))),
+            SimpleNewtonRaphson(; autodiff = AutoForwardDiff(; chunksize = 4)),
+            SimpleTrustRegion(),
+        )
+        reused = solve(wrapped.prob, alg)
+        @test SciMLBase.successful_retcode(reused) && reused.u ≈ fill(2.0, 8)
+    end
+    matrix_f = SciMLBase.remake(sol1.prob.f; resid_prototype = zeros(2, 1))
+    matrix_prob = NonlinearLeastSquaresProblem(matrix_f, [1.0, 1.0], 4.0)
+    matrix_sol = solve(matrix_prob, SimpleNewtonRaphson())
+    @test SciMLBase.successful_retcode(matrix_sol) && matrix_sol.u ≈ [2.0, 2.0]
+
     # Type-changing solve-time overrides are wrapped for the effective types.
     prob = NonlinearProblem(sq!, [1.0, 1.0], 4.0)
     sol = solve(prob, SimpleNewtonRaphson(); p = 9.0f0)
@@ -62,5 +76,12 @@ end
         SimpleNewtonRaphson(; autodiff = AutoForwardDiff(; chunksize = 4))
     )
     @test SciMLBase.successful_retcode(sol) && sol.u ≈ fill(2.0, 8)
+    @test !isempty(npartials) && all(==(4), npartials)
+
+    empty!(npartials)
+    wrapped = solve(NonlinearProblem(sq_record!, ones(8), 4.0), SimpleNewtonRaphson())
+    empty!(npartials)
+    reused = solve(wrapped.prob, SimpleNewtonRaphson(; autodiff = AutoForwardDiff(; chunksize = 4)))
+    @test SciMLBase.successful_retcode(reused) && reused.u ≈ fill(2.0, 8)
     @test !isempty(npartials) && all(==(4), npartials)
 end

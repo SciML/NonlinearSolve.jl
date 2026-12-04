@@ -39,11 +39,12 @@ function configure_autodiff(prob, alg::SimpleNewtonRaphson)
 end
 
 function maybe_autospecialize(prob, alg::SimpleNewtonRaphson)
+    SciMLBase.isinplace(prob) || return prob, alg
     SciMLBase.specialization(prob.f) === SciMLBase.AutoSpecialize || return prob, alg
     ad = alg.autodiff
-    SciMLBase.has_jac(prob.f) || restampable_ad(ad) || return prob, alg
-    prob = NonlinearSolveBase.get_concrete_problem(prob)
-    @set! alg.autodiff = NonlinearSolveBase.standardize_forwarddiff_tag(ad, prob)
+    wrap = SciMLBase.has_jac(prob.f) || restampable_ad(ad)
+    prob, ad = NonlinearSolveBase.prepare_autospecialized_problem(prob, ad, wrap)
+    @set! alg.autodiff = ad
     return prob, alg
 end
 

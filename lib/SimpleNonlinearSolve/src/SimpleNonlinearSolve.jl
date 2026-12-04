@@ -60,7 +60,12 @@ abstract type AbstractSimpleNonlinearSolveAlgorithm <: AbstractNonlinearSolveAlg
 configure_autodiff(prob, alg::AbstractSimpleNonlinearSolveAlgorithm) = alg
 # AutoSpecialize wrapping; opt-in per algorithm because every AD call on the residual
 # must then use the `NonlinearSolveTag` dual signatures the wrapper was built with.
-maybe_autospecialize(prob, alg::AbstractSimpleNonlinearSolveAlgorithm) = prob, alg
+function maybe_autospecialize(prob, alg::AbstractSimpleNonlinearSolveAlgorithm)
+    SciMLBase.isinplace(prob) || return prob, alg
+    SciMLBase.specialization(prob.f) === SciMLBase.AutoSpecialize || return prob, alg
+    prob, _ = NonlinearSolveBase.prepare_autospecialized_problem(prob, nothing, false)
+    return prob, alg
+end
 
 const NLBUtils = NonlinearSolveBase.Utils
 

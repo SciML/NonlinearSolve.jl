@@ -325,6 +325,10 @@ run_tests(;
             # eltype, and dropped in favour of the raw callable for an outer-AD Dual eltype.
             using NonlinearSolveBase, SciMLBase, ForwardDiff
 
+            if isdefined(Base, :ispublic)
+                @test Base.ispublic(NonlinearSolveBase, :prepare_autospecialized_problem)
+            end
+
             resid!(du, u, p) = (du .= u .^ 2 .- p.k; nothing)
             DualF = ForwardDiff.Dual{ForwardDiff.Tag{typeof(identity), Float64}, Float64, 1}
             dual(v, ∂) = DualF(v, ForwardDiff.Partials((∂,)))
@@ -338,6 +342,12 @@ run_tests(;
                     wrapped.f.f, (wrapped.u0, wrapped.u0, wrapped.p)
                 )
                 @test NonlinearSolveBase.maybe_wrap_f(wrapped) === wrapped
+
+                if spec === SciMLBase.AutoSpecialize
+                    f_matrix = SciMLBase.remake(wrapped.f; resid_prototype = zeros(2, 1))
+                    prob_matrix = NonlinearLeastSquaresProblem(f_matrix, wrapped.u0, wrapped.p)
+                    @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_matrix) === resid!
+                end
 
                 # Different value eltype: the old wrapper has no signature, a new one is built.
                 u0 = Float32[1, 2]
