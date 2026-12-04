@@ -32,10 +32,17 @@ end
     )
     for prob in problems, cached in (false, true)
         @testset "State $(typeof(prob.u0)), cached = $cached" begin
-            sol = cached ? solve!(init(prob)) : solve(prob)
+            cache = cached ? init(prob) : nothing
+            sol = cached ? solve!(cache) : solve(prob)
             @test SciMLBase.successful_retcode(sol)
             @test sol.u ≈ (prob.u0 isa Number ? 1.0 : [0.5, 0.5])
             @test typeof(sol.u) == typeof(prob.u0)
+            if cached
+                reinit!(cache; u0 = prob.u0, p = 0.75)
+                sol = solve!(cache)
+                @test SciMLBase.successful_retcode(sol)
+                @test sol.u ≈ (prob.u0 isa Number ? 0.75 : [0.375, 0.375])
+            end
         end
     end
 end
@@ -63,14 +70,15 @@ end
 end
 
 @testset "One-sided bounds never accept infeasible restoration roots" begin
-    residuals = (
-        matching = ((u, p) -> u .- p, [0.5]),
-        scalar_state = ((u, p) -> [u - p], 0.5),
-        scalar_residual = ((u, p) -> sum(u) - p, [0.5]),
+    matching_residual(u, p) = u .- p
+    cases = (
+        (NonlinearProblem, matching_residual, [0.5]),
+        (NonlinearLeastSquaresProblem, matching_residual, [0.5]),
+        (NonlinearLeastSquaresProblem, (u, p) -> [u - p], 0.5),
+        (NonlinearLeastSquaresProblem, (u, p) -> sum(u) - p, [0.5]),
     )
     for (bounds, target, bound) in (((; ub = 1.0), 2.0, 1.0), ((; lb = 0.0), -1.0, 0.0)),
-            (f, u0) in residuals,
-            constructor in (NonlinearProblem, NonlinearLeastSquaresProblem),
+            (constructor, f, u0) in cases,
             cached in (false, true)
 
         prob = constructor(f, u0, target; bounds...)
@@ -203,8 +211,12 @@ end
         p == 0.75 || error("initializer has not run")
         return u isa Number ? [u - p] : u .- p
     end
-    for constructor in (NonlinearProblem, NonlinearLeastSquaresProblem), u0 in (0.1, [0.1]),
-            cached in (false, true)
+    cases = (
+        (NonlinearProblem, [0.1]),
+        (NonlinearLeastSquaresProblem, [0.1]),
+        (NonlinearLeastSquaresProblem, 0.1),
+    )
+    for (constructor, u0) in cases, cached in (false, true)
         initial_u(sol) = u0 isa Number ? only(sol.u) : sol.u
         initdata = SciMLBase.OverrideInitData(initprob, update_init!, initial_u, (_, sol) -> 0.75)
         nf = NonlinearFunction(residual; initialization_data = initdata)

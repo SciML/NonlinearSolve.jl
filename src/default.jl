@@ -24,9 +24,7 @@ end
 
 function SciMLBase.__init(prob::NonlinearProblem, ::Nothing, args...; kwargs...)
     if prob.lb !== nothing || prob.ub !== nothing
-        return SciMLBase.__init(
-            prob, _default_bounded_alg(prob, kwargs), Val(:bounded_default), args...; kwargs...
-        )
+        return SciMLBase.__init(prob, _default_bounded_alg(prob, kwargs), args...; kwargs...)
     end
     must_use_jacobian = Val(SciMLBase.has_jac(prob.f))
     return SciMLBase.__init(
@@ -41,9 +39,7 @@ end
 
 function SciMLBase.__solve(prob::NonlinearProblem, ::Nothing, args...; kwargs...)
     if prob.lb !== nothing || prob.ub !== nothing
-        return SciMLBase.__solve(
-            prob, _default_bounded_alg(prob, kwargs), Val(:bounded_default), args...; kwargs...
-        )
+        return SciMLBase.__solve(prob, _default_bounded_alg(prob, kwargs), args...; kwargs...)
     end
     must_use_jacobian = Val(SciMLBase.has_jac(prob.f))
     prefer_simplenonlinearsolve = Val(prob.u0 isa StaticArray)
