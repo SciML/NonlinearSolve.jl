@@ -75,24 +75,30 @@ for probT in (:DualIntervalNonlinearProblem, :DualBothIntervalNonlinearProblem)
         sol = CommonSolve.solve(newprob, alg, args...; kwargs...)
 
         retcode = sol.retcode
+        partials = nan_partials(V, Val(P))
         if SciMLBase.successful_retcode(retcode)
             prob.f(sol.u, p)   # `jac` may reuse the work of `f` at the same point
             slope = float(prob.f.jac(sol.u, p))
-            inward = sol.u < maximum(tspan) ? 1 : -1
-            residual(t, p) = isfinite(slope) ? slope * inward * t + prob.f(sol.u, p) :
-                prob.f(sol.u + inward * t, p)
-            stepprob = IntervalNonlinearProblem{false}(residual, tspan, prob.p)
-            _, step = nonlinearsolve_forwarddiff_solve(stepprob, KnownRoot(zero(sol.u)))
-            partials = inward * step
+            if isfinite(slope) || has_state_derivative(prob.f.f, sol.u, tspan, p)
+                inward = sol.u < maximum(tspan) ? 1 : -1
+                residual(t, p) = isfinite(slope) ? slope * inward * t + prob.f(sol.u, p) :
+                    prob.f(sol.u + inward * t, p)
+                stepprob = IntervalNonlinearProblem{false}(residual, tspan, prob.p)
+                _, step = nonlinearsolve_forwarddiff_solve(stepprob, KnownRoot(zero(sol.u)))
+                partials = inward * step
+            end
             if !all(isfinite, partials)
                 retcode = ReturnCode.Failure
                 partials = nan_partials(eltype(partials), Val(P))
             end
-        else
-            partials = nan_partials(float(V), Val(P))
         end
         return newton_bisection_dual_solution(prob, alg, sol, Val(T), partials, retcode)
     end
+end
+
+function has_state_derivative(f, u, tspan, p)
+    lo, hi = extrema(tspan)
+    return lo < hi && applicable(f, Dual(u, one(u)), p)
 end
 
 function newton_bisection_dual_solution(
@@ -116,7 +122,11 @@ function dual_value_type(::Type{V}, coordinates...) where {V}
     return exact && !(W <: Union{Integer, Rational}) ? Real : W
 end
 
-nan_partials(::Type{V}, n::Val{P}) where {V, P} = Partials{P, V}(ntuple(_ -> convert(V, NaN), n))
+# The product also makes the partials of a nested dual `NaN`.
+function nan_partials(::Type{V}, n::Val{P}) where {V, P}
+    W = float(V)
+    return Partials{P, W}(ntuple(_ -> convert(W, NaN) * one(W), n))
+end
 
 # Handle the case where Duals are in tspan (bracket endpoints) rather than in p.
 # This occurs in DiffEqBase callback root-finding where the integrator's time values
@@ -162,7 +172,7 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisecti
         failed_primal = alg isa NewtonBisection && !SciMLBase.successful_retcode(retcode)
         f_at_root = failed_primal ? nothing : f_orig(sol.u, prob.p)
         if failed_primal
-            partials = nan_partials(float(V), Val(P))
+            partials = nan_partials(V, Val(P))
         elseif alg isa NewtonBisection && f_at_root isa Dual{T, <:Any, P}
             slope = float(ForwardDiff.value(T, f_orig.jac(sol.u, prob.p)))
             if isfinite(slope) && !iszero(slope)

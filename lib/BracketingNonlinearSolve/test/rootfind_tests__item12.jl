@@ -18,6 +18,23 @@ end
     end
 end
 
+@testset "Tolerance between floats of the bracket type" begin
+    root = 24999 // 50000
+    abstol = 5001 // 10000
+    f(u, _) = Float16(expm1(1.0e5 * (Float64(u) - root)))
+    jac(u, _) = 1.0e5 * exp(1.0e5 * (Float64(u) - root))
+    bounds = (Float16(-0.0002), Float16(0.5))
+    @testset for tspan in (bounds, reverse(bounds))
+        @test newton(f, jac, tspan; abstol, maxiters = 0).retcode == ReturnCode.MaxIters
+        sol = newton(f, jac, tspan; abstol)
+        left, right = minmax(Float64(sol.left), Float64(sol.right))
+        @test sol.retcode == ReturnCode.Success
+        @test left ≤ root ≤ right
+        @test right - left < abstol
+        @test abs(Float64(sol.u) - root) < abstol
+    end
+end
+
 @testset "Tolerance wider in precision than the endpoints" begin
     root = 0.49995
     abstol = 0.5003
@@ -352,6 +369,37 @@ end
         @test value(sol.u) ≈ sqrt(2) atol = 1.0e-10
         @test partials(sol.u, 1) ≈ 1 / (2sqrt(2)) atol = 1.0e-10
     end
+end
+
+@testset "Nonfinite jac where f cannot be differentiated in u" begin
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0.0, 1.0)
+    typed(u::Float64, q) = expm1(u) - q
+    untyped(u, q) = expm1(u) - q
+    guarded(u, q) = 0.0 ≤ u ≤ 0.0 ? u - q : throw(DomainError(u))
+    jac(u, _) = iszero(u) ? NaN : exp(u)
+    @testset "$f, $tspan" for (f, tspan) in (
+                (typed, (-1.0, 1.0)), (guarded, (0.0, 0.0)), (guarded, (-0.0, 0.0)),
+            ), endpoints in (tspan, tspan .+ 0p)
+        sol = newton(f, jac, endpoints, p; abstol = 0.0)
+        @test sol.retcode == ReturnCode.Failure
+        @test value(sol.u) == 0.0
+        @test all(x -> isnan(partials(x, 1)), (sol.u, sol.left, sol.right))
+    end
+    @testset for endpoints in ((-1.0, 1.0), (-1.0 + 0p, 1.0 + 0p))
+        sol = newton(untyped, jac, endpoints, p; abstol = 0.0)
+        @test SciMLBase.successful_retcode(sol)
+        @test value(sol.u) == 0.0
+        @test partials(sol.u, 1) == 1.0
+    end
+    root(q) = newton(typed, jac, (-1.0, 1.0), q; abstol = 0.0).u
+    @test isnan(ForwardDiff.derivative(q -> ForwardDiff.derivative(root, q), 0.0))
+    rational = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0 // 1, 1 // 1)
+    sol = newton((u, q) -> (u - 4 // 5)^3 - q, (u, _) -> NaN, (0.0, 4 // 5), rational)
+    @test sol.retcode == ReturnCode.Failure
+    @test value(sol.u) === 4 // 5
+    @test isnan(partials(sol.u, 1))
+    failing(u, q) = u isa Dual ? throw(DomainError(u)) : expm1(u) - q
+    @test_throws DomainError newton(failing, jac, (-1.0, 1.0), p; abstol = 0.0)
 end
 
 @testset "Mixed-precision ForwardDiff sensitivity" begin
