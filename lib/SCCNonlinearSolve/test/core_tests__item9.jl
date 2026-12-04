@@ -6,9 +6,9 @@ using SciMLBase: NonlinearProblem, SCCNonlinearProblem, reinit!, step!
 using StaticArrays: SVector
 using Test
 
-function coupled_problem(p)
-    block1 = NonlinearProblem((u, p) -> u - SVector(p[1]), SVector(0.0), p)
-    block2 = NonlinearProblem((u, q) -> u - SVector(q[1]), SVector(0.0), [0.0])
+function coupled_problem(p, u0 = SVector(0.0))
+    block1 = NonlinearProblem((u, p) -> u .- p[1], u0, p)
+    block2 = NonlinearProblem((u, q) -> u .- q[1], copy(u0), [0.0])
     couple!(q, sols) = (q[1] = 3sols[1].u[1]; nothing)
     return SCCNonlinearProblem((block1, block2), (Returns(nothing), couple!))
 end
@@ -26,10 +26,10 @@ direct_loss(p) = solve(coupled_problem(p), alg).u[2]
 fresh_loss(p) = cache_loss(init(coupled_problem(p), alg))
 
 function two_steps_loss(p)
-    cache = init(coupled_problem(p), alg)
+    cache = init(coupled_problem(p, [0.0]), alg)
     step!(cache)
     step!(cache)
-    return cache.sols[end].u[1]
+    return last(cache.sols).u[1]
 end
 
 function step_then_solve_loss(p)
