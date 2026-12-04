@@ -314,8 +314,10 @@ block's own `explicitfuns!` receives.
 
 Once the cache has solved any block, including after completion, ChainRules
 queries for `solve!` and `step!` raise an `ArgumentError`. Enzyme reverse mode
-raises the same error for `solve!` with active SCC inputs. When the cache and
-all SCC inputs are constant to Enzyme, `solve!` executes as a primal operation.
+raises the same error for `solve!` with active SCC inputs when the cache has
+solved some blocks and still has blocks left to solve. With Enzyme runtime
+activity enabled, `solve!` can serve as a primal operation when the cache and
+SCC inputs are constant.
 With Enzyme, differentiate the full solve using `solve(prob, alg)` or
 `solve!(cache)` on a fresh cache from `init` or `reinit!`.
 
@@ -387,8 +389,9 @@ function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProbl
         cache.sols = sols
         cache.idx = length(probs) + 1
         return __scc_combine_sols(prob, cache.alg, sols)
+    elseif cache.idx <= length(probs)
+        _scc_resume!(_scc_solve_remaining!, cache, prob, (;))
     end
-    _scc_resume!(_scc_solve_remaining!, cache, prob, (;))
     # Keep solution assembly visible to Enzyme's activity analysis.
     return __scc_combine_sols(prob, cache.alg, cache.sols)
 end

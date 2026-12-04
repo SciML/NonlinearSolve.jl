@@ -20,7 +20,7 @@ const cache_error = ArgumentError(
         "including a completed cache. Use solve(prob, alg) for reverse-mode differentiation."
 )
 
-cache_loss(cache) = solve!(cache).u[2]
+cache_loss(cache) = last(solve!(cache).u)
 outer_loss(x, cache) = x * cache_loss(cache)
 direct_loss(p) = solve(coupled_problem(p), alg).u[2]
 fresh_loss(p) = cache_loss(init(coupled_problem(p), alg))
@@ -38,14 +38,29 @@ function step_then_solve_loss(p)
     return cache_loss(cache)
 end
 
+function two_solves_loss(p, u0)
+    cache = init(coupled_problem(p, u0), alg)
+    first_result = cache_loss(cache)
+    return first_result + cache_loss(cache)
+end
+
+function two_steps_then_solve_loss(p, u0)
+    cache = init(coupled_problem(p, u0), alg)
+    step!(cache)
+    step!(cache)
+    return cache_loss(cache)
+end
+
 @testset "Reverse mode rejects recorded block solutions" begin
     cache = init(coupled_problem([2.0]), alg)
     for block_count in 1:2
         step!(cache)
         recorded_sols = cache.sols
-        @test_throws cache_error autodiff(
-            reverse_mode, cache_loss, Active, Duplicated(cache, make_zero(cache))
-        )
+        if block_count == 1
+            @test_throws cache_error autodiff(
+                reverse_mode, cache_loss, Active, Duplicated(cache, make_zero(cache))
+            )
+        end
         @test_throws cache_error rrule(solve!, cache)
         @test_throws cache_error rrule(step!, cache)
         @test cache.idx == block_count + 1
@@ -60,6 +75,20 @@ end
     shadow = make_zero(cache)
     autodiff(reverse_mode, cache_loss, Active, Duplicated(cache, shadow))
     @test only(shadow.prob.probs[1].p) ≈ 3.0
+end
+
+@testset "Enzyme reads a cache completed within the trace" begin
+    # Two entries in the static state avoid a type-analysis error in Enzyme 0.13.100.
+    for u0 in (SVector(0.0, 0.0), [0.0, 0.0])
+        @testset "$loss with $(typeof(u0))" for (loss, gradient) in (
+                (two_solves_loss, 6.0), (two_steps_then_solve_loss, 3.0),
+            )
+            p = [2.0]
+            dp = [0.0]
+            autodiff(reverse_mode, loss, Active, Duplicated(p, dp), Const(u0))
+            @test dp == [gradient]
+        end
+    end
 end
 
 @testset "Reverse mode rejects active step! followed by solve!" begin
