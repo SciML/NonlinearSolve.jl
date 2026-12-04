@@ -6,7 +6,8 @@ works in the original coordinates, trying `BoundedTrustRegion()` and then
 `BoundedGaussNewton()` with projected backtracking if needed, and a stalled local
 solve triggers deterministic restarts. For an out-of-place `NonlinearLeastSquaresProblem`
 without a `postcondition`, the bounded default uses `BoundedGaussNewton()` on its own
-once it detects a scalar state and an array residual, or the reverse. Passing
+once it detects a scalar state and an array residual, or the reverse. This
+fallback accepts a restoration result only within the box bounds. Passing
 `FastShortcutBoundedPolyalg()` explicitly selects the purely local sequence without
 restarts. The [bound-constraints tutorial](../tutorials/bound_constraints.md) shows
 how to construct root and least-squares problems.

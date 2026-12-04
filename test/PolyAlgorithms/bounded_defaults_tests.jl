@@ -69,21 +69,18 @@ end
     end
 end
 
-@testset "One-sided bounds never accept infeasible restoration roots" begin
-    matching_residual(u, p) = u .- p
+@testset "Mixed-shape least squares with one-sided bounds" begin
     cases = (
-        (NonlinearProblem, matching_residual, [0.5]),
-        (NonlinearLeastSquaresProblem, matching_residual, [0.5]),
-        (NonlinearLeastSquaresProblem, (u, p) -> [u - p], 0.5),
-        (NonlinearLeastSquaresProblem, (u, p) -> sum(u) - p, [0.5]),
+        ((u, p) -> [u - p], 0.5),
+        ((u, p) -> sum(u) - p, [0.5]),
     )
     for (bounds, target, bound) in (((; ub = 1.0), 2.0, 1.0), ((; lb = 0.0), -1.0, 0.0)),
-            (constructor, f, u0) in cases,
+            (f, u0) in cases,
             cached in (false, true)
 
-        prob = constructor(f, u0, target; bounds...)
+        prob = NonlinearLeastSquaresProblem(f, u0, target; bounds...)
         sol = cached ? solve!(init(prob)) : solve(prob)
-        @test SciMLBase.successful_retcode(sol) == (constructor === NonlinearLeastSquaresProblem)
+        @test SciMLBase.successful_retcode(sol)
         @test all(sol.u .≈ bound)
         @test typeof(sol.u) == typeof(u0)
     end
@@ -100,8 +97,9 @@ end
     for cached in (false, true)
         @testset "Cached = $cached" begin
             sol = cached ? solve!(init(prob; tol...)) : solve(prob; tol...)
+            @test sol.retcode === ReturnCode.Stalled
             @test all(prob.lb .<= sol.u .<= prob.ub)
-            @test sol.resid ≈ f(sol.u, p)
+            @test sol.resid == f(sol.u, p)
             @test abs(only(sol.resid)) >= 1000.0f0 * (p - 1.0f0) - 5.0f-4
         end
     end

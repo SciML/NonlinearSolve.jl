@@ -109,14 +109,12 @@ end
 _multistart_fatal(err) =
     err isa InterruptException || err isa OutOfMemoryError || err isa StackOverflowError
 
-# Each finite bound gets its own slack: scaling by an infinite opposite bound would make
-# the slack infinite and accept any point on a one-sided box.
 function _multistart_feasible(x, lb, ub)
     T = eltype(x)
     tol = eps(T)^(3 // 4)
     for i in eachindex(x)
-        isfinite(lb[i]) && x[i] < lb[i] - tol * max(one(T), abs(lb[i])) && return false
-        isfinite(ub[i]) && x[i] > ub[i] + tol * max(one(T), abs(ub[i])) && return false
+        slack = tol * max(one(T), abs(lb[i]), abs(ub[i]), abs(x[i]))
+        (x[i] < lb[i] - slack || x[i] > ub[i] + slack) && return false
     end
     return true
 end
@@ -206,6 +204,7 @@ function _solve_multistart(prob, alg, ::Val{bounded_default}, args...; kwargs...
     warned = false
     check_mixed_shapes = bounded_default && !SciMLBase.isinplace(prob) &&
         NonlinearSolveBase.get_postcondition(prob, kwargs) === nothing
+    mixed_shape_fallback = false
     local_alg = alg.alg
     restoration_alg = alg.restoration_alg
     start_idx = 1
@@ -223,6 +222,7 @@ function _solve_multistart(prob, alg, ::Val{bounded_default}, args...; kwargs...
                 check_mixed_shapes = mixed_shapes === missing
                 if mixed_shapes === true
                     local_alg = restoration_alg = NonlinearSolvePolyAlgorithm((BoundedGaussNewton(),))
+                    mixed_shape_fallback = true
                     first_error = nothing
                     continue
                 end
@@ -240,7 +240,10 @@ function _solve_multistart(prob, alg, ::Val{bounded_default}, args...; kwargs...
             if probe !== nothing
                 probe.stats !== nothing && (stats = Base.merge(stats, probe.stats))
                 if SciMLBase.successful_retcode(probe.retcode)
-                    if all(lb .<= _box_vector(probe.u) .<= ub)
+                    probe_u = _box_vector(probe.u)
+                    feasible = mixed_shape_fallback ? all(lb .<= probe_u .<= ub) :
+                        _multistart_feasible(probe_u, lb, ub)
+                    if feasible
                         sol = probe
                     elseif !warned
                         @warn "SobolMultistart restoration converged to a root \

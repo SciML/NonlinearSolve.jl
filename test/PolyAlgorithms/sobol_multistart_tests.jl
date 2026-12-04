@@ -91,6 +91,22 @@ end
     @test norestore.retcode === ReturnCode.Stalled
 end
 
+@testset "Explicit SobolMultistart recovers a boundary root" begin
+    b = 455 / 256
+    c = b^3 - b
+    f(u, p) = [u[1] + 3u[2], c - u[1] - 2u[2] - u[2]^3]
+    prob = NonlinearProblem(f, [0.0, 0.5]; lb = [-10.0, 0.0], ub = [10.0, b])
+    alg = SobolMultistart(; nstarts = 1)
+    tol = (; abstol = 1.0e-8, reltol = 0.0)
+    for cached in (false, true)
+        sol = cached ? solve!(init(prob, alg; tol...)) : solve(prob, alg; tol...)
+        @test sol.retcode === ReturnCode.Success
+        @test sol.u ≈ [-3b, b]
+        @test norm(sol.resid) <= tol.abstol
+        @test sol.resid == f(sol.u, prob.p)
+    end
+end
+
 @testset "SobolMultistart restoration reports out-of-box roots honestly" begin
     f!(u, p) = [cos(u[2]) + sin(u[1]) - 0.5, sin(u[2]) + cos(u[1]) - 0.3]
     prob = NonlinearProblem(
