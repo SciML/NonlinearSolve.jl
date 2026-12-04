@@ -187,18 +187,9 @@ function InternalAPI.init(
             prob, alg.damping_fn, alg.initial_damping, J, fu, u, Val(false); kwargs...
         )
         D = damping_fn_cache(nothing)
-        # A matrix-valued damping (e.g. a mass matrix) is added to every stored entry of the
-        # Jacobian and can grow a sparse Jacobian's sparsity pattern. Never alias the Jacobian
-        # cache's own storage in that case, or the next Jacobian recompute would decompress
-        # into a corrupted pattern.
-        J_cache = Utils.maybe_unaliased(J, alias_J && !(D isa AbstractMatrix))
-
-        # An aliased `J` is the Jacobian cache's storage, which the first step may reuse
-        # undamped, so the linear solver is built from a damped copy instead.
-        mutates_J = J_cache === J && J isa AbstractMatrix && ArrayInterface.can_setindex(J)
-        J_damped = dampen_jacobian!!(mutates_J ? copy(J) : J_cache, J, D)
-        mutates_J || (J_cache = J_damped)
-        A, b = J_damped, Utils.safe_vec(fu)
+        # Keep reusable Jacobian values and sparsity independent of damping.
+        J_cache = dampen_jacobian!!(Utils.maybe_unaliased(J, false), J, D)
+        A, b = J_cache, Utils.safe_vec(fu)
         JᵀJ, Jᵀfu, rhs_cache = nothing, nothing, nothing
     elseif mode === :normal_form
         JᵀJ = transpose(J) * J

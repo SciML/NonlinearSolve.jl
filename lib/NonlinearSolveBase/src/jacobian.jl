@@ -129,8 +129,10 @@ function construct_jacobian_cache(
     J_destination = jacobian_destination(J, autodiff)
     computed_at_construction = op_jac === nothing && needs_jac &&
         f.jac_prototype === nothing && !has_analytic_jac
+    construction_parameters = computed_at_construction ? snapshot_construction_parameters(p) : nothing
     return JacobianCache(
-        J, J_destination, f, fu_cache, p, stats, autodiff, di_extras, computed_at_construction
+        J, J_destination, f, fu_cache, p, stats, autodiff, di_extras,
+        computed_at_construction, construction_parameters
     )
 end
 
@@ -140,7 +142,7 @@ function construct_jacobian_cache(
         linsolve = missing
     )
     if SciMLBase.has_jac(f) || SciMLBase.has_vjp(f) || SciMLBase.has_jvp(f)
-        return JacobianCache(fu, fu, f, fu, p, stats, autodiff, nothing, false)
+        return JacobianCache(fu, fu, f, fu, p, stats, autodiff, nothing, false, nothing)
     end
     if autodiff === nothing
         throw(ArgumentError("`autodiff` argument to `construct_jacobian_cache` must be \
@@ -151,7 +153,7 @@ function construct_jacobian_cache(
     @assert !(autodiff isa AutoSparse) "`autodiff` cannot be `AutoSparse` for scalar \
                                         nonlinear problems."
     di_extras = DI.prepare_derivative(f, autodiff, u, Constant(prob.p))
-    return JacobianCache(u, u, f, fu, p, stats, autodiff, di_extras, false)
+    return JacobianCache(u, u, f, fu, p, stats, autodiff, di_extras, false, nothing)
 end
 
 struct FixedShapeJacobianDestination{T, A <: Matrix{T}} <: AbstractMatrix{T}
@@ -185,6 +187,7 @@ jacobian_destination(J, autodiff) = J
     autodiff
     di_extras
     computed_at_construction::Bool
+    construction_parameters
 end
 
 function InternalAPI.reinit!(cache::JacobianCache; p = cache.p, kwargs...)
@@ -223,6 +226,7 @@ reused_jacobian(cache::JacobianCache{<:JacobianOperator}, u) = StatefulJacobianO
 
 """
     jacobian_computed_at_construction(cache)
+    jacobian_computed_at_construction(cache, p)
 
 Whether constructing the Jacobian cache `cache` evaluated the Jacobian, so that
 [`reused_jacobian`](@ref)`(cache, u0)` already holds the Jacobian at the `u0` and `p` it was
@@ -232,9 +236,38 @@ This is `false` when construction only allocated the Jacobian (an analytic `jac`
 `jac_prototype`, a matrix-free operator Jacobian, or a scalar problem) and for any `cache`
 that is not from [`construct_jacobian_cache`](@ref). It describes construction only: once
 `u` or `p` change, or after `reinit!`, the solver must evaluate the Jacobian itself.
+
+The two-argument form also requires `p` to match a parameter value snapshot taken at
+construction. It returns `false` when the parameter representation does not support
+such a snapshot. The caller must still check the state and cache lifecycle.
 """
 jacobian_computed_at_construction(cache) = false
 jacobian_computed_at_construction(cache::JacobianCache) = cache.computed_at_construction
+
+jacobian_computed_at_construction(cache, p) = false
+function jacobian_computed_at_construction(cache::JacobianCache, p)
+    return construction_parameters_match(p, cache.construction_parameters)
+end
+
+function snapshot_construction_parameters(p)
+    return is_parameter_value_type(typeof(p)) ? Some(p) : nothing
+end
+function snapshot_construction_parameters(p::Array)
+    return is_parameter_value_type(eltype(p)) ? Some(copy(p)) : nothing
+end
+
+function is_parameter_value_type(::Type{T}) where {T}
+    return isbitstype(T) && !(T <: Ptr) && all(is_parameter_value_type, fieldtypes(T))
+end
+
+construction_parameters_match(p, ::Nothing) = false
+construction_parameters_match(p, snapshot::Some) = p === something(snapshot)
+function construction_parameters_match(
+        p::Array{T, N}, snapshot::Some{Array{T, N}}
+    ) where {T, N}
+    original = something(snapshot)
+    return size(p) == size(original) && all(i -> p[i] === original[i], eachindex(p))
+end
 
 # Core Computation
 ## Numbers

@@ -107,3 +107,55 @@ end
         @test reinit_sol.stats.njacs == fresh.stats.njacs
     end
 end
+
+@testset "first-step Jacobian with editable parameters" begin
+    residual(u, p) = p[1] .* u .- [2.0, 4.0]
+    alg = NewtonRaphson()
+    for recompute in (nothing, true, false)
+        cache = CommonSolve.init(NonlinearProblem(residual, zeros(2), [1.0]), alg)
+        njacs = cache.stats.njacs
+        cache.ps[1] = 2.0
+        CommonSolve.step!(cache; recompute_jacobian = recompute)
+        @test cache.u == (recompute === false ? [2.0, 4.0] : [1.0, 2.0])
+        @test cache.stats.njacs - njacs == (recompute !== false)
+    end
+
+    cache = CommonSolve.init(NonlinearProblem(residual, zeros(2), [1.0]), alg)
+    njacs = cache.stats.njacs
+    CommonSolve.step!(cache)
+    @test cache.u == [2.0, 4.0]
+    @test cache.stats.njacs == njacs
+
+    reinit!(cache, zeros(2); p = [2.0])
+    njacs = cache.stats.njacs
+    CommonSolve.step!(cache)
+    @test cache.u == [1.0, 2.0]
+    @test cache.stats.njacs - njacs == 1
+
+    residual_with_ref(u, p) = p[1][] .* u .- [2.0, 4.0]
+    cache = CommonSolve.init(NonlinearProblem(residual_with_ref, zeros(2), [Ref(1.0)]), alg)
+    njacs = cache.stats.njacs
+    cache.ps[1][] = 2.0
+    CommonSolve.step!(cache)
+    @test cache.u == [1.0, 2.0]
+    @test cache.stats.njacs - njacs == 1
+end
+
+@testset "PseudoTransient reuses an undamped Jacobian" begin
+    outofplace(u, p) = 9 .* u .- 1
+    function inplace!(du, u, p)
+        du .= 9 .* u .- 1
+        return nothing
+    end
+    for residual in (inplace!, outofplace)
+        cache = CommonSolve.init(
+            NonlinearProblem(residual, zeros(16)), PseudoTransient(; alpha_initial = 1.0)
+        )
+        CommonSolve.step!(cache)
+        @test cache.u == fill(0.1, 16)
+        njacs = cache.stats.njacs
+        CommonSolve.step!(cache)
+        @test cache.u == fill(0.110989010989011, 16)
+        @test cache.stats.njacs == njacs
+    end
+end

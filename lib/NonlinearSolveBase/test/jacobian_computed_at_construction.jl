@@ -25,6 +25,8 @@ end
     for nf in (NonlinearFunction{true}(f!), NonlinearFunction{false}(f))
         cache = jac_cache(nf)
         @test jacobian_computed_at_construction(cache)
+        @test jacobian_computed_at_construction(cache, 1.0)
+        @test !jacobian_computed_at_construction(cache, 2.0)
         @test reused_jacobian(cache, u0) ≈ true_jac(u0)
     end
 end
@@ -49,6 +51,8 @@ end
         autodiff = AutoForwardDiff()
     )
     @test !jacobian_computed_at_construction(scalar_cache)
+    @test !jacobian_computed_at_construction(scalar_cache, 2.0)
 
     @test !jacobian_computed_at_construction(nothing)
+    @test !jacobian_computed_at_construction(nothing, 1.0)
 end

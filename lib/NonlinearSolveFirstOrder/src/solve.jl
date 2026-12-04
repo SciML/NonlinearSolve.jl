@@ -88,7 +88,7 @@ end
     # State Affect
     make_new_jacobian::Bool
     # Whether `jac_cache` still holds the Jacobian it evaluated during construction, which
-    # is valid at `u_cache` (the state at construction) until the first step or `reinit!`.
+    # is valid at the construction state and parameters until the first step or `reinit!`.
     initial_jacobian_valid::Bool
     # Whether `fu` still belongs to the iterate before the last step, because that step was
     # taken with `evaluate_residual = false`.
@@ -418,7 +418,7 @@ function InternalAPI.step!(
         # `u_cache` is compared because a polyalgorithm with `alias_u0 = true` shares `u`
         # between its subcaches, so an earlier subalgorithm may have moved it.
         reuse_initial = policy_driven && cache.initial_jacobian_valid &&
-            cache.u == cache.u_cache
+            cache.u == cache.u_cache && jacobian_computed_at_construction(cache.jac_cache, cache.p)
         if new_jacobian && !reuse_initial
             J = cache.jac_cache(cache.u)
         else

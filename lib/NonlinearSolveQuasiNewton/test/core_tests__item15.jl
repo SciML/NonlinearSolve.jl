@@ -8,6 +8,7 @@ function f!(du, u, p)
     du .= u .^ 3 .+ 2 .* u .- p
     return nothing
 end
+
 function f(u, p)
     eltype(u) <: ForwardDiff.Dual && (ad_calls[] += 1)
     return u .^ 3 .+ 2 .* u .- p
@@ -63,4 +64,36 @@ algs = (
         @test reinit_sol.retcode == fresh.retcode
         @test reinit_sol.stats.njacs == fresh.stats.njacs
     end
+end
+
+@testset "first-step true Jacobian with editable parameters: $(alg.name)" for alg in algs
+    residual(u, p) = p[1] .* u .- [2.0, 4.0]
+    for recompute in (nothing, true, false)
+        cache = CommonSolve.init(NonlinearProblem(residual, zeros(2), [1.0]), alg)
+        njacs = cache.stats.njacs
+        cache.ps[1] = 2.0
+        CommonSolve.step!(cache; recompute_jacobian = recompute)
+        @test cache.u == (recompute === false ? [2.0, 4.0] : [1.0, 2.0])
+        @test cache.stats.njacs - njacs == (recompute !== false)
+    end
+
+    cache = CommonSolve.init(NonlinearProblem(residual, zeros(2), [1.0]), alg)
+    njacs = cache.stats.njacs
+    CommonSolve.step!(cache)
+    @test cache.u == [2.0, 4.0]
+    @test cache.stats.njacs == njacs
+
+    reinit!(cache, zeros(2); p = [2.0])
+    njacs = cache.stats.njacs
+    CommonSolve.step!(cache)
+    @test cache.u == [1.0, 2.0]
+    @test cache.stats.njacs - njacs == 1
+
+    residual_with_ref(u, p) = p[1][] .* u .- [2.0, 4.0]
+    cache = CommonSolve.init(NonlinearProblem(residual_with_ref, zeros(2), [Ref(1.0)]), alg)
+    njacs = cache.stats.njacs
+    cache.ps[1][] = 2.0
+    CommonSolve.step!(cache)
+    @test cache.u == [1.0, 2.0]
+    @test cache.stats.njacs - njacs == 1
 end

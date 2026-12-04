@@ -132,10 +132,14 @@ function InternalAPI.init(
     )
 end
 
-# The true Jacobian evaluated at construction is valid only at the construction state.
-invalidate_initial_jacobian!(cache) = nothing
-function invalidate_initial_jacobian!(cache::InitializedApproximateJacobianCache)
-    cache.alg isa TrueJacobianInitialization && (cache.initialized = false)
+validate_initial_jacobian!(cache, p, force_refresh, check_parameters) = nothing
+function validate_initial_jacobian!(
+        cache::InitializedApproximateJacobianCache, p, force_refresh, check_parameters
+    )
+    if cache.alg isa TrueJacobianInitialization && cache.initialized
+        cache.initialized = !force_refresh &&
+            (!check_parameters || jacobian_computed_at_construction(cache.cache, p))
+    end
     return nothing
 end
 
