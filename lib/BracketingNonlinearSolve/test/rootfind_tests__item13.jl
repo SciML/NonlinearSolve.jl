@@ -271,6 +271,63 @@ end
     end
 end
 
+@testset "Sensitivity refreshes the Jacobian cache" begin
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(2.0, Partials((1.0,)))
+    @testset for tspan in ((1.0, 2.0), (1.0 + 0p, 2.0 + 0p))
+        last_u = Ref(NaN)
+        f(u, q) = (last_u[] = u; u^2 - q)
+        jac(u, _) = last_u[] === u ? 2u : error("Stale Jacobian cache")
+        sol = newton(f, jac, tspan, p; abstol = 1.0e-12)
+        @test sol.retcode == ReturnCode.Success
+        @test value(sol.u) ≈ sqrt(2) atol = 1.0e-10
+        @test partials(sol.u, 1) ≈ 1 / (2sqrt(2)) atol = 1.0e-10
+    end
+end
+
+@testset "Sensitivity at an endpoint of a one-ULP bracket" begin
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0.0, Partials((1.0,)))
+    lo, hi = prevfloat(1.0), 1.0
+    tspan = (lo, hi)
+    dual_tspan = (lo + 0p, hi + 0p)
+    f(u, q) = (lo ≤ u ≤ hi || throw(DomainError(u)); u - hi + q)
+    jac(u, _) = u == hi ? NaN : 1.0
+    @testset "$layout" for (layout, residual, endpoints, parameter) in (
+            ("parameter", f, tspan, p),
+            ("parameter and endpoints", f, dual_tspan, p),
+            ("closure and endpoints", (u, _) -> f(u, p), dual_tspan, nothing),
+        )
+        sol = newton(residual, jac, endpoints, parameter)
+        @test sol.retcode == ReturnCode.ExactSolutionRight
+        @test value(sol.u) == hi
+        @test partials(sol.u, 1) == -1
+    end
+end
+
+@testset "Failed primal solve bypasses sensitivity callbacks" begin
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0.0, Partials((1.0,)))
+    tspan = (-1.0, 1.0)
+    dual_tspan = (-1.0 + 0p, 1.0 + 0p)
+    f(u, q) = (u == -1.0 ? NaN : u) + q
+    @testset "$layout" for (layout, residual, endpoints, parameter) in (
+            ("parameter", f, tspan, p),
+            ("parameter and endpoints", f, dual_tspan, p),
+            ("closure and endpoints", (u, _) -> f(u, p), dual_tspan, nothing),
+        )
+        residual_calls = Ref(0)
+        jac_calls = Ref(0)
+        counted_f(u, q) = (residual_calls[] += 1; residual(u, q))
+        jac(u, _) = (jac_calls[] += 1; throw(DomainError(u)))
+        sol = newton(counted_f, jac, endpoints, parameter)
+        @test sol.retcode == ReturnCode.Failure
+        @test value(sol.u) == -1.0
+        @test isnan(sol.resid)
+        @test (value(sol.left), value(sol.right)) == tspan
+        @test isnan(partials(sol.u, 1))
+        @test residual_calls[] == 1
+        @test jac_calls[] == 0
+    end
+end
+
 @testset "Hessian with respect to the parameters" begin
     root(p) = sqrt(p[1] * p[2])
     f(u, p) = u^2 - p[1] * p[2]
