@@ -88,7 +88,9 @@ function SciMLBase.__solve(
             J = Utils.compute_jacobian!!(J, prob, autodiff, fx_cache, x, jac_cache)
             NLBUtils.restructure(x, J \ NLBUtils.safe_vec(fx))
         end
-        if x isa Number
+        if compiling
+            x = oftype(x, x - δx)
+        elseif x isa Number
             x -= δx
         else
             @bb x .-= δx

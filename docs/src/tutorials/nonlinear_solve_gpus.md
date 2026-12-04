@@ -133,12 +133,11 @@ the traced non-monotone search provided by LineSearch.jl. Broyden configured wit
 an explicit AD line search (for example `BackTracking(autodiff = AutoForwardDiff())`) also
 fails loudly under compile, because dual numbers cannot wrap traced values.
 
-On Julia 1.12 releases before 1.12.7, `SimpleBroyden`, `SimpleTrustRegion` and
-`SimpleLimitedMemoryBroyden` cannot compile a scalar `Reactant.ConcreteRNumber` state:
-their broadcast updates fail inside GPUCompiler
-(see [JuliaLang/julia#60685](https://github.com/JuliaLang/julia/pull/60685)). Use
-Julia 1.12.7 or later, or pass the state as a one-element `Reactant.ConcreteRArray`.
-`SimpleKlement` needs the one-element `Reactant.ConcreteRArray` form for a scalar state.
+With Reactant 0.2.310 on CPU, scalar `ConcreteRNumber` problems using
+`SimpleBroyden`, `SimpleTrustRegion`, or `SimpleLimitedMemoryBroyden` can fail in GPUCompiler on
+Julia 1.12.4. These scalar solves were verified on Julia 1.12.5 through 1.12.7. For the one-element
+`ConcreteRArray` workaround, supply a vector residual and an analytic Jacobian for
+`SimpleTrustRegion`. Use the one-element array form for `SimpleKlement`.
 
 When a polyalgorithm uses a data-dependent auxiliary initializer, use the default
 `store_original=Val(false)`. Initialization failure returns the mapped state and its residual.

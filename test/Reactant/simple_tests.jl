@@ -237,3 +237,32 @@ end
         @test Array(sol.resid) ≈ host.resid atol = 1.0f-4
     end
 end
+
+@testset "Mixed-precision rectangular least squares with $(label)" for (label, alg) in (
+        ("SimpleGaussNewton", SimpleGaussNewton()),
+        (
+            "SimpleTrustRegion",
+            SimpleTrustRegion(; initial_trust_radius = 2.0, max_trust_radius = 4.0),
+        ),
+    )
+    cases = (
+        ("near-collinear", Float64[1 1; 1 1 + 1.0e-8; 1 1 - 1.0e-8]),
+        ("well-conditioned", Float64[2 0; 0 3; 1 1]),
+    )
+    @testset "$(case)" for (case, A) in cases
+        f(u, p) = Float32.(A * Float64.(u) .- p)
+        jac(u, p) = A
+        function run(u, p)
+            prob = NonlinearLeastSquaresProblem(NonlinearFunction(f; jac), u, p)
+            return solve(prob, alg; abstol = 1.0f-10, reltol = 1.0f-10, maxiters = 100)
+        end
+        u = zeros(Float32, 2)
+        p = A * [1.0, -1.0]
+        sol = Reactant.@jit run(Reactant.to_rarray(u), Reactant.to_rarray(p))
+        state = Array(sol.u)
+        @test sol.retcode == ReturnCode.Success
+        @test eltype(state) === Float32
+        @test state == Float32[1, -1]
+        @test maximum(abs, A * Float64.(state) .- p) ≤ 1.0f-10
+    end
+end

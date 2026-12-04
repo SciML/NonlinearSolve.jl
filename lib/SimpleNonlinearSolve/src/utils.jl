@@ -256,14 +256,21 @@ the cached solvers use, so non-square least-squares Jacobians work as well.
 """
 function compiled_linear_solve(J, b)
     J isa Number && return J \ b
-    if !(J isa AbstractMatrix{eltype(b)})
-        J_traced = similar(b, eltype(b), size(J))
-        J_traced .= J
-        J = J_traced
+    T = promote_type(eltype(J), eltype(b))
+    if eltype(J) !== eltype(b)
+        if !(J isa AbstractMatrix{T})
+            J_traced = similar(b, T, size(J))
+            J_traced .= J
+            J = J_traced
+        end
+        eltype(b) === T || (b = T.(b))
     end
     J isa DenseMatrix || return J \ b
     return NLBUtils.traced_matrix_solve(J, b)
 end
+
+compiled_model_buffer(x::Number) = zero(x)
+compiled_model_buffer(x) = NLBUtils.safe_similar(x)
 
 function factorization_succeeded(fact)
     if ReactantCore.within_compile()

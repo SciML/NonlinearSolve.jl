@@ -101,6 +101,7 @@ function SciMLBase.__solve(
 
     fx = NLBUtils.evaluate_f(prob, x)
     norm_fx = L2_NORM(fx)
+    compiling = ReactantCore.within_compile()
 
     @bb xo = copy(x)
     fx_cache = Utils.should_cache_fx(prob, prob.f) ?
@@ -128,10 +129,17 @@ function SciMLBase.__solve(
     g = NLBUtils.restructure(x, J' * NLBUtils.safe_vec(fx))
     shrink_counter = 0
 
-    @bb δsd = copy(x)
-    @bb δN_δsd = copy(x)
-    @bb δN = copy(x)
-    @bb Hδ = copy(x)
+    if compiling
+        δsd = Utils.compiled_model_buffer(g)
+        δN_δsd = Utils.compiled_model_buffer(g)
+        δN = Utils.compiled_model_buffer(g)
+        Hδ = Utils.compiled_model_buffer(g)
+    else
+        @bb δsd = copy(x)
+        @bb δN_δsd = copy(x)
+        @bb δN = copy(x)
+        @bb Hδ = copy(x)
+    end
 
     solved, retcode, fx_sol, x_sol = Utils.check_termination(
         tc_cache, fx, x, xo, prob
@@ -148,7 +156,11 @@ function SciMLBase.__solve(
             (iterations < maxiters) & (shrink_counter ≤ max_shrink_times)
         # Solve the trust region subproblem.
         δ = dogleg_method!!(dogleg_cache, J, fx, g, Δ)
-        @bb @. x = xo + δ
+        if compiling
+            x = oftype(x, xo + δ)
+        else
+            @bb @. x = xo + δ
+        end
         fx = NLBUtils.evaluate_f!!(prob, fx, x)
         fₖ₊₁ = L2_NORM(fx)^2 / T(2)
 
