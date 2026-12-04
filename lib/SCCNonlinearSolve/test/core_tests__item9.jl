@@ -48,9 +48,45 @@ end
 
 struct AnalyticBlockAlgorithm <: SciMLBase.AbstractNonlinearAlgorithm end
 
-function SciMLBase.solve(prob::NonlinearProblem, ::AnalyticBlockAlgorithm; kwargs...)
-    u = SVector(prob.p[1])
-    return SciMLBase.build_solution(prob, nothing, u, prob.f(u, prob.p); retcode = SciMLBase.ReturnCode.Success)
+function SciMLBase.solve(prob::NonlinearProblem, ::AnalyticBlockAlgorithm; target = prob.p, kwargs...)
+    u = SVector(first(target))
+    return SciMLBase.build_solution(prob, nothing, u, prob.f(u, target); retcode = SciMLBase.ReturnCode.Success)
+end
+
+function single_block_cache(p)
+    block = NonlinearProblem((u, target) -> u .- first(target), SVector(0.0), p)
+    prob = SCCNonlinearProblem((block,), (Returns(nothing),))
+    return init(prob, SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+end
+
+@testset "Zygote differentiates fresh SCC cache writes and keywords" begin
+    for advance! in (solve!, step!)
+        @testset "$advance!" begin
+            function recorded_root(p)
+                cache = single_block_cache(p)
+                advance!(cache)
+                return cache.sols[1].u[1]
+            end
+            @test recorded_root(2.0) == 2.0
+            @test Zygote.gradient(recorded_root, 2.0) == (1.0,)
+        end
+    end
+
+    function keyword_root(p)
+        cache = single_block_cache(0.0)
+        return step!(cache; target = p).sols[1].u[1]
+    end
+    @test keyword_root(2.0) == 2.0
+    @test Zygote.gradient(keyword_root, 2.0) == (1.0,)
+    p = [2.0]
+    @test Zygote.gradient(() -> keyword_root(p[1]), Zygote.Params([p]))[p] == [1.0]
+end
+
+@testset "Zygote differentiates an unrelated scalar through a fresh SCC solve" begin
+    block = NonlinearProblem((u, p) -> u .- p, SVector(0.0), 2.0)
+    prob = SCCNonlinearProblem((block, block), (Returns(nothing), Returns(nothing)))
+    cache = init(prob, SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+    @test Zygote.gradient(x -> x * length(solve!(cache).u), 2.0) == (2.0,)
 end
 
 @testset "Zygote pullbacks on SCC caches ($container)" for container in (Tuple, collect)
@@ -76,7 +112,6 @@ end
             reinit!(step_cache)
             reinit!(keyword_cache)
         end
-        @test Zygote.gradient(x -> x * length(solve!(solve_cache).u), 2.0) == (2.0,)
     end
 
     @testset "Recorded block solutions" begin

@@ -2,7 +2,7 @@ module SCCNonlinearSolveChainRulesCoreExt
 
 import CommonSolve: solve!
 import SCCNonlinearSolve: SCCAlg, SCCNonlinearCache, _scc_cache_isfresh, _scc_reverse_error,
-    _scc_solve_primal!, _scc_step_primal!, scc_solve_up
+    _scc_start_idx, scc_solve_up
 using SciMLBase: SCCNonlinearProblem, AbstractSensitivityAlgorithm, ChainRulesOriginator,
     _concrete_solve_adjoint, step!
 
@@ -15,21 +15,20 @@ function ChainRulesCore.rrule(
     return nothing
 end
 
-function ChainRulesCore.rrule(
-        config::ChainRulesCore.RuleConfig{>:ChainRulesCore.HasReverseMode},
-        ::typeof(solve!), cache::SCCNonlinearCache, args...; kwargs...
-    )
+function ChainRulesCore.rrule(::typeof(_scc_start_idx), cache::SCCNonlinearCache)
     _scc_cache_isfresh(cache) || _scc_reverse_error()
-    return ChainRulesCore.rrule_via_ad(config, _scc_solve_primal!, cache, args...; kwargs...)
+    return _scc_start_idx(cache), _ -> (ChainRulesCore.NoTangent(), ChainRulesCore.NoTangent())
 end
 
-function ChainRulesCore.rrule(
-        config::ChainRulesCore.RuleConfig{>:ChainRulesCore.HasReverseMode},
-        ::typeof(step!), cache::SCCNonlinearCache, args...; kwargs...
-    )
-    _scc_cache_isfresh(cache) || _scc_reverse_error()
-    return ChainRulesCore.rrule_via_ad(config, _scc_step_primal!, cache, args...; kwargs...)
-end
+ChainRulesCore.@opt_out ChainRulesCore.rrule(
+    ::ChainRulesCore.RuleConfig{>:ChainRulesCore.HasReverseMode},
+    ::typeof(solve!), ::SCCNonlinearCache
+)
+
+ChainRulesCore.@opt_out ChainRulesCore.rrule(
+    ::ChainRulesCore.RuleConfig{>:ChainRulesCore.HasReverseMode},
+    ::typeof(step!), ::SCCNonlinearCache, args...; kwargs...
+)
 
 function ChainRulesCore.rrule(
         ::typeof(scc_solve_up), prob::SCCNonlinearProblem,
