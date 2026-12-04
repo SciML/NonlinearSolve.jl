@@ -30,6 +30,11 @@ first block. This mirrors `SteadyStateDiffEq.jl`'s `SteadyStateSCCCache` for the
 analogous case of a `SteadyStateProblem` whose `lowered_problem` is an
 `SCCNonlinearProblem`.
 
+Enzyme and ChainRules reverse-mode differentiation of `solve!` or `step!`
+raises an `ArgumentError` once the cache has solved any block, including after
+completion. With Enzyme, differentiate the full solve using `solve(prob, alg)`
+or `solve!(cache)` on a fresh cache from `init` or `reinit!`.
+
 ```jldoctest
 julia> using NonlinearSolve, SCCNonlinearSolve, SciMLBase
 

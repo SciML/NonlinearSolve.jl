@@ -312,6 +312,11 @@ block's own `explicitfuns!` receives.
     are chunked and distributed across blocks, and the `parameters_alias`
     requirement on `p`) before resetting progress on the updated problem.
 
+Enzyme and ChainRules reverse-mode differentiation of `solve!` or `step!` raises
+an `ArgumentError` once the cache has solved any block, including after
+completion. With Enzyme, differentiate the full solve using `solve(prob, alg)`
+or `solve!(cache)` on a fresh cache from `init` or `reinit!`.
+
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
 block-sequential structure and the same limitation).
@@ -328,7 +333,23 @@ mutable struct SCCNonlinearCache{A, K}
 end
 
 function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
-    return _scc_step!(cache, cache.prob; kwargs...)
+    prob = cache.prob
+    if _scc_cache_isfresh(cache)
+        return _scc_step!(cache, prob; kwargs...)
+    end
+    return _scc_resume!(_scc_step!, cache, prob, kwargs)
+end
+
+_scc_cache_isfresh(cache::SCCNonlinearCache) = cache.idx == 1 && isempty(cache.sols)
+
+function _scc_reverse_error()
+    throw(ArgumentError("Reverse-mode differentiation of a partly stepped SCCNonlinearCache is unsupported, including a completed cache. Use solve(prob, alg) for reverse-mode differentiation."))
+end
+
+# Keep resumed execution as a separate call so Enzyme can intercept it before
+# differentiating operations on the recorded block solutions.
+@noinline function _scc_resume!(f, cache::SCCNonlinearCache, prob, kwargs)
+    return f(cache, prob; kwargs...)
 end
 
 function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem; kwargs...)
@@ -353,7 +374,7 @@ CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve!(cache, cache.prob)
 
 function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
     probs = prob.probs
-    if cache.idx == 1 && isempty(cache.sols)
+    if _scc_cache_isfresh(cache)
         # No stepping has happened yet: build the per-block solutions with the same
         # driver `solve(prob, alg)` uses (the `@generated` Cartesian unrolling for a
         # `Tuple` of blocks, in particular, is more specialized than looping `step!`),
@@ -369,7 +390,11 @@ function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProbl
         cache.idx = length(probs) + 1
         return __scc_combine_sols(prob, cache.alg, sols)
     end
-    while cache.idx <= length(probs)
+    return _scc_resume!(_scc_solve_remaining!, cache, prob, (;))
+end
+
+function _scc_solve_remaining!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
+    while cache.idx <= length(prob.probs)
         _scc_step!(cache, prob)
     end
     return __scc_combine_sols(prob, cache.alg, cache.sols)
