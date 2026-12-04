@@ -13,7 +13,7 @@ run_qa(
     ei_kwargs = (;
         # SCC's private helpers are shared only with its own extensions.
         all_explicit_imports_are_public = (;
-            ignore = (:_scc_cache_isfresh, :_scc_reverse_error),
+            ignore = (:_scc_cache_isfresh, :_scc_reverse_error, :_scc_solve_primal!, :_scc_step_primal!),
         ),
         # Still non-public in their owning packages after the make-public round:
         #   SciMLBase: build_linear_solution, strip_solution;  Base: Cartesian

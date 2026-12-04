@@ -2,7 +2,7 @@ module SCCNonlinearSolveChainRulesCoreExt
 
 import CommonSolve: solve!
 import SCCNonlinearSolve: SCCAlg, SCCNonlinearCache, _scc_cache_isfresh, _scc_reverse_error,
-    scc_solve_up
+    _scc_solve_primal!, _scc_step_primal!, scc_solve_up
 using SciMLBase: SCCNonlinearProblem, AbstractSensitivityAlgorithm, ChainRulesOriginator,
     _concrete_solve_adjoint, step!
 
@@ -13,6 +13,22 @@ function ChainRulesCore.rrule(
     )
     _scc_cache_isfresh(cache) || _scc_reverse_error()
     return nothing
+end
+
+function ChainRulesCore.rrule(
+        config::ChainRulesCore.RuleConfig{>:ChainRulesCore.HasReverseMode},
+        ::typeof(solve!), cache::SCCNonlinearCache, args...; kwargs...
+    )
+    _scc_cache_isfresh(cache) || _scc_reverse_error()
+    return ChainRulesCore.rrule_via_ad(config, _scc_solve_primal!, cache, args...; kwargs...)
+end
+
+function ChainRulesCore.rrule(
+        config::ChainRulesCore.RuleConfig{>:ChainRulesCore.HasReverseMode},
+        ::typeof(step!), cache::SCCNonlinearCache, args...; kwargs...
+    )
+    _scc_cache_isfresh(cache) || _scc_reverse_error()
+    return ChainRulesCore.rrule_via_ad(config, _scc_step_primal!, cache, args...; kwargs...)
 end
 
 function ChainRulesCore.rrule(

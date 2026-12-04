@@ -46,6 +46,7 @@ StableRNGs = "1"
 StaticArrays = "1.9.8"
 SymbolicIndexingInterface = "0.3.43"
 Test = "1.10"
+Zygote = "0.7"
 julia = "1.10"
 
 SafeTestsets = "0.1"
@@ -64,8 +65,9 @@ NonlinearSolveFirstOrder = "5959db7a-ea39-4486-b5fe-2dd0bf03d60d"
 StableRNGs = "860ef19b-820b-49d6-a774-d7a799459cd3"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+Zygote = "e88e6eb3-aa80-5325-afca-941959d7151f"
 
 SafeTestsets = "1bc83da4-3b8d-516f-aca4-4fe02f6d838f"
 SciMLTesting = "09d9d899-5365-40a9-917a-5f67fddea283"
 [targets]
-test = ["ADTypes", "BenchmarkTools", "ChainRulesCore", "ForwardDiff", "FunctionWrappers", "InteractiveUtils", "LinearAlgebra", "NonlinearProblemLibrary", "NonlinearSolveBase", "NonlinearSolveFirstOrder", "NonlinearSolve", "StableRNGs", "StaticArrays", "Test", "SafeTestsets", "SciMLTesting"]
+test = ["ADTypes", "BenchmarkTools", "ChainRulesCore", "ForwardDiff", "FunctionWrappers", "InteractiveUtils", "LinearAlgebra", "NonlinearProblemLibrary", "NonlinearSolveBase", "NonlinearSolveFirstOrder", "NonlinearSolve", "StableRNGs", "StaticArrays", "Test", "Zygote", "SafeTestsets", "SciMLTesting"]

@@ -312,9 +312,11 @@ block's own `explicitfuns!` receives.
     are chunked and distributed across blocks, and the `parameters_alias`
     requirement on `p`) before resetting progress on the updated problem.
 
-Once the cache has solved any block, including after completion, ChainRules
-queries for `solve!` and `step!` raise an `ArgumentError`. Use
-`solve(prob, alg)` to differentiate the full solve.
+On a fresh or reinitialized cache, configured reverse-mode ChainRules rules for
+`solve!` and `step!` delegate to the AD backend via `rrule_via_ad`. Unconfigured
+`rrule` queries return `nothing` in this state. Once the cache has solved any
+block, including after completion, both queries raise an `ArgumentError`.
+Use `solve(prob, alg)` to differentiate the full solve.
 
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
@@ -332,6 +334,10 @@ mutable struct SCCNonlinearCache{A, K}
 end
 
 function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
+    return _scc_step_primal!(cache, args...; kwargs...)
+end
+
+function _scc_step_primal!(cache::SCCNonlinearCache, args...; kwargs...)
     return _scc_step!(cache, cache.prob; kwargs...)
 end
 
@@ -359,9 +365,10 @@ function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProble
     return cache
 end
 
-CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve!(cache, cache.prob)
+CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve_primal!(cache)
 
-function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
+function _scc_solve_primal!(cache::SCCNonlinearCache)
+    prob = cache.prob
     probs = prob.probs
     if _scc_cache_isfresh(cache)
         # No stepping has happened yet: build the per-block solutions with the same

@@ -30,9 +30,11 @@ first block. This mirrors `SteadyStateDiffEq.jl`'s `SteadyStateSCCCache` for the
 analogous case of a `SteadyStateProblem` whose `lowered_problem` is an
 `SCCNonlinearProblem`.
 
-Once the cache has solved any block, including after completion, ChainRules
-queries for `solve!` and `step!` raise an `ArgumentError`. Use
-`solve(prob, alg)` to differentiate the full solve.
+On a fresh or reinitialized cache, configured reverse-mode ChainRules rules for
+`solve!` and `step!` delegate to the AD backend via `rrule_via_ad`. Unconfigured
+`rrule` queries return `nothing` in this state. Once the cache has solved any
+block, including after completion, both queries raise an `ArgumentError`.
+Use `solve(prob, alg)` to differentiate the full solve.
 
 ```jldoctest
 julia> using NonlinearSolve, SCCNonlinearSolve, SciMLBase
