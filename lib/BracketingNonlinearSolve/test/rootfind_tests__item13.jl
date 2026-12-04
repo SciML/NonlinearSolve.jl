@@ -24,8 +24,10 @@ end
         newton((u, p) -> (push!(calls, (:f, u)); u^2 - p), (u, p) -> (push!(calls, (:jac, u)); 2u), tspan, 2.0; abstol)
         jacs = findall(call -> first(call) == :jac, calls)
         @test all(i -> calls[i - 1] === (:f, last(calls[i])), jacs)
+        @test all(i -> last(calls[i]) isa Float64, jacs)
         # No derivative after the last evaluation of `f`
-        @test length(jacs) == length(calls) - length(jacs) - 1
+        unpaired_residuals = eltype(tspan) === Float32 ? 2 : 1
+        @test length(calls) == 2 * length(jacs) + unpaired_residuals
     end
 end
 
@@ -92,6 +94,20 @@ end
     # A derivative wider than the residuals
     sol = @inferred newton((u, p) -> u^2 - 2.0f0, (u, p) -> 2.0 * u, (1.0f0, 2.0f0); abstol = 0.0)
     @test sol.left^2 < 2 < sol.right^2
+end
+
+@testset "Residuals at widened bracket endpoints" begin
+    abstol = 1.0e-12
+    @testset for p in (1.2100000381469727, 1.2100000452995303),
+            tspan in ((1.0f0, 1.1f0), (1.1f0, 1.0f0))
+        root = sqrt(BigFloat(p))
+        sol = solve(IntervalNonlinearProblem(quadratic_fn, tspan, p), NewtonBisection(); abstol)
+        lo, hi = minmax(sol.left, sol.right)
+        @test SciMLBase.successful_retcode(sol)
+        @test lo ≤ Float64(root) ≤ hi
+        @test abs(sol.u - root) ≤ abstol
+        @test sol.resid == quadratic_f(sol.u, p)
+    end
 end
 
 @testset "$T" for T in (Float32, BigFloat)
