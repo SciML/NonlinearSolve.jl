@@ -110,6 +110,49 @@ end
     end
 end
 
+@testset "Callbacks stay inside the exact bracket" begin
+    @testset for (lo, hi) in ((1 // 3, 2 // 3), (0 // 1, 4 // 5), (0.0, 4 // 5)),
+            tspan in ((lo, hi), (hi, lo))
+        calls = Tuple{Symbol, Real}[]
+        function checked(u, callback)
+            lo ≤ u ≤ hi || throw(DomainError(u))
+            push!(calls, (callback, u))
+            return u
+        end
+        f(u, p) = checked(u, :f) - 1 // 2
+        df(u, p) = one(checked(u, :jac))
+        sol = newton(f, df, tspan; abstol = 1.0e-12)
+        @test sol.retcode == ReturnCode.Success
+        @test sol.u == 0.5
+        @test all(i -> calls[i - 1] === (:f, last(calls[i])), findall(c -> first(c) == :jac, calls))
+    end
+end
+
+@testset "Rounded endpoint outside a non-enclosing bracket" begin
+    lo, hi = 0 // 1, 4 // 5
+    f(u, p) = Float64(BigFloat(u) - BigFloat(p))
+    @testset for tspan in ((lo, hi), (hi, lo))
+        sol = newton(f, (u, p) -> one(u), tspan, 0.8; abstol = 1.0e-12)
+        @test sol.retcode == ReturnCode.InitialFailure
+        @test lo ≤ sol.u ≤ hi
+    end
+end
+
+@testset "Floating-point limit at exact bounds" begin
+    hi = 1 + 1 // 2^54
+    root = 1 + big(2.0)^(-55)
+    @testset for lo in (1 - 1 // 2^54, 1 // 1), tspan in ((lo, hi), (hi, lo))
+        points = Real[]
+        f(u, p) = (push!(points, u); Float64(BigFloat(u) - p))
+        sol = newton(f, (u, p) -> one(u), tspan, root; abstol = 0.0)
+        @test sol.retcode == ReturnCode.FloatingPointLimit
+        @test (sol.left, sol.right) === (issorted(tspan) ? (1.0, hi) : (hi, 1.0))
+        @test issorted((sol.left, sol.right)) == issorted(tspan)
+        @test Tuple(points) === (lo < 1.0 ? (lo, hi, 1.0) : (lo, 1.0, hi))
+        @test sol.resid == Float64(BigFloat(sol.u) - root)
+    end
+end
+
 @testset "$T" for T in (Float32, BigFloat)
     sol = solve(IntervalNonlinearProblem(quadratic_fn, T.((1, 20)), T(2)), NewtonBisection(); abstol = zero(T))
     @test sol.retcode == ReturnCode.FloatingPointLimit
