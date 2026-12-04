@@ -50,7 +50,9 @@ function SciMLBase.__solve(
 
     f = Base.Fix2(prob.f, prob.p)
     df = Base.Fix2(prob.f.jac, prob.p)
-    a, b = bracket_endpoints(prob.tspan; promote_endpoints = false)
+    a, b = bracket_entries(prob.tspan)
+    ascending = issorted((a, b))
+    ascending || ((a, b) = (b, a))
 
     abstol = NonlinearSolveBase.get_tolerance(
         a, abstol, float(promote_type(eltype(a), eltype(b)))
@@ -58,7 +60,7 @@ function SciMLBase.__solve(
 
     # The exact-solution codes follow the order of `tspan`, not of the sorted bracket.
     exact = (ReturnCode.ExactSolutionLeft, ReturnCode.ExactSolutionRight)
-    exact_left, exact_right = issorted(prob.tspan) ? exact : reverse(exact)
+    exact_left, exact_right = ascending ? exact : reverse(exact)
 
     # Callbacks typed for the promoted endpoint type also accept the first evaluation.
     seed = newton_bisection_endpoint(a, convert(promote_type(typeof(a), typeof(b)), a))
@@ -74,14 +76,14 @@ function SciMLBase.__solve(
     if iszero(fl)
         return build_exact_solution(prob, alg, left, fl, exact_left)
     end
-    isnan(fl) && return newton_bisection_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
+    isnan(fl) && return newton_bisection_solution(prob, alg, left, fl, left, right, ascending, ReturnCode.Failure)
     dfl = df(left)
 
     fr = f(right)
     if iszero(fr)
         return build_exact_solution(prob, alg, right, fr, exact_right)
     end
-    isnan(fr) && return newton_bisection_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
+    isnan(fr) && return newton_bisection_solution(prob, alg, right, fr, left, right, ascending, ReturnCode.Failure)
     dfr = df(right)
 
     if sign(fl) == sign(fr)
@@ -90,7 +92,7 @@ function SciMLBase.__solve(
         boundaries are required.",
             verbose, :non_enclosing_interval
         )
-        return newton_bisection_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
+        return newton_bisection_solution(prob, alg, left, fl, left, right, ascending, ReturnCode.InitialFailure)
     end
 
     first_trial = newton_bisection_inner_float(left, a_float, >, nextfloat, prevfloat)
@@ -127,7 +129,7 @@ function SciMLBase.__solve(
 
         ft = f(t)
         iszero(ft) && return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
-        isnan(ft) && return newton_bisection_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
+        isnan(ft) && return newton_bisection_solution(prob, alg, t, ft, left, right, ascending, ReturnCode.Failure)
         sign(ft) == sign(fx) || (k = one(k))
         if sign(ft) == sign(fl)
             left, fl = t, ft
@@ -142,7 +144,7 @@ function SciMLBase.__solve(
     # The end of the bracket with the smaller residual is the approximate root.
     u, fu = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
     retcode = newton_bisection_retcode(first_trial, last_trial, abstol)
-    return newton_bisection_solution(prob, alg, u, fu, left, right, retcode)
+    return newton_bisection_solution(prob, alg, u, fu, left, right, ascending, retcode)
 end
 
 # A `Rational` quotient can overflow its integer type.
@@ -176,8 +178,8 @@ function newton_bisection_retcode(first_trial, last_trial, abstol)
     return width < abstol ? ReturnCode.Success : ReturnCode.MaxIters
 end
 
-function newton_bisection_solution(prob, alg, u, resid, left, right, retcode)
-    left, right = issorted(prob.tspan) ? (left, right) : (right, left)
+function newton_bisection_solution(prob, alg, u, resid, left, right, ascending, retcode)
+    left, right = ascending ? (left, right) : (right, left)
     if typeof(left) === typeof(right)
         return SciMLBase.build_solution(prob, alg, u, resid; retcode, left, right)
     end

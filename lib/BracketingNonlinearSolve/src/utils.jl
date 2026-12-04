@@ -24,25 +24,30 @@ function build_bracketing_solution(prob, alg, u, resid, bound1, bound2, retcode)
 end
 
 """
-    bracket_endpoints(tspan; promote_endpoints = true)
+    bracket_endpoints(tspan)
 
-The two ordered entries of `tspan`, promoted to one type if `promote_endpoints` is true.
-Any iterable with exactly two entries works.
+The two entries of `tspan`, promoted to one type and ordered. Any iterable with exactly two
+entries works; a third entry is an error, raised before the residual is evaluated.
 """
-function bracket_endpoints(tspan; promote_endpoints = true)
+function bracket_endpoints(tspan)
+    a, b = promote(bracket_entries(tspan)...)
+    # Mooncake has rules for `min` and `max` but not for `minmax`, which on aarch64 is an
+    # `llvmcall` in Julia 1.10 and 1.11: https://github.com/chalk-lab/Mooncake.jl/issues/1517
+    return min(a, b), max(a, b)
+end
+
+"""
+    bracket_entries(tspan)
+
+The two entries of `tspan`, in their original order, read in one pass.
+"""
+function bracket_entries(tspan)
     next1 = iterate(tspan)
     next1 === nothing && throw(bracket_arity_error())
     next2 = iterate(tspan, next1[2])
     next2 === nothing && throw(bracket_arity_error())
     iterate(tspan, next2[2]) === nothing || throw(bracket_arity_error())
-    a, b = next1[1], next2[1]
-    if promote_endpoints
-        a, b = promote(a, b)
-        # Mooncake has rules for `min` and `max` but not for `minmax`, which on aarch64 is an
-        # `llvmcall` in Julia 1.10 and 1.11: https://github.com/chalk-lab/Mooncake.jl/issues/1517
-        return min(a, b), max(a, b)
-    end
-    return isless(b, a) ? (b, a) : (a, b)
+    return next1[1], next2[1]
 end
 
 bracket_arity_error() = ArgumentError("an interval bracket has exactly two entries")
