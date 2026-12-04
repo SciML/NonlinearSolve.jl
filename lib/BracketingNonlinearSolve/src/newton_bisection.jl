@@ -19,8 +19,9 @@ Recipes does. Once the Newton step is within the tolerance, the next point is pl
 beyond the Newton point, on the other side of the root, so that both ends of the bracket
 converge.
 
-It stops when the bracket is narrower than `abstol`, or its ends are adjacent floats, and
-returns the end with the smaller residual, so `sol.u` is within `abstol` of the root.
+It returns the end of the bracket with the smaller residual, with `ReturnCode.Success` once
+the bracket is narrower than `abstol`, so that `sol.u` is within `abstol` of the root, or
+with `ReturnCode.FloatingPointLimit` once the ends are adjacent floats.
 
 Near a simple root the convergence is quadratic, and the method usually needs fewer
 evaluations of `f` than the derivative-free methods. It evaluates the derivative about as
@@ -48,34 +49,34 @@ function SciMLBase.__solve(
 
     f = Base.Fix2(prob.f, prob.p)
     df = Base.Fix2(prob.f.jac, prob.p)
-    left, right = bracket_endpoints(prob.tspan)
+    a, b = bracket_endpoints(prob.tspan)
 
     abstol = NonlinearSolveBase.get_tolerance(
-        left, abstol, promote_type(eltype(left), eltype(right))
+        a, abstol, promote_type(eltype(a), eltype(b))
     )
 
     # The exact-solution codes follow the order of `tspan`, not of the sorted bracket.
     exact = (ReturnCode.ExactSolutionLeft, ReturnCode.ExactSolutionRight)
-    exact_left, exact_right = prob.tspan[1] <= prob.tspan[2] ? exact : reverse(exact)
+    exact_left, exact_right = issorted(prob.tspan) ? exact : reverse(exact)
 
-    # The derivative is always evaluated right after `f`, at the same point.
+    # The derivative is always evaluated right after `f`, with the same argument.
     # A `NaN` residual has no sign, so it can't tell on which side of the root it lies.
-    fl = f(left)
+    fl = f(a)
     # The bracket takes the residual type if wider, as in `ModAB`, so it is never rounded.
-    T = float(promote_type(typeof(left), typeof(fl)))
-    left, right = convert(T, left), convert(T, right)
+    T = float(promote_type(typeof(a), typeof(fl)))
+    left, right = convert(T, a), convert(T, b)
     if iszero(fl)
         return build_exact_solution(prob, alg, left, fl, exact_left)
     end
     isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
-    dfl = df(left)
+    dfl = df(a)
 
-    fr = f(right)
+    fr = f(b)
     if iszero(fr)
         return build_exact_solution(prob, alg, right, fr, exact_right)
     end
     isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
-    dfr = df(right)
+    dfr = df(b)
 
     if sign(fl) == sign(fr)
         @SciMLMessage(
@@ -92,17 +93,18 @@ function SciMLBase.__solve(
     last_step = older_step = oftype(right - left, Inf)
     tol = abstol / 2   # so that the bracket closed by Newton is narrower than `abstol`
     k = one(right - left)   # distance beyond the Newton point, in tolerances, once Newton has converged
-    newton_bisection_done(left, right, abstol) &&
-        return newton_bisection_solution(prob, alg, left, right, fl, fr, abstol)
-    for _ in 1:maxiters
+    for i in 1:maxiters
+        newton_bisection_retcode(left, right, abstol) == ReturnCode.MaxIters || break
+        i == 1 || (dfx = df(x))   # only here, as no step uses it at the last point
+
         newton = x - fx / dfx
         δ = abs(newton - x)
-        # An infinite derivative gives a zero step, which is not convergence.
-        if isfinite(dfx) && δ <= max(tol, 16 * eps(x))
+        # A short step means convergence only if it is finite and points into the bracket.
+        if isfinite(dfx) && sign(dfx) == sign(fr) && δ <= max(tol, 16 * eps(x))
             # `x` is at the root up to the tolerance: close the other end of the bracket,
             # doubling the distance until the sign of `f` changes.
             δx = k * max(tol, eps(x))
-            t = x == left ? max(newton, x) + δx : min(newton, x) - δx
+            t = x == left ? newton + δx : newton - δx
             k *= 2
         elseif left < newton < right && 2δ <= older_step
             t = newton
@@ -115,30 +117,23 @@ function SciMLBase.__solve(
         ft = f(t)
         iszero(ft) && return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
         isnan(ft) && return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
-        was_left = x == left
+        sign(ft) == sign(fx) || (k = one(k))
         if sign(ft) == sign(fl)
             left, fl = t, ft
         else
             right, fr = t, ft
         end
-        (t == left) == was_left || (k = one(k))
         x, fx = t, ft
-        # The next step needs the derivative only if the bracket can still shrink.
-        newton_bisection_done(left, right, abstol) &&
-            return newton_bisection_solution(prob, alg, left, right, fl, fr, abstol)
-        dfx = df(t)
     end
 
-    return newton_bisection_solution(prob, alg, left, right, fl, fr, abstol)
+    # The end of the bracket with the smaller residual is the approximate root.
+    u, fu = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
+    retcode = newton_bisection_retcode(left, right, abstol)
+    return build_bracketing_solution(prob, alg, u, fu, left, right, retcode)
 end
 
-# The bracket is within the tolerance, or its ends are adjacent floating-point numbers.
-newton_bisection_done(left, right, abstol) = nextfloat(left) == right || right - left < abstol
-
-# The end of the bracket with the smaller residual is the approximate root.
-function newton_bisection_solution(prob, alg, left, right, fl, fr, abstol)
-    retcode = nextfloat(left) == right ? ReturnCode.FloatingPointLimit :
-        right - left < abstol ? ReturnCode.Success : ReturnCode.MaxIters
-    u, fu = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
-    return build_bracketing_solution(prob, alg, u, fu, left, right, retcode)
+# `MaxIters` as long as the bracket can still shrink
+function newton_bisection_retcode(left, right, abstol)
+    nextfloat(left) == right && return ReturnCode.FloatingPointLimit
+    return right - left < abstol ? ReturnCode.Success : ReturnCode.MaxIters
 end

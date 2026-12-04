@@ -8,7 +8,8 @@ using ForwardDiff: ForwardDiff, Dual, Partials, Tag, partials
 # Uses a proper ForwardDiff Tag (not Nothing) so nested Dual ordering works.
 struct TestMixedTag end
 @testset "mixed: closure captures Duals" for alg in (
-        Alefeld(), Bisection(), Brent(), Falsi(), ITP(), Ridder(), ModAB(), nothing,
+        Alefeld(), Bisection(), Brent(), Falsi(), ITP(), Ridder(), ModAB(), NewtonBisection(),
+        nothing,
     )
     @testset for p_val in [0.5, 1.0, 2.0, 3.0, 4.0, 5.0]
         TTag = typeof(Tag(TestMixedTag(), Float64))
@@ -16,7 +17,7 @@ struct TestMixedTag end
         exact_root = sqrt(2 / p_val)
         exact_deriv = -sqrt(2) / (2 * p_val^(3 / 2))
 
-        cond(t, _ = nothing) = 1 - p / 2 * t^2
+        cond = IntervalNonlinearFunction{false}((t, _) -> 1 - p / 2 * t^2; jac = (t, _) -> -p * t)
 
         t_left = Dual{TTag}(0.0, Partials((0.0,)))
         t_right = Dual{TTag}(exact_root + 0.5, Partials((0.0,)))
