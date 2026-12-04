@@ -84,8 +84,10 @@ Keyword arguments:
     discovers the winning subalgorithm, each warm-started corrector resumes from it
     instead of re-running the ladder from its start, escalating only when it fails. The
     λ-fixed anchor and landing solves always run the full ladder.
-  - `initial_step_factor`: the initial arclength step `Δs` as a fraction of the `λspan`
-    width. Must be in `(0, 1]`.
+  - `initial_step_factor`: the nominal initial arclength step `Δs` as a fraction of the
+    `λspan` width. Must be in `(0, 1]`. When `adaptive`, the very first step is taken at
+    `1/10` of it (kept within `[min_ds, max_step_factor⋅width]`) and grows from there,
+    so a long first step cannot jump onto another branch.
   - `adaptive`: when `true` (default), a corrector failure halves `Δs` and retries from
     the last accepted point (down to a floor of `min_ds`), and `expand_threshold`
     consecutive successes grow `Δs` by `expand_factor` up to `max_step_factor` of the
@@ -107,10 +109,11 @@ Keyword arguments:
     and it is what prevents the secant predictor from overshooting onto a different branch
     ("path jumping"). This is the analogue of OpenModelica's homotopy bend parameter.
   - `predictor`: how the initial guess for each corrector is extrapolated along the path.
-    `:secant` (default) uses the secant through the last two accepted points. Its first
-    step, which has no history yet, uses the true path tangent (below) with a short step
-    of `initial_step_factor / 100` of the span, so every step, including the first, is
-    curvature-checked and cannot silently jump to another branch. `:tangent`
+    `:secant` (default) uses the secant through the last two accepted points, bootstrapped
+    from a pure-``λ`` step — derivative-free, but the bootstrap step cannot round a fold
+    located within the very first step and is not curvature-checked; instead (when
+    `adaptive`) it is short, and it is re-checked as two half-steps and rejected and
+    bisected if they disagree (the full step jumped to another branch). `:tangent`
     instead computes the true path tangent at the current point as the (oriented) null
     vector of the augmented Jacobian ``[∂H/∂u | ∂H/∂λ]``, which stays well-defined at a
     fold (where the tangent is vertical in ``λ``). It is obtained from the bordered
@@ -156,8 +159,7 @@ Keyword arguments:
 When the solver cannot reach `λspan[2]`, the returned solution carries a failure retcode
 and its `u` is the last converged curve point.
 
-With the default `:secant` predictor the continuation is derivative-free in the predictor
-after the first step (which takes one tangent from the augmented Jacobian);
+With the default `:secant` predictor the continuation is derivative-free in the predictor;
 the augmented corrector obtains the derivatives it needs through the inner solver's own
 differentiation, exactly as a standard `NonlinearProblem` would. The `:tangent` predictor
 additionally differentiates the homotopy through `autodiff` to build the augmented
@@ -716,10 +718,12 @@ function CommonSolve.solve(
     min_ds = alg.min_ds === nothing ? sqrt(eps(λT)) : λT(alg.min_ds)
     max_ds = λT(alg.max_step_factor) * abs(span)
     ds = min(λT(alg.initial_step_factor) * abs(span), max_ds)
-    # Take a cautious first step: a long first step can land on a neighbouring branch
-    # that the bend-angle test cannot distinguish (#1396). Adaptive growth recovers
-    # the nominal step size within a few accepted steps.
-    ds = max(min_ds, ds / 100)
+    # Cautious first step (#1396): a long bootstrap step can land on another branch.
+    # Only when adaptive (a fixed-step solve keeps its configured step), and kept
+    # within [min_ds, max_ds]; adaptive growth recovers the nominal step quickly.
+    if alg.adaptive
+        ds = clamp(ds / 10, min_ds, max_ds)
+    end
     sλ = λT(sign(span))
     cos_reject = Tx(cos(alg.max_angle))         # turn beyond max_angle ⇒ reject + shrink
     cos_grow = Tx(cos(alg.max_angle / 3))       # turn below max_angle/3 ⇒ allow growth
@@ -744,13 +748,12 @@ function CommonSolve.solve(
     # one reusable Jacobian cache (via NonlinearSolve's own tooling) for the tangent
     # predictor; nothing for the derivative-free secant.
     stats = NLStats(0, 0, 0, 0, 0)
-    # The first step always uses the true tangent (the secant has no history yet, and a
-    # blind pure-λ bootstrap can jump branches, #1396), so both predictors need these.
-    jac_cache = _arclength_jac_cache(prob, alg, path_jac, xcur, n, stats)
+    jac_cache = use_tangent ? _arclength_jac_cache(prob, alg, path_jac, xcur, n, stats) :
+        nothing
     # Reused by every predictor step: the bordered-tangent workspace (matrix, rhs,
     # solution, and the shared linear-solver cache) for the tangent, and `tscratch` for
     # the secant chord. Allocated once here so the loop only reuses memory.
-    btc = _bordered_tangent_cache(alg, prob.p, Tx, n, stats)
+    btc = use_tangent ? _bordered_tangent_cache(alg, prob.p, Tx, n, stats) : nothing
     tscratch = Vector{Tx}(undef, n + 1)
     # orientation reference for the tangent predictor: seed toward λend so the first
     # tangent continues into the span (pure-λ direction picks the correct sign). A
@@ -809,16 +812,18 @@ function CommonSolve.solve(
     # λ-fixed landing solve.
     ubuf = Vector{Tx}(undef, n)
     uland = Vector{Tx}(undef, n)
+    # Scratch for the first-step consistency check: the full-step result and the
+    # accepted point, saved while the two half-steps run through the shared cache.
+    xfull = Vector{Tx}(undef, n + 1)
+    xsave = Vector{Tx}(undef, n + 1)
 
     for _ in 1:(alg.maxsteps)
         # Predictor direction τ (θ-metric unit, length n+1).
-        if use_tangent || !have_prev
+        if use_tangent
             # True path tangent (null vector of the augmented Jacobian), oriented to
-            # continue τ; accurate from the first step and well-defined at a fold. Used
-            # every step for :tangent, and for the first step of :secant so the
-            # bend-angle test below applies from the start (#1396).
+            # continue τ; accurate from the first step and well-defined at a fold.
             _arclength_tangent!(btc, τ, jac_cache, xcur, wu, wλ, n)
-        else
+        elseif have_prev
             # Secant through the last two accepted points (chord built in scratch,
             # normalized into the reused τ buffer).
             @. tscratch = xcur - xprev
@@ -828,6 +833,9 @@ function CommonSolve.solve(
             else
                 copyto!(τ, τseed)
             end
+        else
+            # Bootstrap: a pure-λ step toward λend (no history for a secant yet).
+            copyto!(τ, τseed)
         end
 
         @. xpred = xcur + ds * τ
@@ -848,16 +856,52 @@ function CommonSolve.solve(
             # Curvature control: the realized step direction vs. the predictor measures the
             # path's turn. A large turn means either real high curvature or that the
             # corrector jumped to another branch — both call for a smaller step, so reject
-            # and bisect. Every predictor direction (including the first step, which
-            # always uses the true tangent) is a real path direction, so the gate always
-            # applies.
-            cosang = nchord > 0 ?
+            # and bisect. The gate needs a trustworthy predictor: the tangent is accurate
+            # from the first step, but the secant only becomes meaningful once there is
+            # history (its pure-λ bootstrap is legitimately misaligned with a sloped branch).
+            trust = use_tangent || have_prev
+            cosang = (trust && nchord > 0) ?
                 clamp(_theta_dot(τ, tscratch, wu, wλ, n) / nchord, -one(Tx), one(Tx)) :
                 one(Tx)
-            if cosang < cos_reject && alg.adaptive && ds / 2 >= min_ds
+            if trust && cosang < cos_reject && alg.adaptive && ds / 2 >= min_ds
                 ds = ds / 2
                 streak = 0
                 continue
+            end
+            # First-step consistency check (#1396): with no history yet, nothing above
+            # vets the secant's pure-λ bootstrap, and even a tangent step can reach a
+            # nearby branch within the angle bound. Redo the step as two half-steps along
+            # the same τ. Both land on the same hyperplane ⟨τ, x - xcur⟩_θ = ds, so on the
+            # branch through u0 they reach the same point; if they disagree, the full
+            # step jumped, so reject it and bisect. Derivative-free (corrector solves
+            # only), and it accepts a steep but connected branch immediately.
+            if false !have_prev && alg.adaptive && ds / 2 >= min_ds
+                copyto!(xfull, xnew)       # the cache reuses its buffers below
+                half_ok = false
+                aug.ds = Tx(ds / 2)
+                @. xpred = xcur + (ds / 2) * τ
+                reinit_retaining!(corr_cache, xpred)
+                hsol = _solve_without_solution!(corr_cache)
+                if _solve_result_successful(hsol)
+                    copyto!(xsave, xcur)
+                    copyto!(xcur, _solve_result_u(hsol))   # second half from the midpoint
+                    @. xpred = xcur + (ds / 2) * τ
+                    reinit_retaining!(corr_cache, xpred)
+                    hsol = _solve_without_solution!(corr_cache)
+                    if _solve_result_successful(hsol)
+                        xhalf = _solve_result_u(hsol)
+                        @. tscratch = xhalf - xfull
+                        half_ok = _theta_norm(tscratch, wu, wλ, n) <= ds / 10
+                    end
+                    copyto!(xcur, xsave)
+                end
+                aug.ds = Tx(ds)
+                if !half_ok
+                    ds = ds / 2
+                    streak = 0
+                    continue
+                end
+                xnew = xfull
             end
 
             λnew = xnew[n + 1]
