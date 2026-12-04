@@ -313,13 +313,8 @@ block's own `explicitfuns!` receives.
     requirement on `p`) before resetting progress on the updated problem.
 
 Once the cache has solved any block, including after completion, ChainRules
-queries for `solve!` and `step!` raise an `ArgumentError`. Enzyme reverse mode
-raises the same error for `solve!` with active SCC inputs when the cache has
-solved some blocks and still has blocks left to solve. With Enzyme runtime
-activity enabled, `solve!` can serve as a primal operation when the cache and
-SCC inputs are constant.
-With Enzyme, differentiate the full solve using `solve(prob, alg)` or
-`solve!(cache)` on a fresh cache from `init` or `reinit!`.
+queries for `solve!` and `step!` raise an `ArgumentError`. Use
+`solve(prob, alg)` to differentiate the full solve.
 
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
@@ -344,12 +339,6 @@ _scc_cache_isfresh(cache::SCCNonlinearCache) = cache.idx == 1 && isempty(cache.s
 
 function _scc_reverse_error()
     throw(ArgumentError("Reverse-mode differentiation of a partly stepped SCCNonlinearCache is unsupported, including a completed cache. Use solve(prob, alg) for reverse-mode differentiation."))
-end
-
-# Keep resumed execution as a separate call so Enzyme can intercept it before
-# differentiating operations on the recorded block solutions.
-@noinline function _scc_resume!(f, cache::SCCNonlinearCache, prob, kwargs)
-    return f(cache, prob; kwargs...)
 end
 
 function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem; kwargs...)
@@ -389,18 +378,11 @@ function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProbl
         cache.sols = sols
         cache.idx = length(probs) + 1
         return __scc_combine_sols(prob, cache.alg, sols)
-    elseif cache.idx <= length(probs)
-        _scc_resume!(_scc_solve_remaining!, cache, prob, (;))
     end
-    # Keep solution assembly visible to Enzyme's activity analysis.
-    return __scc_combine_sols(prob, cache.alg, cache.sols)
-end
-
-function _scc_solve_remaining!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
-    while cache.idx <= length(prob.probs)
+    while cache.idx <= length(probs)
         _scc_step!(cache, prob)
     end
-    return nothing
+    return __scc_combine_sols(prob, cache.alg, cache.sols)
 end
 
 """

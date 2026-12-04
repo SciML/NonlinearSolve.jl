@@ -11,10 +11,9 @@ run_qa(
         ambiguities = (; recursive = false),
     ),
     ei_kwargs = (;
-        # EnzymeCore documents these rule hooks without declaring them public.
         # SCC's private helpers are shared only with its own extensions.
         all_explicit_imports_are_public = (;
-            ignore = (:_scc_cache_isfresh, :_scc_resume!, :_scc_reverse_error, :augmented_primal, :reverse),
+            ignore = (:_scc_cache_isfresh, :_scc_reverse_error),
         ),
         # Still non-public in their owning packages after the make-public round:
         #   SciMLBase: build_linear_solution, strip_solution;  Base: Cartesian

@@ -31,13 +31,8 @@ analogous case of a `SteadyStateProblem` whose `lowered_problem` is an
 `SCCNonlinearProblem`.
 
 Once the cache has solved any block, including after completion, ChainRules
-queries for `solve!` and `step!` raise an `ArgumentError`. Enzyme reverse mode
-raises the same error for `solve!` with active SCC inputs when the cache has
-solved some blocks and still has blocks left to solve. With Enzyme runtime
-activity enabled, `solve!` can serve as a primal operation when the cache and
-SCC inputs are constant.
-With Enzyme, differentiate the full solve using `solve(prob, alg)` or
-`solve!(cache)` on a fresh cache from `init` or `reinit!`.
+queries for `solve!` and `step!` raise an `ArgumentError`. Use
+`solve(prob, alg)` to differentiate the full solve.
 
 ```jldoctest
 julia> using NonlinearSolve, SCCNonlinearSolve, SciMLBase
