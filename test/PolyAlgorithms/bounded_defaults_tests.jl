@@ -89,6 +89,24 @@ end
     end
 end
 
+@testset "Bounded least squares rejects near-bound restoration outside the box" begin
+    p = nextfloat(1.0f0, 8)
+    f(u, p) = 1000.0f0 * (u[1] - p) + 8.0f0 * (u[2] - 10000.0f0) -
+        32000.0f0 * (u[2] - 10000.0f0)^2
+    prob = NonlinearLeastSquaresProblem(
+        f, [1.0f0, 10000.0f0], p; lb = [0.0f0, 0.0f0], ub = [1.0f0, Inf32]
+    )
+    tol = (; abstol = 1.0f-8, reltol = 0.0f0)
+    for cached in (false, true)
+        @testset "Cached = $cached" begin
+            sol = cached ? solve!(init(prob; tol...)) : solve(prob; tol...)
+            @test all(prob.lb .<= sol.u .<= prob.ub)
+            @test sol.resid ≈ f(sol.u, p)
+            @test abs(only(sol.resid)) >= 1000.0f0 * (p - 1.0f0) - 5.0f-4
+        end
+    end
+end
+
 @testset "Boundary stationarity and root failure" begin
     for bounds in ((; lb = 0.0), (; ub = 1.0), (; lb = 0.0, ub = 1.0), (; lb = 1.0, ub = 1.0))
         target = haskey(bounds, :ub) ? 2.0 : -1.0

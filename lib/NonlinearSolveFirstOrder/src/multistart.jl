@@ -240,7 +240,7 @@ function _solve_multistart(prob, alg, ::Val{bounded_default}, args...; kwargs...
             if probe !== nothing
                 probe.stats !== nothing && (stats = Base.merge(stats, probe.stats))
                 if SciMLBase.successful_retcode(probe.retcode)
-                    if _multistart_feasible(_box_vector(probe.u), lb, ub)
+                    if all(lb .<= _box_vector(probe.u) .<= ub)
                         sol = probe
                     elseif !warned
                         @warn "SobolMultistart restoration converged to a root \
