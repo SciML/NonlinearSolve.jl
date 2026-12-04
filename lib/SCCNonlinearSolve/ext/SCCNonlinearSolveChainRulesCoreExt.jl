@@ -1,8 +1,7 @@
 module SCCNonlinearSolveChainRulesCoreExt
 
 import CommonSolve: solve!
-import SCCNonlinearSolve: SCCAlg, SCCNonlinearCache, _scc_cache_isfresh, _scc_reverse_error,
-    _scc_start_idx, scc_solve_up
+import SCCNonlinearSolve: SCCAlg, SCCNonlinearCache, scc_solve_up
 using SciMLBase: SCCNonlinearProblem, AbstractSensitivityAlgorithm, ChainRulesOriginator,
     _concrete_solve_adjoint, step!
 
@@ -11,13 +10,10 @@ import ChainRulesCore
 function ChainRulesCore.rrule(
         ::Union{typeof(solve!), typeof(step!)}, cache::SCCNonlinearCache, args...; kwargs...
     )
-    _scc_cache_isfresh(cache) || _scc_reverse_error()
+    if cache.idx != 1 || !isempty(cache.sols)
+        throw(ArgumentError("Reverse-mode differentiation of a partly stepped SCCNonlinearCache is unsupported, including a completed cache. Use solve(prob, alg) for reverse-mode differentiation."))
+    end
     return nothing
-end
-
-function ChainRulesCore.rrule(::typeof(_scc_start_idx), cache::SCCNonlinearCache)
-    _scc_cache_isfresh(cache) || _scc_reverse_error()
-    return _scc_start_idx(cache), _ -> (ChainRulesCore.NoTangent(), ChainRulesCore.NoTangent())
 end
 
 ChainRulesCore.@opt_out ChainRulesCore.rrule(

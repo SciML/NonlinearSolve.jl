@@ -30,11 +30,10 @@ first block. This mirrors `SteadyStateDiffEq.jl`'s `SteadyStateSCCCache` for the
 analogous case of a `SteadyStateProblem` whose `lowered_problem` is an
 `SCCNonlinearProblem`.
 
-Reverse-mode ChainRules backends such as Zygote trace `solve!` and `step!` on
-fresh or reinitialized caches. During tracing, the starting block index query
-raises an `ArgumentError` before mutation if any block has already been solved,
-including on completed caches. Standalone `rrule` queries return `nothing` on
-fresh or reinitialized caches and raise the same error on stepped caches.
+Unconfigured ChainRules `rrule` queries for `solve!` and `step!` return `nothing`
+on fresh or reinitialized caches and raise an `ArgumentError` if any block has
+already been solved, including on completed caches.
+Applying a Zygote pullback through vector-backed cache writes can fail on array mutation.
 Use `solve(prob, alg)` to differentiate the full solve.
 
 ```jldoctest

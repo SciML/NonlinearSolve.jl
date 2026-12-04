@@ -312,11 +312,10 @@ block's own `explicitfuns!` receives.
     are chunked and distributed across blocks, and the `parameters_alias`
     requirement on `p`) before resetting progress on the updated problem.
 
-Reverse-mode ChainRules backends such as Zygote trace `solve!` and `step!` on
-fresh or reinitialized caches. During tracing, the starting block index query
-raises an `ArgumentError` before mutation if any block has already been solved,
-including on completed caches. Standalone `rrule` queries return `nothing` on
-fresh or reinitialized caches and raise the same error on stepped caches.
+Unconfigured ChainRules `rrule` queries for `solve!` and `step!` return `nothing`
+on fresh or reinitialized caches and raise an `ArgumentError` if any block has
+already been solved, including on completed caches.
+Applying a Zygote pullback through vector-backed cache writes can fail on array mutation.
 Use `solve(prob, alg)` to differentiate the full solve.
 
 Does not support symbolic indexing or state access mid-solve (consistent with
@@ -335,20 +334,13 @@ mutable struct SCCNonlinearCache{A, K}
 end
 
 function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
-    i = _scc_start_idx(cache)
-    return _scc_step!(cache, cache.prob, i; kwargs...)
+    return _scc_step!(cache, cache.prob; kwargs...)
 end
 
-_scc_start_idx(cache::SCCNonlinearCache) = cache.idx
-_scc_cache_isfresh(cache::SCCNonlinearCache, i = cache.idx) = i == 1 && isempty(cache.sols)
-
-function _scc_reverse_error()
-    throw(ArgumentError("Reverse-mode differentiation of a partly stepped SCCNonlinearCache is unsupported, including a completed cache. Use solve(prob, alg) for reverse-mode differentiation."))
-end
-
-function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem, i; kwargs...)
+function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem; kwargs...)
     probs = prob.probs
-    i > length(probs) && return cache
+    cache.idx > length(probs) && return cache
+    i = cache.idx
     sols_so_far = probs isa Tuple ? cache.sols : view(cache.sols, 1:(i - 1))
     _sol = solve_single_scc(
         cache.alg, probs[i], prob.explicitfuns![i], sols_so_far;
@@ -359,15 +351,15 @@ function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProble
     else
         push!(cache.sols, _sol)
     end
-    cache.idx = i + 1
+    cache.idx += 1
     return cache
 end
 
-function CommonSolve.solve!(cache::SCCNonlinearCache)
-    first_idx = _scc_start_idx(cache)
-    prob = cache.prob
+CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve!(cache, cache.prob)
+
+function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
     probs = prob.probs
-    if _scc_cache_isfresh(cache, first_idx)
+    if cache.idx == 1 && isempty(cache.sols)
         # No stepping has happened yet: build the per-block solutions with the same
         # driver `solve(prob, alg)` uses (the `@generated` Cartesian unrolling for a
         # `Tuple` of blocks, in particular, is more specialized than looping `step!`),
@@ -383,8 +375,8 @@ function CommonSolve.solve!(cache::SCCNonlinearCache)
         cache.idx = length(probs) + 1
         return __scc_combine_sols(prob, cache.alg, sols)
     end
-    for i in first_idx:length(probs)
-        _scc_step!(cache, prob, i)
+    while cache.idx <= length(probs)
+        _scc_step!(cache, prob)
     end
     return __scc_combine_sols(prob, cache.alg, cache.sols)
 end

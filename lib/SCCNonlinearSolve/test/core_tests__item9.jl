@@ -21,8 +21,8 @@ const cache_error = ArgumentError(
         "including a completed cache. Use solve(prob, alg) for reverse-mode differentiation."
 )
 
-@testset "ChainRules rejects recorded block solutions" begin
-    cache = init(coupled_problem([2.0]), alg)
+@testset "ChainRules rejects recorded block solutions ($container)" for container in (Tuple, collect)
+    cache = init(coupled_problem([2.0], container), alg)
     @test rrule(solve!, cache) === nothing
     @test rrule(step!, cache) === nothing
     for block_count in 1:2
@@ -30,7 +30,9 @@ const cache_error = ArgumentError(
         recorded_sols = cache.sols
         @test_throws cache_error rrule(solve!, cache)
         @test_throws cache_error rrule(step!, cache)
+        @test_throws cache_error rrule(step!, cache, :ignored; abstol = 1.0e-8)
         @test cache.idx == block_count + 1
+        @test length(cache.sols) == block_count
         @test cache.sols === recorded_sols
     end
     reinit!(cache)
@@ -89,6 +91,25 @@ end
     @test Zygote.gradient(x -> x * length(solve!(cache).u), 2.0) == (2.0,)
 end
 
+@testset "Zygote differentiates sequential calls on a fresh SCC cache" begin
+    for (first!, second!) in Iterators.product((step!, solve!), (step!, solve!))
+        @testset "$first! followed by $second!" begin
+            function recorded_roots(p)
+                u0 = SVector(0.0)
+                block1 = NonlinearProblem((u, target) -> u .- target, u0, p)
+                block2 = NonlinearProblem((u, target) -> u .- target, u0, 2p)
+                prob = SCCNonlinearProblem((block1, block2), (Returns(nothing), Returns(nothing)))
+                cache = init(prob, SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+                first!(cache)
+                second!(cache)
+                return only(cache.sols[1].u) + only(cache.sols[2].u)
+            end
+            @test recorded_roots(2.0) == 6.0
+            @test Zygote.gradient(recorded_roots, 2.0) == (3.0,)
+        end
+    end
+end
+
 @testset "Zygote pullbacks on SCC caches ($container)" for container in (Tuple, collect)
     prob = coupled_problem([2.0], container)
     analytic_alg = SCCAlg(; nlalg = AnalyticBlockAlgorithm())
@@ -111,20 +132,6 @@ end
             reinit!(solve_cache)
             reinit!(step_cache)
             reinit!(keyword_cache)
-        end
-    end
-
-    @testset "Recorded block solutions" begin
-        cache = init(prob, analytic_alg)
-        for block_count in 1:2
-            step!(cache)
-            recorded_sols = cache.sols
-            @test_throws cache_error Zygote.pullback(solve!, cache)
-            @test_throws cache_error Zygote.pullback(step!, cache)
-            @test_throws cache_error Zygote.pullback(c -> step!(c; abstol = 1.0e-8), cache)
-            @test cache.idx == block_count + 1
-            @test length(cache.sols) == block_count
-            @test cache.sols === recorded_sols
         end
     end
 end
