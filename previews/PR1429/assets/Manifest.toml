@@ -2592,7 +2592,7 @@ version = "2.2.302+0"
 deps = ["CommonSolve", "NonlinearSolveBase", "PrecompileTools", "SciMLBase", "SciMLPublic", "SymbolicIndexingInterface"]
 path = "../lib/SCCNonlinearSolve"
 uuid = "9dfe8606-65a1-4bb3-9748-cb89d1561431"
-version = "1.17.0"
+version = "1.18.0"
 weakdeps = ["ChainRulesCore", "EnzymeCore"]
 
     [deps.SCCNonlinearSolve.extensions]
