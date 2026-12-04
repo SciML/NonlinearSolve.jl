@@ -34,9 +34,10 @@ If `f` evaluates to `NaN`, at an end of the bracket or inside it, the solver sto
 returns `ReturnCode.Failure` with that point and the current bracket. During the primal
 solve, a zero or nonfinite derivative makes the method bisect.
 
-ForwardDiff parameter and closure sensitivities use the derivative at the solved point.
-A zero derivative yields `ReturnCode.Failure` and `NaN` partials. For a nonfinite
-derivative, a secant within the input bracket estimates the slope.
+ForwardDiff sensitivities use the given derivative at the solved point. A zero derivative
+there yields `ReturnCode.Failure` and `NaN` partials. So does a nonfinite one when `f`
+captures the dual numbers. When they are in the parameters, ForwardDiff differentiates `f`
+with respect to `u` instead.
 """
 struct NewtonBisection <: AbstractBracketingAlgorithm end
 
