@@ -1,7 +1,7 @@
 using BracketingNonlinearSolve
 include("setup_rootfindingtestsnippet.jl")
 
-using ForwardDiff: Dual, Partials, Tag, partials
+using ForwardDiff: ForwardDiff, Dual, Partials, Tag, partials, value
 
 function newton(f, jac, tspan, p = nothing; kwargs...)
     prob = IntervalNonlinearProblem{false}(IntervalNonlinearFunction{false}(f; jac), tspan, p)
@@ -34,6 +34,15 @@ end
 @testset "Exact root at an end of a reversed tspan" begin
     @test newton((u, p) -> u - 1, (u, p) -> one(u), (2.0, 1.0)).retcode == ReturnCode.ExactSolutionRight
     @test newton((u, p) -> u - 1, (u, p) -> one(u), (1.0, 0.0)).retcode == ReturnCode.ExactSolutionLeft
+end
+
+@testset "One-pass reversed tspan" begin
+    reversed_tspan() = Iterators.Stateful((2.0, 1.0))
+    @test newton((u, p) -> u - 1, (u, p) -> one(u), reversed_tspan()).retcode == ReturnCode.ExactSolutionRight
+    sol = newton((u, p) -> u^2 - 2, (u, p) -> 2u, reversed_tspan(); abstol = 1.0e-12)
+    @test sol.retcode == ReturnCode.Success
+    @test sol.left ≥ sqrt(2) ≥ sol.right
+    @test sol.left > sol.right
 end
 
 @testset "Hard cases" begin
@@ -225,4 +234,49 @@ struct NewtonBisectionTestTag end
     # The other methods ignore `jac`.
     g = IntervalNonlinearFunction{false}((u, _) -> p + u; jac = (u, _) -> NaN)
     @test partials(solve(IntervalNonlinearProblem{false}(g, tspan)).u, 1) ≈ -1
+end
+
+@testset "Sensitivity where jac is $d at the root" for d in (NaN, Inf, 0.0)
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0.0, Partials((1.0,)))
+    df(u, _) = iszero(u) ? d : cos(u)
+    # The fallback slope only uses points of the bracket, however narrow.
+    @testset for hi in (0.25, 1.0e-9), tspan in ((-hi + 0p, hi + 0p), (hi + 0p, -hi + 0p))
+        f(u, q) = (abs(u) ≤ hi || throw(DomainError(u)); sin(u) + q)
+        for sol in (newton((u, _) -> f(u, p), df, tspan; abstol = 0.0), newton(f, df, tspan, p; abstol = 0.0))
+            @test sol.retcode == ReturnCode.Success
+            @test partials(sol.u, 1) ≈ -1 atol = 1.0e-10
+        end
+        sol = newton(f, df, value.(tspan), p; abstol = 0.0)
+        @test sol.retcode == ReturnCode.Success
+        @test partials(sol.u, 1) ≈ -1 atol = 1.0e-10
+    end
+end
+
+@testset "No usable slope at the root" begin
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0.0, Partials((1.0,)))
+    sol = newton((u, p) -> (abs(u) < 0.1 ? zero(u) : u) + p, (u, _) -> 0.0, (-1.0, 1.0), p)
+    @test sol.retcode == ReturnCode.Failure
+    @test isnan(partials(sol.u, 1))
+end
+
+@testset "Parameter sensitivity with a typed state" begin
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(2.0, Partials((1.0,)))
+    f(u::Float64, p) = u^2 - only(p)
+    df(u::Float64, p) = 2u
+    @testset for tspan in ((1.0, 2.0), (1.0 + 0p, 2.0 + 0p)), q in (p, [p])
+        sol = newton(f, df, tspan, q; abstol = 1.0e-12)
+        @test sol.retcode == ReturnCode.Success
+        @test value(sol.u) ≈ sqrt(2) atol = 1.0e-10
+        @test partials(sol.u, 1) ≈ 1 / (2sqrt(2)) atol = 1.0e-10
+    end
+end
+
+@testset "Hessian with respect to the parameters" begin
+    root(p) = sqrt(p[1] * p[2])
+    f(u, p) = u^2 - p[1] * p[2]
+    p0 = [2.0, 1.0]
+    @testset for tspan in (p -> (1.0, 3.0), p -> (1.0 + 0p[1], 3.0 + 0p[1]))
+        hessian = ForwardDiff.hessian(p -> newton(f, (u, p) -> 2u, tspan(p), p; abstol = 1.0e-14).u, p0)
+        @test hessian ≈ ForwardDiff.hessian(root, p0)
+    end
 end

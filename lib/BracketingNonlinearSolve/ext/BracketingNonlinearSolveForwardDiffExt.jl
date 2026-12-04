@@ -3,7 +3,7 @@ module BracketingNonlinearSolveForwardDiffExt
 using CommonSolve: CommonSolve
 using ForwardDiff: ForwardDiff, Dual, Partials
 using NonlinearSolveBase: nonlinearsolve_forwarddiff_solve, nonlinearsolve_dual_solution
-using SciMLBase: SciMLBase, IntervalNonlinearProblem, IntervalNonlinearFunction
+using SciMLBase: SciMLBase, IntervalNonlinearProblem, IntervalNonlinearFunction, ReturnCode
 
 using BracketingNonlinearSolve: Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB,
     NewtonBisection
@@ -16,7 +16,7 @@ const DualIntervalNonlinearProblem{
     uType, iip, <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
 } where {uType, iip}
 
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection)
+for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
     @eval function CommonSolve.solve(
             prob::DualIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
             kwargs...
@@ -44,7 +44,7 @@ const DualBothIntervalNonlinearProblem{
     <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
 } where {iip}
 
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection)
+for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
     @eval function CommonSolve.solve(
             prob::DualBothIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
             kwargs...
@@ -58,6 +58,65 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisecti
             right = Dual{T, V, P}(sol.right, partials)
         )
     end
+end
+
+struct KnownRoot{S}
+    sol::S
+end
+CommonSolve.solve(::IntervalNonlinearProblem, alg::KnownRoot; kwargs...) = alg.sol
+
+# As ∂f/∂u comes from `jac`, the partials are those of the root of the residual linearized
+# in the state, and `f` is only evaluated with a primal state.
+for probT in (:DualIntervalNonlinearProblem, :DualBothIntervalNonlinearProblem)
+    @eval function CommonSolve.solve(
+            prob::$(probT){T, V, P}, alg::NewtonBisection, args...; kwargs...
+        ) where {T, V, P}
+        tspan, p = ForwardDiff.value.(prob.tspan), ForwardDiff.value.(prob.p)
+        newprob = IntervalNonlinearProblem(prob.f, tspan, p; prob.kwargs...)
+        sol = CommonSolve.solve(newprob, alg, args...; kwargs...)
+
+        slope = newton_bisection_slope(
+            Base.Fix2(prob.f, p), Base.Fix2(prob.f.jac, p), sol.u, tspan
+        )
+        linearized(u, p) = slope * (u - sol.u) + prob.f(sol.u, p)
+        linprob = IntervalNonlinearProblem{false}(linearized, tspan, prob.p)
+        _, partials = nonlinearsolve_forwarddiff_solve(linprob, KnownRoot(sol))
+        dual_soln = nonlinearsolve_dual_solution(sol.u, partials, prob.p)
+        return SciMLBase.build_solution(
+            prob, alg, dual_soln, sol.resid;
+            retcode = sensitivity_retcode(sol, slope), sol.stats, sol.original,
+            left = Dual{T, V, P}(sol.left, partials),
+            right = Dual{T, V, P}(sol.right, partials)
+        )
+    end
+end
+
+# ∂f/∂u at the root from `jac`, or from a secant where `jac` is zero or not finite. It is
+# `NaN` if neither gives a usable slope.
+function newton_bisection_slope(f, df, u, tspan)
+    slope = float(df(u))
+    is_usable_slope(slope) && return slope
+    t = newton_bisection_secant_point(u, extrema(tspan)...)
+    secant = (f(t) - f(u)) / (t - u)
+    return is_usable_slope(secant) ? secant : oftype(secant, NaN)
+end
+
+# A root whose sensitivity can't be determined is not a success.
+function sensitivity_retcode(sol, slope)
+    return isnan(slope) && SciMLBase.successful_retcode(sol.retcode) ? ReturnCode.Failure : sol.retcode
+end
+
+is_usable_slope(slope) = isfinite(slope) && !iszero(slope)
+
+secant_offset(::Type{V}, u) where {V} = sqrt(eps(V)) * max(one(V), abs(u))
+
+# A point inside the bracket, on the side of `u` with more room, or `u` if there is none.
+function newton_bisection_secant_point(u, lo, hi)
+    x = float(u)
+    below, above = x - float(lo), float(hi) - x
+    offset = max(min(secant_offset(typeof(x), x), max(below, above) / 2), eps(x))
+    t = above > below ? x + offset : x - offset
+    return lo ≤ t ≤ hi ? t : x
 end
 
 # Handle the case where Duals are in tspan (bracket endpoints) rather than in p.
@@ -105,14 +164,20 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisecti
         # without type conflicts. The Dual return comes from the closure's state.
         f_at_root = f_orig(sol.u, prob.p)
 
+        retcode = sol.retcode
         if f_at_root isa Dual{T, V, P} && alg isa NewtonBisection
             # Mixed case, with ∂f/∂t from `jac`
-            partials = -ForwardDiff.partials(f_at_root) / ForwardDiff.value(T, f_orig.jac(sol.u, prob.p))
+            slope = newton_bisection_slope(
+                t -> ForwardDiff.value(T, f_orig(t, prob.p)),
+                t -> ForwardDiff.value(T, f_orig.jac(t, prob.p)), sol.u, tspan
+            )
+            partials = -ForwardDiff.partials(f_at_root) / slope
+            retcode = sensitivity_retcode(sol, slope)
         elseif f_at_root isa Dual{T, V, P}
             # Mixed case: apply implicit function theorem via Dual secant step.
             # Evaluate f at the root (where f ≈ 0) and a nearby offset point
             # to get an accurate secant slope for df/dt.
-            delta = sqrt(eps(V)) * max(one(V), abs(sol.u))
+            delta = secant_offset(V, sol.u)
             t_hi = ForwardDiff.value(prob.tspan[2])
             t_lo = ForwardDiff.value(prob.tspan[1])
             if sol.u + delta ≤ t_hi
@@ -138,7 +203,7 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisecti
 
         return SciMLBase.build_solution(
             prob, alg, dual_u, sol.resid;
-            sol.retcode, sol.stats, sol.original,
+            retcode, sol.stats, sol.original,
             left, right
         )
     end
