@@ -32,21 +32,20 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
     end
 end
 
-# Handle the case where Duals are in both tspan AND p. This disambiguates the two
-# methods below when both type aliases match. We forward to the p-Dual path since
-# nonlinearsolve_forwarddiff_solve handles stripping Duals from both p and tspan.
+# Disambiguate the parameter and endpoint methods when both carry duals.
 const DualBothIntervalNonlinearProblem{
     T,
     V,
     P,
+    W,
 } = IntervalNonlinearProblem{
-    iip, <:Tuple{Dual{T, V, P}, Dual{T, V, P}},
+    iip, <:Tuple{Dual{T, W, P}, Dual{T, W, P}},
     <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
 } where {iip}
 
 for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
     @eval function CommonSolve.solve(
-            prob::DualBothIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
+            prob::DualBothIntervalNonlinearProblem{T, V, P, V}, alg::$(algT), args...;
             kwargs...
         ) where {T, V, P}
         sol, partials = nonlinearsolve_forwarddiff_solve(prob, alg, args...; kwargs...)
@@ -80,41 +79,46 @@ for probT in (:DualIntervalNonlinearProblem, :DualBothIntervalNonlinearProblem)
             slope = newton_bisection_slope(
                 Base.Fix2(prob.f, p), Base.Fix2(prob.f.jac, p), sol.u, tspan
             )
-            linearized(u, p) = slope * (u - sol.u) + prob.f(sol.u, p)
-            linprob = IntervalNonlinearProblem{false}(linearized, tspan, prob.p)
-            _, partials = nonlinearsolve_forwarddiff_solve(linprob, KnownRoot(sol))
-            retcode = sensitivity_retcode(retcode, slope)
+            if isnan(slope)
+                retcode = ReturnCode.Failure
+                partials = nan_partials(typeof(slope), Val(P))
+            else
+                linearized(u, p) = slope * (u - sol.u) + prob.f(sol.u, p)
+                linprob = IntervalNonlinearProblem{false}(linearized, tspan, prob.p)
+                _, partials = nonlinearsolve_forwarddiff_solve(linprob, KnownRoot(sol))
+            end
         else
-            partials = nan_partials(V, Val(P))
+            partials = nan_partials(float(V), Val(P))
         end
-        dual_soln = nonlinearsolve_dual_solution(sol.u, partials, prob.p)
-        return SciMLBase.build_solution(
-            prob, alg, dual_soln, sol.resid;
-            retcode, sol.stats, sol.original,
-            left = Dual{T, V, P}(sol.left, partials),
-            right = Dual{T, V, P}(sol.right, partials)
-        )
+        return newton_bisection_dual_solution(prob, alg, sol, Val(T), partials, retcode)
     end
 end
 
-# ∂f/∂u at the root from `jac`, or from a secant where `jac` is zero or not finite. It is
-# `NaN` if neither gives a usable slope.
+function newton_bisection_dual_solution(
+        prob, alg, sol, ::Val{T}, partials::Partials{P, V}, retcode
+    ) where {T, P, V}
+    W = promote_type(typeof(sol.u), typeof(sol.left), typeof(sol.right), V)
+    tangents = convert(Partials{P, W}, partials)
+    return SciMLBase.build_solution(
+        prob, alg, Dual{T, W, P}(convert(W, sol.u), tangents), sol.resid;
+        retcode, sol.stats, sol.original,
+        left = Dual{T, W, P}(convert(W, sol.left), tangents),
+        right = Dual{T, W, P}(convert(W, sol.right), tangents)
+    )
+end
+
 function newton_bisection_slope(f, df, u, tspan, fu = f(u))
     slope = float(df(u))
-    is_usable_slope(slope) && return slope
+    if isfinite(slope)
+        return iszero(slope) ? oftype(slope, NaN) : slope
+    end
     t = newton_bisection_secant_point(u, extrema(tspan)...)
     t === nothing && return oftype(slope, NaN)
     secant = (f(t) - fu) / (t - u)
-    return is_usable_slope(secant) ? secant : oftype(secant, NaN)
+    return isfinite(secant) && !iszero(secant) ? secant : oftype(secant, NaN)
 end
 
 nan_partials(::Type{V}, n::Val{P}) where {V, P} = Partials{P, V}(ntuple(_ -> convert(V, NaN), n))
-
-function sensitivity_retcode(retcode, slope)
-    return isnan(slope) ? ReturnCode.Failure : retcode
-end
-
-is_usable_slope(slope) = isfinite(slope) && !iszero(slope)
 
 secant_offset(::Type{V}, u) where {V} = sqrt(eps(V)) * max(one(V), abs(u))
 
@@ -177,16 +181,19 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisecti
         failed_primal = alg isa NewtonBisection && !SciMLBase.successful_retcode(retcode)
         f_at_root = failed_primal ? nothing : f_orig(sol.u, prob.p)
         if failed_primal
-            partials = nan_partials(V, Val(P))
-        elseif f_at_root isa Dual{T, V, P} && alg isa NewtonBisection
-            # Mixed case, with ∂f/∂t from `jac`
+            partials = nan_partials(float(V), Val(P))
+        elseif alg isa NewtonBisection && f_at_root isa Dual{T, <:Any, P}
             slope = newton_bisection_slope(
                 t -> ForwardDiff.value(T, f_orig(t, prob.p)),
                 t -> ForwardDiff.value(T, f_orig.jac(t, prob.p)), sol.u, tspan,
                 ForwardDiff.value(T, f_at_root)
             )
-            partials = -ForwardDiff.partials(f_at_root) / slope
-            retcode = sensitivity_retcode(retcode, slope)
+            if isnan(slope)
+                retcode = ReturnCode.Failure
+                partials = nan_partials(typeof(slope), Val(P))
+            else
+                partials = -ForwardDiff.partials(f_at_root) / slope
+            end
         elseif f_at_root isa Dual{T, V, P}
             # Mixed case: apply implicit function theorem via Dual secant step.
             # Evaluate f at the root (where f ≈ 0) and a nearby offset point
@@ -211,6 +218,9 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisecti
             partials = Partials{P, V}(ntuple(_ -> zero(V), Val(P)))
         end
 
+        if alg isa NewtonBisection
+            return newton_bisection_dual_solution(prob, alg, sol, Val(T), partials, retcode)
+        end
         dual_u = Dual{T, V, P}(sol.u, partials)
         left = Dual{T, V, P}(sol.left, partials)
         right = Dual{T, V, P}(sol.right, partials)
