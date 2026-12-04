@@ -219,6 +219,8 @@ function __scc_vector_sol_type(probs::AbstractVector, explicitfuns::AbstractVect
     return sols_buffer_eltype(explicitfuns, __scc_vector_sol_type(probs))
 end
 
+__scc_vector_sol_type(probs::AbstractVector, explicitfuns) = __scc_vector_sol_type(probs)
+
 function iteratively_build_sols(alg, probs::AbstractVector, explicitfuns::AbstractVector; kwargs...)
     ST = __scc_vector_sol_type(probs, explicitfuns)
     sols = Vector{ST}(undef, length(probs))

@@ -197,3 +197,35 @@ end
         @test subsol.retcode === solve(subprob, alg.nlalg).retcode
     end
 end
+
+@testset "Vector SCC blocks with tuple callbacks" begin
+    f(u, p) = u .- p
+    first_callback(p, sols) = nothing
+    function transfer(p, sols)
+        p[1] = 3 * sols[1].u[1]
+        return nothing
+    end
+    tuple_callback_prob = SciMLBase.SCCNonlinearProblem(
+        [
+            NonlinearProblem(f, [0.0], [2.0]),
+            NonlinearProblem(f, [0.0], [0.0]),
+        ],
+        (first_callback, transfer)
+    )
+    alg = NewtonRaphson()
+
+    cache = init(tuple_callback_prob, alg)
+    @test cache isa SCCNonlinearSolve.SCCNonlinearCache
+    step!(cache)
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ [2.0, 6.0]
+    @test iszero(sol.resid)
+
+    SciMLBase.reinit!(cache, [0.5, 1.0])
+    step!(cache)
+    reinit_sol = solve!(cache)
+    @test SciMLBase.successful_retcode(reinit_sol)
+    @test reinit_sol.u ≈ [2.0, 6.0]
+    @test iszero(reinit_sol.resid)
+end
