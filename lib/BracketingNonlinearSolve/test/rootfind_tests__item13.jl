@@ -18,6 +18,25 @@ end
     end
 end
 
+@testset "Tolerance wider in precision than the endpoints" begin
+    root = 0.49995
+    abstol = 0.5003
+    f(u, _) = expm1(1.0e5 * (u - root))
+    jac(u, _) = 1.0e5 * exp(1.0e5 * (u - root))
+    bounds = (Float16(-0.0004), Float16(0.5))
+    @testset for tspan in (bounds, reverse(bounds))
+        @test newton(f, jac, tspan; abstol, maxiters = 0).retcode == ReturnCode.MaxIters
+        sol = newton(f, jac, tspan; abstol)
+        @test sol.retcode == ReturnCode.Success
+        @test abs(sol.right - sol.left) <= abstol
+        @test abs(sol.u - root) <= abstol
+    end
+
+    narrow_residual(u, p) = Float16(f(u, p))
+    narrow_bounds = (Float16(-0.0001), Float16(0.5))
+    @test newton(narrow_residual, jac, narrow_bounds; abstol = 0.50005, maxiters = 0).retcode == ReturnCode.MaxIters
+end
+
 @testset "Derivative right after f, at the same point" begin
     @testset for (tspan, abstol) in (((1.0, 20.0), 0.0), ((20.0, 1.0), 0.0), ((1.0, 20.0), 1.0e-6), ((1.0f0, 20.0f0), 1.0e-6))
         calls = Tuple{Symbol, Real}[]
@@ -242,13 +261,35 @@ end
     # The fallback slope only uses points of the bracket, however narrow.
     @testset for hi in (0.25, 1.0e-9), tspan in ((-hi + 0p, hi + 0p), (hi + 0p, -hi + 0p))
         f(u, q) = (abs(u) ≤ hi || throw(DomainError(u)); sin(u) + q)
-        for sol in (newton((u, _) -> f(u, p), df, tspan; abstol = 0.0), newton(f, df, tspan, p; abstol = 0.0))
-            @test sol.retcode == ReturnCode.Success
-            @test partials(sol.u, 1) ≈ -1 atol = 1.0e-10
+        for sol in (
+                newton((u, _) -> f(u, p), df, tspan; abstol = 0.0),
+                newton(f, df, tspan, p; abstol = 0.0),
+                newton(f, df, value.(tspan), p; abstol = 0.0),
+            )
+            @test value(sol.u) == 0.0
+            if iszero(d)
+                @test sol.retcode == ReturnCode.Failure
+                @test isnan(partials(sol.u, 1))
+            else
+                @test sol.retcode == ReturnCode.Success
+                @test partials(sol.u, 1) ≈ -1 atol = 1.0e-10
+            end
         end
-        sol = newton(f, df, value.(tspan), p; abstol = 0.0)
-        @test sol.retcode == ReturnCode.Success
-        @test partials(sol.u, 1) ≈ -1 atol = 1.0e-10
+    end
+end
+
+@testset "Singular root sensitivity" begin
+    p = Dual{typeof(Tag(NewtonBisectionTestTag(), Float64))}(0.0, 1.0)
+    f(u, q) = u^3 * (5 - 3u^2) - q
+    jac(u, _) = 15u^2 * (1 - u^2)
+    @testset "$layout" for (layout, residual, tspan, parameter) in (
+            ("parameter", f, (-1.0, 1.0), p),
+            ("closure and endpoints", (u, _) -> f(u, p), (-1.0 + 0p, 1.0 + 0p), nothing),
+        )
+        sol = newton(residual, jac, tspan, parameter)
+        @test sol.retcode == ReturnCode.Failure
+        @test value(sol.u) === 0.0
+        @test all(x -> isnan(partials(x, 1)), (sol.u, sol.left, sol.right))
     end
 end
 
@@ -268,6 +309,29 @@ end
         @test sol.retcode == ReturnCode.Success
         @test value(sol.u) ≈ sqrt(2) atol = 1.0e-10
         @test partials(sol.u, 1) ≈ 1 / (2sqrt(2)) atol = 1.0e-10
+    end
+end
+
+@testset "Mixed-precision ForwardDiff sensitivity" begin
+    T = typeof(Tag(NewtonBisectionTestTag(), Float32))
+    p = Dual{T}(2.0f0, 1.0f0)
+    f(u, q) = u^2 - q
+    jac(u, _) = 2u
+    root = sqrt(2.0)
+    abstol = 1.0e-12
+    @testset "$layout" for (layout, residual, tspan, parameter) in (
+            ("parameter", f, (1.0, 2.0), p),
+            ("closure and endpoints", (u, _) -> f(Float64(u), p), (1.0f0 + 0p, 2.0f0 + 0p), nothing),
+            ("parameter and endpoints", f, (1.0 + 0p, 2.0 + 0p), p),
+        )
+        sol = newton(residual, jac, tspan, parameter; abstol)
+        @test sol.retcode == ReturnCode.Success
+        @test value(sol.left) ≤ root ≤ value(sol.right)
+        @test abs(value(sol.u) - root) <= abstol
+        for x in (sol.u, sol.left, sol.right)
+            @test x isa Dual{T, Float64, 1}
+            @test partials(x, 1) ≈ 1 / (2root) atol = abstol rtol = 0
+        end
     end
 end
 

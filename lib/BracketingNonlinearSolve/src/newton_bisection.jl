@@ -31,8 +31,12 @@ often as `f`, though, so it is faster only when the derivative costs a small fra
 reuse the same expensive computation.
 
 If `f` evaluates to `NaN`, at an end of the bracket or inside it, the solver stops and
-returns `ReturnCode.Failure` with that point and the current bracket. A derivative that is
-zero, infinite or `NaN` only makes the method bisect.
+returns `ReturnCode.Failure` with that point and the current bracket. During the primal
+solve, a zero or nonfinite derivative makes the method bisect.
+
+ForwardDiff parameter and closure sensitivities use the derivative at the solved point.
+A zero derivative yields `ReturnCode.Failure` and `NaN` partials. For a nonfinite
+derivative, a secant within the input bracket estimates the slope.
 """
 struct NewtonBisection <: AbstractBracketingAlgorithm end
 
@@ -54,9 +58,11 @@ function SciMLBase.__solve(
     ascending = issorted((a, b))
     ascending || ((a, b) = (b, a))
 
-    abstol = NonlinearSolveBase.get_tolerance(
-        a, abstol, float(promote_type(eltype(a), eltype(b)))
-    )
+    if abstol === nothing
+        abstol = NonlinearSolveBase.get_tolerance(
+            a, nothing, float(promote_type(eltype(a), eltype(b)))
+        )
+    end
 
     # The exact-solution codes follow the order of `tspan`, not of the sorted bracket.
     exact = (ReturnCode.ExactSolutionLeft, ReturnCode.ExactSolutionRight)
@@ -174,8 +180,8 @@ end
 function newton_bisection_retcode(first_trial, last_trial, abstol)
     first_trial > last_trial && return ReturnCode.FloatingPointLimit
     # The neighboring floats bound the width even when an endpoint is not representable.
-    width = nextfloat(last_trial) - prevfloat(first_trial)
-    return width < abstol ? ReturnCode.Success : ReturnCode.MaxIters
+    lo, hi, _ = promote(prevfloat(first_trial), nextfloat(last_trial), abstol)
+    return hi - lo < abstol ? ReturnCode.Success : ReturnCode.MaxIters
 end
 
 function newton_bisection_solution(prob, alg, u, resid, left, right, ascending, retcode)
