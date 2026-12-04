@@ -48,7 +48,7 @@ function SciMLBase.__solve(
 
     f = Base.Fix2(prob.f, prob.p)
     df = Base.Fix2(prob.f.jac, prob.p)
-    left, right = minmax(promote(prob.tspan...)...)
+    left, right = bracket_endpoints(prob.tspan)
 
     abstol = NonlinearSolveBase.get_tolerance(
         left, abstol, promote_type(eltype(left), eltype(right))
