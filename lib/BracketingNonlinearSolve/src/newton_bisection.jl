@@ -60,15 +60,17 @@ function SciMLBase.__solve(
     exact = (ReturnCode.ExactSolutionLeft, ReturnCode.ExactSolutionRight)
     exact_left, exact_right = issorted(prob.tspan) ? exact : reverse(exact)
 
-    fa = f(a)
-    T = float(promote_type(typeof(a), typeof(b), typeof(fa)))
+    # Callbacks typed for the promoted endpoint type also accept the first evaluation.
+    seed = newton_bisection_endpoint(a, convert(promote_type(typeof(a), typeof(b)), a))
+    fseed = f(seed)
+    T = float(promote_type(typeof(a), typeof(b), typeof(fseed)))
     a_float, b_float = convert(T, a), convert(T, b)
     left = newton_bisection_endpoint(a, a_float)
     right = newton_bisection_endpoint(b, b_float)
 
     # The derivative is always evaluated right after `f`, with the same argument.
     # A `NaN` residual has no sign, so it can't tell on which side of the root it lies.
-    fl = left === a ? fa : f(left)
+    fl = left === seed ? fseed : f(left)
     if iszero(fl)
         return build_exact_solution(prob, alg, left, fl, exact_left)
     end
@@ -96,7 +98,8 @@ function SciMLBase.__solve(
 
     # Newton steps start from the end with the shorter step. The last point `x` is always
     # an end of the bracket.
-    x, fx, dfx = abs(fl / dfl) <= abs(fr / dfr) ? (left, fl, dfl) : (right, fr, dfr)
+    x, fx, dfx = abs(newton_bisection_step(fl, dfl)) <= abs(newton_bisection_step(fr, dfr)) ?
+        (left, fl, dfl) : (right, fr, dfr)
     last_step = older_step = T(Inf)
     tol = abstol / 2   # so that the bracket closed by Newton is narrower than `abstol`
     k = one(T)   # distance beyond the Newton point, in tolerances, once Newton has converged
@@ -104,7 +107,7 @@ function SciMLBase.__solve(
         newton_bisection_retcode(first_trial, last_trial, abstol) == ReturnCode.MaxIters || break
         i == 1 || (dfx = df(x))   # only here, as no step uses it at the last point
 
-        newton = x - fx / dfx
+        newton = x - newton_bisection_step(fx, dfx)
         δ = abs(newton - x)
         spacing = eps(convert(T, x))
         # A short step means convergence only if it is finite and points into the bracket.
@@ -141,6 +144,9 @@ function SciMLBase.__solve(
     retcode = newton_bisection_retcode(first_trial, last_trial, abstol)
     return newton_bisection_solution(prob, alg, u, fu, left, right, retcode)
 end
+
+# A `Rational` quotient can overflow its integer type.
+newton_bisection_step(f, df) = float(f) / float(df)
 
 newton_bisection_endpoint(x, y) = x == y ? y : x
 newton_bisection_endpoint(::Float16, y::Float32) = y

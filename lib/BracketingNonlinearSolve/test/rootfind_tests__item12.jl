@@ -153,6 +153,32 @@ end
     end
 end
 
+@testset "Typed callbacks with a mixed-type bracket" begin
+    f(u::Float64, _) = u^2 - 2
+    df(u::Float64, _) = 2u
+    root = sqrt(BigFloat(2))
+    @testset for lo in (0, 0.0f0, 0 // 1), tspan in ((lo, 2.0), (2.0, lo))
+        sol = newton(f, df, tspan; abstol = 1.0e-12)
+        left, right = minmax(sol.left, sol.right)
+        @test sol.retcode == ReturnCode.Success
+        @test left ≤ root ≤ right
+        @test abs(sol.u - root) < 1.0e-12
+    end
+end
+
+@testset "Rational callbacks whose Newton quotient overflows" begin
+    f(u, _) = u^2 - 2
+    df(u, _) = 2u
+    lo, hi = 1 // 1, 3000000001 // 2000000003
+    @test all(u -> f(u, nothing) isa Rational && df(u, nothing) isa Rational, (lo, hi))
+    @testset for tspan in ((lo, hi), (hi, lo))
+        sol = newton(f, df, tspan; abstol = 1.0e-12)
+        @test sol.retcode == ReturnCode.Success
+        @test lo ≤ sol.u ≤ hi
+        @test abs(sol.u - sqrt(BigFloat(2))) < 1.0e-12
+    end
+end
+
 @testset "$T" for T in (Float32, BigFloat)
     sol = solve(IntervalNonlinearProblem(quadratic_fn, T.((1, 20)), T(2)), NewtonBisection(); abstol = zero(T))
     @test sol.retcode == ReturnCode.FloatingPointLimit
