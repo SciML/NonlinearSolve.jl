@@ -21,7 +21,8 @@ converge.
 
 It returns the end of the bracket with the smaller residual, with `ReturnCode.Success` once
 the bracket is narrower than `abstol`, so that `sol.u` is within `abstol` of the root, or
-with `ReturnCode.FloatingPointLimit` once the ends are adjacent floats.
+with `ReturnCode.FloatingPointLimit` when the working floating-point type has no value
+strictly between the bracket ends.
 
 Near a simple root the convergence is quadratic, and the method usually needs fewer
 evaluations of `f` than the derivative-free methods. It evaluates the derivative about as
@@ -49,10 +50,10 @@ function SciMLBase.__solve(
 
     f = Base.Fix2(prob.f, prob.p)
     df = Base.Fix2(prob.f.jac, prob.p)
-    a, b = bracket_endpoints(prob.tspan)
+    a, b = bracket_endpoints(prob.tspan; promote_endpoints = false)
 
     abstol = NonlinearSolveBase.get_tolerance(
-        a, abstol, promote_type(eltype(a), eltype(b))
+        a, abstol, float(promote_type(eltype(a), eltype(b)))
     )
 
     # The exact-solution codes follow the order of `tspan`, not of the sorted bracket.
@@ -60,8 +61,10 @@ function SciMLBase.__solve(
     exact_left, exact_right = issorted(prob.tspan) ? exact : reverse(exact)
 
     fa = f(a)
-    T = float(promote_type(typeof(a), typeof(fa)))
-    left, right = convert(T, a), convert(T, b)
+    T = float(promote_type(typeof(a), typeof(b), typeof(fa)))
+    a_float, b_float = convert(T, a), convert(T, b)
+    left = newton_bisection_endpoint(a, a_float)
+    right = newton_bisection_endpoint(b, b_float)
 
     # The derivative is always evaluated right after `f`, with the same argument.
     # A `NaN` residual has no sign, so it can't tell on which side of the root it lies.
@@ -69,14 +72,14 @@ function SciMLBase.__solve(
     if iszero(fl)
         return build_exact_solution(prob, alg, left, fl, exact_left)
     end
-    isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
+    isnan(fl) && return newton_bisection_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
     dfl = df(left)
 
     fr = f(right)
     if iszero(fr)
         return build_exact_solution(prob, alg, right, fr, exact_right)
     end
-    isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
+    isnan(fr) && return newton_bisection_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
     dfr = df(right)
 
     if sign(fl) == sign(fr)
@@ -85,56 +88,96 @@ function SciMLBase.__solve(
         boundaries are required.",
             verbose, :non_enclosing_interval
         )
-        return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
+        return newton_bisection_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
     end
+
+    first_trial = newton_bisection_inner_float(left, a_float, >, nextfloat, prevfloat)
+    last_trial = newton_bisection_inner_float(right, b_float, <, prevfloat, nextfloat)
 
     # Newton steps start from the end with the shorter step. The last point `x` is always
     # an end of the bracket.
     x, fx, dfx = abs(fl / dfl) <= abs(fr / dfr) ? (left, fl, dfl) : (right, fr, dfr)
-    last_step = older_step = oftype(right - left, Inf)
+    last_step = older_step = T(Inf)
     tol = abstol / 2   # so that the bracket closed by Newton is narrower than `abstol`
-    k = one(right - left)   # distance beyond the Newton point, in tolerances, once Newton has converged
+    k = one(T)   # distance beyond the Newton point, in tolerances, once Newton has converged
     for i in 1:maxiters
-        newton_bisection_retcode(left, right, abstol) == ReturnCode.MaxIters || break
+        newton_bisection_retcode(first_trial, last_trial, abstol) == ReturnCode.MaxIters || break
         i == 1 || (dfx = df(x))   # only here, as no step uses it at the last point
 
         newton = x - fx / dfx
         δ = abs(newton - x)
+        spacing = eps(convert(T, x))
         # A short step means convergence only if it is finite and points into the bracket.
-        if isfinite(dfx) && sign(dfx) == sign(fr) && δ <= max(tol, 16 * eps(x))
+        if isfinite(dfx) && sign(dfx) == sign(fr) && δ <= max(tol, 16 * spacing)
             # `x` is at the root up to the tolerance: close the other end of the bracket,
             # doubling the distance until the sign of `f` changes.
-            δx = k * max(tol, eps(x))
+            δx = k * max(tol, spacing)
             t = x == left ? newton + δx : newton - δx
             k *= 2
         elseif left < newton < right && 2δ <= older_step
             t = newton
         else
-            t = safe_midpoint(left, right)
+            t = safe_midpoint(convert(T, left), convert(T, right))
         end
-        t = clamp(convert(T, t), nextfloat(left), prevfloat(right))
+        t = clamp(convert(T, t), first_trial, last_trial)
         older_step, last_step = last_step, abs(t - x)
 
         ft = f(t)
         iszero(ft) && return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
-        isnan(ft) && return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
+        isnan(ft) && return newton_bisection_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
         sign(ft) == sign(fx) || (k = one(k))
         if sign(ft) == sign(fl)
             left, fl = t, ft
+            first_trial = nextfloat(t)
         else
             right, fr = t, ft
+            last_trial = prevfloat(t)
         end
         x, fx = t, ft
     end
 
     # The end of the bracket with the smaller residual is the approximate root.
     u, fu = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
-    retcode = newton_bisection_retcode(left, right, abstol)
-    return build_bracketing_solution(prob, alg, u, fu, left, right, retcode)
+    retcode = newton_bisection_retcode(first_trial, last_trial, abstol)
+    return newton_bisection_solution(prob, alg, u, fu, left, right, retcode)
 end
 
-# `MaxIters` as long as the bracket can still shrink
-function newton_bisection_retcode(left, right, abstol)
-    nextfloat(left) == right && return ReturnCode.FloatingPointLimit
-    return right - left < abstol ? ReturnCode.Success : ReturnCode.MaxIters
+newton_bisection_endpoint(x, y) = x == y ? y : x
+newton_bisection_endpoint(::Float16, y::Float32) = y
+newton_bisection_endpoint(::Union{Float16, Float32}, y::Float64) = y
+
+function newton_bisection_inner_float(endpoint, rounded, inside, inward, outward)
+    rounded == endpoint && return inward(rounded)
+
+    # Rounding the numerator and denominator of a rational can move the quotient by more than one ulp.
+    while !inside(rounded, endpoint)
+        trial = inward(rounded)
+        trial == rounded && return trial
+        rounded = trial
+    end
+    trial = outward(rounded)
+    while trial != rounded && inside(trial, endpoint)
+        rounded = trial
+        trial = outward(rounded)
+    end
+    return rounded
+end
+
+function newton_bisection_retcode(first_trial, last_trial, abstol)
+    first_trial > last_trial && return ReturnCode.FloatingPointLimit
+    # The neighboring floats bound the width even when an endpoint is not representable.
+    width = nextfloat(last_trial) - prevfloat(first_trial)
+    return width < abstol ? ReturnCode.Success : ReturnCode.MaxIters
+end
+
+function newton_bisection_solution(prob, alg, u, resid, left, right, retcode)
+    left, right = issorted(prob.tspan) ? (left, right) : (right, left)
+    if typeof(left) === typeof(right)
+        return SciMLBase.build_solution(prob, alg, u, resid; retcode, left, right)
+    end
+    bounds = Union{typeof(left), typeof(right)}
+    return SciMLBase.NonlinearSolution{
+        eltype(u), ndims(u), typeof(u), typeof(resid), typeof(prob), typeof(alg),
+        Nothing, bounds, Nothing, Nothing,
+    }(u, resid, prob, alg, retcode, nothing, left, right, nothing, nothing)
 end
