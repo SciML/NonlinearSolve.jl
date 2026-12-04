@@ -59,24 +59,25 @@ function SciMLBase.__solve(
     exact = (ReturnCode.ExactSolutionLeft, ReturnCode.ExactSolutionRight)
     exact_left, exact_right = issorted(prob.tspan) ? exact : reverse(exact)
 
+    fa = f(a)
+    T = float(promote_type(typeof(a), typeof(fa)))
+    left, right = convert(T, a), convert(T, b)
+
     # The derivative is always evaluated right after `f`, with the same argument.
     # A `NaN` residual has no sign, so it can't tell on which side of the root it lies.
-    fl = f(a)
-    # The bracket takes the residual type if wider, as in `ModAB`, so it is never rounded.
-    T = float(promote_type(typeof(a), typeof(fl)))
-    left, right = convert(T, a), convert(T, b)
+    fl = left === a ? fa : f(left)
     if iszero(fl)
         return build_exact_solution(prob, alg, left, fl, exact_left)
     end
     isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
-    dfl = df(a)
+    dfl = df(left)
 
-    fr = f(b)
+    fr = f(right)
     if iszero(fr)
         return build_exact_solution(prob, alg, right, fr, exact_right)
     end
     isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
-    dfr = df(b)
+    dfr = df(right)
 
     if sign(fl) == sign(fr)
         @SciMLMessage(
