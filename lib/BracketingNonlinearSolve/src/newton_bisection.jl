@@ -37,7 +37,8 @@ solve, a zero or nonfinite derivative makes the method bisect.
 ForwardDiff sensitivities use the given derivative at the solved point. A zero derivative
 there yields `ReturnCode.Failure` and `NaN` partials. So does a nonfinite one when `f`
 captures the dual numbers. When they are in the parameters, ForwardDiff differentiates `f`
-with respect to `u` instead.
+with respect to `u` instead. If `f` has no method for a dual `u`, or the bracket is a single
+point, the result is the solved root with `ReturnCode.Failure` and `NaN` partials.
 """
 struct NewtonBisection <: AbstractBracketingAlgorithm end
 
@@ -182,7 +183,8 @@ function newton_bisection_retcode(first_trial, last_trial, abstol)
     first_trial > last_trial && return ReturnCode.FloatingPointLimit
     # The neighboring floats bound the width even when an endpoint is not representable.
     lo, hi, _ = promote(prevfloat(first_trial), nextfloat(last_trial), abstol)
-    return hi - lo < abstol ? ReturnCode.Success : ReturnCode.MaxIters
+    # `hi - lo` can round down, past an `abstol` that lies between two floats.
+    return nextfloat(hi - lo) <= abstol ? ReturnCode.Success : ReturnCode.MaxIters
 end
 
 function newton_bisection_solution(prob, alg, u, resid, left, right, ascending, retcode)
