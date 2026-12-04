@@ -141,6 +141,19 @@ end
     @test cache.stats.njacs - njacs == 1
 end
 
+@testset "a signed-zero edit of an aliased state refreshes the Jacobian from init" begin
+    residual(u, p) = abs.(u) .- [2.0, 4.0]
+    for edit in (true, false)
+        u0 = zeros(2)
+        cache = CommonSolve.init(NonlinearProblem(residual, u0), NewtonRaphson(); alias_u0 = true)
+        njacs = cache.stats.njacs
+        edit && (u0[1] = -0.0)
+        CommonSolve.step!(cache)
+        @test cache.u == (edit ? [-2.0, 4.0] : [2.0, 4.0])
+        @test cache.stats.njacs - njacs == edit
+    end
+end
+
 @testset "PseudoTransient reuses an undamped Jacobian" begin
     outofplace(u, p) = 9 .* u .- 1
     function inplace!(du, u, p)
