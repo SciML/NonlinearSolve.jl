@@ -166,6 +166,10 @@ run_tests(;
             end
         end
 
+        @safetestset "Non-safe termination with precision-specific numeric types" include(
+            "termination_infinity.jl"
+        )
+
         @safetestset "Abstract interface trait contracts" begin
             using NonlinearSolveBase, Test
 
