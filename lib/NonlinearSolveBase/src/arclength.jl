@@ -926,3 +926,30 @@ function CommonSolve.solve(
     # Ran out of attempts without bracketing λend: the path never reached the target.
     return SciMLBase.build_solution(prob, alg, u, nothing; retcode = ReturnCode.MaxIters)
 end
+
+struct ScalarHomotopy{F}
+    f::F
+end
+(sh::ScalarHomotopy)(u, p, λ) = [sh.f(only(u), p, λ)]
+
+struct ScalarHomotopyJac{J}
+    jac::J
+end
+(sj::ScalarHomotopyJac)(u, p, λ) = fill(sj.jac(only(u), p, λ), 1, 1)
+
+function CommonSolve.solve(
+        prob::SciMLBase.HomotopyProblem{<:Number},
+        alg::ArcLengthContinuation, args...; kwargs...
+    )
+    jac = prob.f.jac === nothing ? nothing : ScalarHomotopyJac(prob.f.jac)
+    vf = SciMLBase.NonlinearFunction{false}(ScalarHomotopy(prob.f); jac, lambda_extended = true)
+    vprob = SciMLBase.HomotopyProblem{false}(
+        vf, [prob.u0], prob.p; λspan = prob.λspan, prob.kwargs...
+    )
+    sol = CommonSolve.solve(vprob, alg, args...; kwargs...)
+    resid = sol.resid isa AbstractArray ? only(sol.resid) : sol.resid
+    return build_solution_less_specialize(
+        prob, alg, only(sol.u), resid;
+        sol.retcode, original = sol, sol.stats, alg.store_original
+    )
+end
