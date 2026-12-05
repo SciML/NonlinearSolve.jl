@@ -102,6 +102,7 @@ else
             @time @safetestset "ArcLengthContinuation tangent predictor" include("Core/arclength_tests__item6.jl")
             @time @safetestset "ArcLengthContinuation bordered tangent + θ-weighted metric" include("Core/arclength_tests__item7.jl")
             @time @safetestset "ArcLengthContinuation corrector cache per-step allocations" include("Core/arclength_tests__item8.jl")
+            @time @safetestset "ArcLengthContinuation stays on the starting branch (#1396)" include("Core/arclength_tests__item9.jl")
             @time @safetestset "Homotopy sweeps consume jac/jac_prototype/sparsity/colorvec" include("Core/homotopy_jac_tests__item1.jl")
             @time @safetestset "ArcLengthContinuation consumes jac/jac_prototype/sparsity/colorvec" include("Core/arclength_jac_tests__item1.jl")
             @time @safetestset "Continuation drivers infer a concrete inner cache (AutoSpecialize functor wrapper) + zero-alloc stepping" include("Core/homotopy_alloc_tests__item1.jl")
