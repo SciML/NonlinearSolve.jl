@@ -53,12 +53,16 @@ function explicitfun2_raw(p, sols)
 end
 
 # Wrap explicitfuns with FunctionWrapper for type unification.
-# The stripped solution type is deterministic — compute it from u0 type.
-uType = Vector{Float64}
-SSol = SciMLBase.NonlinearSolution{
-    Float64, 1, uType, uType,
-    NamedTuple{(:p,), Tuple{Nothing}}, Nothing, Nothing, Nothing, Nothing, Nothing,
-}
+# Derive the concrete stripped element type from public solve + strip_solution
+# so the SubArray signature matches the sols buffer under either SciMLBase layout.
+_probe_sol = solve(prob1, NewtonRaphson(; autodiff = AutoFiniteDiff()))
+SSol = typeof(
+    SciMLBase.strip_solution(
+        SciMLBase.build_solution(
+            prob1, nothing, _probe_sol.u, _probe_sol.resid; _probe_sol.retcode
+        )
+    )
+)
 SolsView = SubArray{SSol, 1, Vector{SSol}, Tuple{UnitRange{Int64}}, true}
 EFW = FunctionWrapper{Nothing, Tuple{Vector{Float64}, SolsView}}
 ef1_wrapped = EFW(explicitfun1_raw)
@@ -124,15 +128,41 @@ if VERSION >= v"1.11"
     @test stats.compile_time == 0.0
 end
 
+@testset "init/step!/solve!/reinit! with a FunctionWrapper on the stripped type" begin
+    cache = init(sccprob, scc_alg_debug)
+    @test eltype(cache.sols) === SSol
+    step!(cache)
+    @test length(cache.sols) == 1
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ scc_sol_debug.u atol = 1.0e-10
+    @test isconcretetype(eltype(sol.original))
+
+    SciMLBase.reinit!(cache)
+    @test isempty(cache.sols)
+    @test eltype(cache.sols) === SSol
+    @test solve!(cache).u ≈ scc_sol_debug.u atol = 1.0e-10
+    @test solve!(init(sccprob, scc_alg)).u ≈ scc_sol.u atol = 1.0e-10
+end
+
 @testset "Forwarding to an explicit FunctionWrapper" begin
     forwarded_probs = [
         NonlinearProblem(nf1, zeros(2), zeros(3)),
         NonlinearProblem(nf2, zeros(3), zeros(3)),
     ]
+    LegacySSol = SciMLBase.NonlinearSolution{
+        Float64, 1, Vector{Float64}, Vector{Float64},
+        NamedTuple{(:p,), Tuple{Nothing}}, Nothing, Nothing, Nothing, Nothing, Nothing,
+    }
+    LegacySolsView = SubArray{
+        LegacySSol, 1, Vector{LegacySSol}, Tuple{UnitRange{Int64}}, true,
+    }
+    LegacyEFW = FunctionWrapper{Nothing, Tuple{Vector{Float64}, LegacySolsView}}
+    ef2_legacy = LegacyEFW(explicitfun2_raw)
     forward_calls = Ref(0)
     function forward(p, sols)
         forward_calls[] += 1
-        return ef2_wrapped(p, sols)
+        return ef2_legacy(p, sols)
     end
     forwarded = SciMLBase.SCCNonlinearProblem(forwarded_probs, Any[explicitfun1_raw, forward])
     sol = solve(forwarded, scc_alg_debug)
@@ -166,4 +196,36 @@ end
     for (subprob, subsol) in zip(probs, sol.original)
         @test subsol.retcode === solve(subprob, alg.nlalg).retcode
     end
+end
+
+@testset "Vector SCC blocks with tuple callbacks" begin
+    f(u, p) = u .- p
+    first_callback(p, sols) = nothing
+    function transfer(p, sols)
+        p[1] = 3 * sols[1].u[1]
+        return nothing
+    end
+    tuple_callback_prob = SciMLBase.SCCNonlinearProblem(
+        [
+            NonlinearProblem(f, [0.0], [2.0]),
+            NonlinearProblem(f, [0.0], [0.0]),
+        ],
+        (first_callback, transfer)
+    )
+    alg = NewtonRaphson()
+
+    cache = init(tuple_callback_prob, alg)
+    @test cache isa SCCNonlinearSolve.SCCNonlinearCache
+    step!(cache)
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ [2.0, 6.0]
+    @test iszero(sol.resid)
+
+    SciMLBase.reinit!(cache, [0.5, 1.0])
+    step!(cache)
+    reinit_sol = solve!(cache)
+    @test SciMLBase.successful_retcode(reinit_sol)
+    @test reinit_sol.u ≈ [2.0, 6.0]
+    @test iszero(reinit_sol.resid)
 end
