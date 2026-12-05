@@ -45,6 +45,7 @@ NonlinearSolveHomotopyContinuation = {path = "../lib/NonlinearSolveHomotopyConti
 NonlinearSolveQuasiNewton = {path = "../lib/NonlinearSolveQuasiNewton"}
 NonlinearSolveSciPy = {path = "../lib/NonlinearSolveSciPy"}
 NonlinearSolveSpectralMethods = {path = "../lib/NonlinearSolveSpectralMethods"}
+SCCNonlinearSolve = {path = "../lib/SCCNonlinearSolve"}
 SciMLJacobianOperators = {path = "../lib/SciMLJacobianOperators"}
 SimpleNonlinearSolve = {path = "../lib/SimpleNonlinearSolve"}
 
@@ -66,7 +67,7 @@ MPI = "0.20"
 NonlinearSolve = "4"
 NonlinearSolveBase = "1.15, 2"
 NonlinearSolveFirstOrder = "1, 2"
-NonlinearSolveHomotopyContinuation = "0.1"
+NonlinearSolveHomotopyContinuation = "0.2"
 NonlinearSolveQuasiNewton = "1"
 NonlinearSolveSciPy = "1"
 NonlinearSolveSpectralMethods = "1"
