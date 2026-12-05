@@ -53,6 +53,22 @@ end
     @test first.retcode === second.retcode
 end
 
+@testset "Explicit SobolMultistart mixed-shape ladder" begin
+    prob = NonlinearLeastSquaresProblem(
+        (u, p) -> [1 + 2u - 5u^2, 0.0], 0.0; lb = 0.0, ub = 1.0
+    )
+    gn = BoundedGaussNewton()
+    alg = SobolMultistart(
+        NonlinearSolvePolyAlgorithm((gn, BoundedTrustRegion(), gn));
+        nstarts = 2, early_exit = false, restoration = false
+    )
+    for cached in (false, true)
+        sol = cached ? solve!(init(prob, alg; maxiters = 1)) : solve(prob, alg; maxiters = 1)
+        @test sol.retcode === ReturnCode.Success
+        @test sol.u == 0.0
+    end
+end
+
 @testset "SobolMultistart restoration accepts an in-box root" begin
     # The merit landscape has a constrained stationary point at (2, 0) on the
     # lower bound; the unbounded probe from it reaches the only root, which
@@ -73,6 +89,22 @@ end
 
     norestore = solve(prob, SobolMultistart(; nstarts = 1, restoration = false))
     @test norestore.retcode === ReturnCode.Stalled
+end
+
+@testset "Explicit SobolMultistart recovers a boundary root" begin
+    b = 455 / 256
+    c = b^3 - b
+    f(u, p) = [u[1] + 3u[2], c - u[1] - 2u[2] - u[2]^3]
+    prob = NonlinearProblem(f, [0.0, 0.5]; lb = [-10.0, 0.0], ub = [10.0, b])
+    alg = SobolMultistart(; nstarts = 1)
+    tol = (; abstol = 1.0e-8, reltol = 0.0)
+    for cached in (false, true)
+        sol = cached ? solve!(init(prob, alg; tol...)) : solve(prob, alg; tol...)
+        @test sol.retcode === ReturnCode.Success
+        @test sol.u ≈ [-3b, b]
+        @test norm(sol.resid) <= tol.abstol
+        @test sol.resid == f(sol.u, prob.p)
+    end
 end
 
 @testset "SobolMultistart restoration reports out-of-box roots honestly" begin

@@ -569,22 +569,26 @@ function _default_bounded_alg(prob, kwargs)
 end
 
 function SciMLBase.__init(prob::NonlinearLeastSquaresProblem, ::Nothing, args...; kwargs...)
+    if prob.lb !== nothing || prob.ub !== nothing
+        return SciMLBase.__init(
+            prob, _default_bounded_alg(prob, kwargs), Val(:bounded_default), args...; kwargs...
+        )
+    end
     return SciMLBase.__init(
-        prob,
-        prob.lb !== nothing || prob.ub !== nothing ? _default_bounded_alg(prob, kwargs) :
-            FastShortcutNLLSPolyalg(eltype(prob.u0)),
-        args...; kwargs...
+        prob, FastShortcutNLLSPolyalg(eltype(prob.u0)), args...; kwargs...
     )
 end
 
 function SciMLBase.__solve(
         prob::NonlinearLeastSquaresProblem, ::Nothing, args...; kwargs...
     )
+    if prob.lb !== nothing || prob.ub !== nothing
+        return SciMLBase.__solve(
+            prob, _default_bounded_alg(prob, kwargs), Val(:bounded_default), args...; kwargs...
+        )
+    end
     return SciMLBase.__solve(
-        prob,
-        prob.lb !== nothing || prob.ub !== nothing ? _default_bounded_alg(prob, kwargs) :
-            FastShortcutNLLSPolyalg(eltype(prob.u0)),
-        args...; kwargs...
+        prob, FastShortcutNLLSPolyalg(eltype(prob.u0)), args...; kwargs...
     )
 end
 

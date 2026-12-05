@@ -150,6 +150,16 @@ function _multistart_restoration(prob, u_stalled, alg, args...; kwargs...)
     end
 end
 
+function _multistart_mixed_shapes(prob)
+    fu = try
+        prob.f(prob.u0, prob.p)
+    catch err
+        _multistart_fatal(err) && rethrow()
+        return missing
+    end
+    return (prob.u0 isa Number) != (fu isa Number)
+end
+
 function _multistart_build_solution(prob, alg, sol, stats; retcode = sol.retcode)
     return SciMLBase.build_solution(
         prob, alg, sol.u, sol.resid; retcode, original = sol, stats
@@ -159,6 +169,17 @@ end
 function SciMLBase.__solve(
         prob::AbstractNonlinearProblem, alg::SobolMultistart, args...; kwargs...
     )
+    return _solve_multistart(prob, alg, Val(false), args...; kwargs...)
+end
+
+function SciMLBase.__solve(
+        prob::AbstractNonlinearProblem, alg::SobolMultistart, ::Val{:bounded_default},
+        args...; kwargs...
+    )
+    return _solve_multistart(prob, alg, Val(true), args...; kwargs...)
+end
+
+function _solve_multistart(prob, alg, ::Val{bounded_default}, args...; kwargs...) where {bounded_default}
     # Initialization callbacks run once for the whole solve, not per start.
     init_alg = get(
         kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()
@@ -181,14 +202,32 @@ function SciMLBase.__solve(
     best_norm = Inf
     first_error = nothing
     warned = false
+    check_mixed_shapes = bounded_default && !SciMLBase.isinplace(prob) &&
+        NonlinearSolveBase.get_postcondition(prob, kwargs) === nothing
+    mixed_shape_fallback = false
+    local_alg = alg.alg
+    restoration_alg = alg.restoration_alg
+    start_idx = 1
 
-    for x in starts
+    while start_idx <= length(starts)
+        x = starts[start_idx]
         sub_prob = SciMLBase.remake(prob; u0 = _box_state(prob.u0, x))
         sol = try
-            SciMLBase.__solve(sub_prob, alg.alg, args...; sub_kwargs...)
+            SciMLBase.__solve(sub_prob, local_alg, args...; sub_kwargs...)
         catch err
             _multistart_fatal(err) && rethrow()
             first_error === nothing && (first_error = err)
+            if check_mixed_shapes
+                mixed_shapes = _multistart_mixed_shapes(sub_prob)
+                check_mixed_shapes = mixed_shapes === missing
+                if mixed_shapes === true
+                    local_alg = restoration_alg = NonlinearSolvePolyAlgorithm((BoundedGaussNewton(),))
+                    mixed_shape_fallback = true
+                    first_error = nothing
+                    continue
+                end
+            end
+            start_idx += 1
             continue
         end
         sol.stats !== nothing && (stats = Base.merge(stats, sol.stats))
@@ -196,12 +235,15 @@ function SciMLBase.__solve(
         if alg.restoration && sol.retcode === ReturnCode.Stalled &&
                 sol.resid !== nothing && !iszero(internalnorm(sol.resid))
             probe = _multistart_restoration(
-                prob, sol.u, alg.restoration_alg, args...; sub_kwargs...
+                prob, sol.u, restoration_alg, args...; sub_kwargs...
             )
             if probe !== nothing
                 probe.stats !== nothing && (stats = Base.merge(stats, probe.stats))
                 if SciMLBase.successful_retcode(probe.retcode)
-                    if _multistart_feasible(_box_vector(probe.u), lb, ub)
+                    probe_u = _box_vector(probe.u)
+                    feasible = mixed_shape_fallback ? all(lb .<= probe_u .<= ub) :
+                        _multistart_feasible(probe_u, lb, ub)
+                    if feasible
                         sol = probe
                     elseif !warned
                         @warn "SobolMultistart restoration converged to a root \
@@ -222,6 +264,7 @@ function SciMLBase.__solve(
         if resid_norm < best_norm
             best, best_norm = sol, resid_norm
         end
+        start_idx += 1
     end
 
     if best === nothing
