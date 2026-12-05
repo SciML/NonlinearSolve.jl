@@ -86,7 +86,8 @@ function CommonSolve.init(
     )
     concrete_prob = __scc_concretize(prob)
     return SCCNonlinearCache(
-        prob, concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1
+        prob, concrete_prob, alg, kwargs,
+        __scc_fresh_sols(concrete_prob.probs, concrete_prob.explicitfuns!), 1
     )
 end
 
@@ -96,8 +97,10 @@ end
 # latter, even with zero elements so far, type-match what `solve_single_scc` passes a
 # block's `explicitfuns!` during a full `solve`, which matters for e.g. tuple-typed or
 # `FunctionWrappers`-typed `explicitfuns!`.
-__scc_fresh_sols(probs::Tuple) = ()
-__scc_fresh_sols(probs::AbstractVector) = Vector{__scc_vector_sol_type(probs)}()
+__scc_fresh_sols(probs::Tuple, explicitfuns) = ()
+function __scc_fresh_sols(probs::AbstractVector, explicitfuns)
+    return Vector{__scc_vector_sol_type(probs, explicitfuns)}()
+end
 
 """
 Internal solve function that can be hooked by ChainRulesCore for AD.
@@ -170,6 +173,62 @@ function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
     return _sol
 end
 
+# Vector-form callers often wrap each `explicitfun` in a `FunctionWrapper` whose
+# second argument is `SubArray{SSol,...}`. Prefer that declared `SSol` for the
+# `sols` buffer so the view converts (SubArray is invariant in its element type).
+function _explicitfun_sols_eltype(FW::Type)
+    FW isa DataType || return nothing
+    nameof(FW) === :FunctionWrapper || return nothing
+    length(FW.parameters) < 2 && return nothing
+    ATs = FW.parameters[2]
+    ATs isa DataType && ATs <: Tuple && length(ATs.parameters) >= 2 || return nothing
+    V = ATs.parameters[2]
+    V isa Type && V <: SubArray || return nothing
+    ET = eltype(V)
+    return ET <: SciMLBase.NonlinearSolution ? ET : nothing
+end
+
+function sols_buffer_eltype(explicitfuns, default)
+    # Homogeneous FunctionWrapper vectors hit the eltype fast path; otherwise
+    # scan every element so a legacy wrapper that is not first still wins
+    # (e.g. Any[plain_noop, legacy_FW]).
+    extracted = _explicitfun_sols_eltype(eltype(explicitfuns))
+    if extracted === nothing
+        for f in explicitfuns
+            extracted = _explicitfun_sols_eltype(typeof(f))
+            extracted === nothing || return extracted
+        end
+    end
+    return extracted === nothing ? default : extracted
+end
+
+struct SCCHistory{S} <: DenseVector{S}
+    solutions::Vector{S}
+end
+
+Base.IndexStyle(::Type{<:SCCHistory}) = IndexLinear()
+Base.size(h::SCCHistory) = size(h.solutions)
+Base.strides(h::SCCHistory) = strides(h.solutions)
+Base.elsize(::Type{SCCHistory{S}}) where {S} = Base.elsize(Vector{S})
+Base.unsafe_convert(::Type{Ptr{S}}, h::SCCHistory{S}) where {S} = Base.unsafe_convert(Ptr{S}, h.solutions)
+Base.getindex(h::SCCHistory, i::Int) = h.solutions[i]
+Base.setindex!(h::SCCHistory, value, i::Int) = setindex!(h.solutions, value, i)
+
+function Base.convert(
+        ::Type{V}, h::SubArray{<:Any, 1, <:SCCHistory}
+    ) where {S, V <: SubArray{S, 1}}
+    h isa V && return h
+    completed = view(parent(h).solutions, parentindices(h)...)
+    completed isa V && return completed
+    return view(Vector{S}(completed), 1:length(h))::V
+end
+
+function callback_history(f, p, completed)
+    _explicitfun_sols_eltype(typeof(f)) === eltype(completed) && return completed
+    history = view(SCCHistory(parent(completed)), parentindices(completed)...)
+    return applicable(f, SciMLBase.unwrap_parameters(p), history) ? history : completed
+end
+
 # Compute the stripped solution type deterministically from the first problem.
 # This buffer type is also part of the view passed to each explicit callback.
 function __scc_vector_sol_type(probs::AbstractVector)
@@ -183,11 +242,19 @@ function __scc_vector_sol_type(probs::AbstractVector)
     }
 end
 
+function __scc_vector_sol_type(probs::AbstractVector, explicitfuns::AbstractVector)
+    return sols_buffer_eltype(explicitfuns, __scc_vector_sol_type(probs))
+end
+
+__scc_vector_sol_type(probs::AbstractVector, explicitfuns) = __scc_vector_sol_type(probs)
+
 function iteratively_build_sols(alg, probs::AbstractVector, explicitfuns::AbstractVector; kwargs...)
-    ST = __scc_vector_sol_type(probs)
+    ST = __scc_vector_sol_type(probs, explicitfuns)
     sols = Vector{ST}(undef, length(probs))
     for i in eachindex(probs)
-        sols[i] = solve_single_scc(alg, probs[i], explicitfuns[i], view(sols, 1:(i - 1)); kwargs...)::ST
+        f = explicitfuns[i]
+        history = callback_history(f, probs[i].p, view(sols, 1:(i - 1)))
+        sols[i] = solve_single_scc(alg, probs[i], f, history; kwargs...)::ST
     end
     return sols
 end
@@ -398,7 +465,7 @@ function SciMLBase.reinit!(
         input_prob = SciMLBase.remake(input_prob; u0, p)
         prob = __scc_concretize(input_prob)
     end
-    sols = __scc_fresh_sols(prob.probs)
+    sols = __scc_fresh_sols(prob.probs, prob.explicitfuns!)
     cache.input_prob = input_prob
     cache.prob = prob
     cache.sols = sols

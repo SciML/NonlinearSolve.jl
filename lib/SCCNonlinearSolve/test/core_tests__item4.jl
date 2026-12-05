@@ -2,7 +2,6 @@ using SCCNonlinearSolve
 include("setup_corerootfindtesting.jl")
 
 using NonlinearSolveFirstOrder
-using SCCNonlinearSolve
 using FunctionWrappers: FunctionWrapper
 using ADTypes: AutoFiniteDiff
 
@@ -52,27 +51,30 @@ function explicitfun2_raw(p, sols)
     return nothing
 end
 
-# Wrap explicitfuns with FunctionWrapper for type unification.
-# The stripped solution type is deterministic — compute it from u0 type.
+_probe_sol = solve(prob1, NewtonRaphson(; autodiff = AutoFiniteDiff()))
+ConcreteSol = typeof(
+    SciMLBase.strip_solution(
+        SciMLBase.build_solution(
+            prob1, nothing, _probe_sol.u, _probe_sol.resid; _probe_sol.retcode
+        )
+    )
+)
+
 uType = Vector{Float64}
-SSol = SciMLBase.NonlinearSolution{
+PartialSol = SciMLBase.NonlinearSolution{
     Float64, 1, uType, uType,
     NamedTuple{(:p,), Tuple{Nothing}}, Nothing, Nothing, Nothing, Nothing, Nothing,
 }
-SolsView = SubArray{SSol, 1, Vector{SSol}, Tuple{UnitRange{Int64}}, true}
-EFW = FunctionWrapper{Nothing, Tuple{Vector{Float64}, SolsView}}
-ef1_wrapped = EFW(explicitfun1_raw)
-ef2_wrapped = EFW(explicitfun2_raw)
 
-# Verify both FunctionWrapper types are identical -- the whole point of wrapping
-@test typeof(ef1_wrapped) === typeof(ef2_wrapped)
-
-# Pass wrapped explicitfuns directly as a Vector (no Void{Any} wrapping)
-explicitfuns = [ef1_wrapped, ef2_wrapped]
-
-# Create SCCNonlinearProblem with Vector inputs
-sccprob = SciMLBase.SCCNonlinearProblem(probs, explicitfuns)
-@test sccprob.probs isa AbstractVector
+function wrapped_transfer(f, ::Type{S}) where {S}
+    V = SubArray{S, 1, Vector{S}, Tuple{UnitRange{Int}}, true}
+    return FunctionWrapper{Nothing, Tuple{Vector{Float64}, V}}(
+        (p, sols) -> begin
+            @test eltype(sols) === S
+            return f(p, sols)
+        end
+    )
+end
 
 # Use AutoFiniteDiff since FunctionWrapper enforces strict Float64 signatures
 # and cannot accept ForwardDiff.Dual arguments
@@ -80,32 +82,11 @@ scc_alg = SCCNonlinearSolve.SCCAlg(
     nlalg = NewtonRaphson(; autodiff = AutoFiniteDiff()), linalg = nothing
 )
 
-# First solve
-scc_sol = solve(sccprob, scc_alg)
-@test SciMLBase.successful_retcode(scc_sol)
-
-# Default: original is nothing (store_original = Val(false))
-@test scc_sol.original === nothing
-
-# With store_original = Val(true): original contains sub-solutions
 scc_alg_debug = SCCNonlinearSolve.SCCAlg(
     nlalg = NewtonRaphson(; autodiff = AutoFiniteDiff()),
     linalg = nothing,
     store_original = Val(true),
 )
-scc_sol_debug = solve(sccprob, scc_alg_debug)
-@test SciMLBase.successful_retcode(scc_sol_debug)
-@test scc_sol_debug.original !== nothing
-@test eltype(scc_sol_debug.original) !== Any
-@test isconcretetype(eltype(scc_sol_debug.original))
-
-# Verify correctness against a reference full-system solve.
-# The coupled system is:
-#   du[1] = cos(u[2]) - u[1]
-#   du[2] = sin(u[1] + u[2]) + u[2]
-#   du[3] = 2u[4] + u[3] + u[1]   (p[1] = u[1] from component 1)
-#   du[4] = u[5]^2 + u[4]
-#   du[5] = u[3]^2 + u[5]
 function f_full(du, u, p)
     du[1] = cos(u[2]) - u[1]
     du[2] = sin(u[1] + u[2]) + u[2]
@@ -116,12 +97,98 @@ function f_full(du, u, p)
 end
 ref_prob = NonlinearProblem(f_full, zeros(5))
 ref_sol = solve(ref_prob, NewtonRaphson())
-@test scc_sol.u ≈ ref_sol.u atol = 1.0e-10
 
-# Second solve should not trigger recompilation (compile_time requires Julia 1.11+)
-if VERSION >= v"1.11"
-    stats = @timed solve(sccprob, scc_alg)
-    @test stats.compile_time == 0.0
+decorate(f) = (p, sols) -> f(p, sols)
+
+@testset "Solution history with $S" for S in (ConcreteSol, PartialSol)
+    direct = [wrapped_transfer(f, S) for f in (explicitfun1_raw, explicitfun2_raw)]
+    @test typeof(direct[1]) === typeof(direct[2])
+    adapted = map(decorate, direct)
+    @testset "$label" for (label, callbacks, stored) in (
+            ("direct", direct, S), ("decorated", adapted, PartialSol),
+            ("plain and direct", Any[explicitfun1_raw, direct[2]], S),
+            ("plain and decorated", Any[explicitfun1_raw, adapted[2]], PartialSol),
+            ("mixed decorated", Any[wrapped_transfer(explicitfun1_raw, PartialSol), adapted[2]], PartialSol),
+            ("mixed direct", Any[wrapped_transfer(explicitfun1_raw, ConcreteSol), direct[2]], ConcreteSol),
+        )
+        sccprob = SciMLBase.SCCNonlinearProblem(probs, callbacks)
+        @test sccprob.probs isa AbstractVector
+        scc_sol = solve(sccprob, scc_alg)
+        @test SciMLBase.successful_retcode(scc_sol)
+        @test scc_sol.u ≈ ref_sol.u atol = 1.0e-10
+        @test scc_sol.original === nothing
+        scc_sol_debug = solve(sccprob, scc_alg_debug)
+        @test SciMLBase.successful_retcode(scc_sol_debug)
+        @test scc_sol_debug.u ≈ ref_sol.u atol = 1.0e-10
+        original_eltype = eltype(scc_sol_debug.original)
+        if isconcretetype(stored)
+            @test original_eltype === stored
+        else
+            @test isconcretetype(original_eltype)
+            @test all(sol -> sol isa stored, scc_sol_debug.original)
+        end
+        if callbacks === direct
+            if S === ConcreteSol
+                @test isconcretetype(eltype(scc_sol_debug.original))
+            end
+            if VERSION >= v"1.11"
+                stats = @timed solve(sccprob, scc_alg)
+                @test stats.compile_time == 0.0
+            end
+        end
+    end
+end
+
+@testset "Decorated callback with despecialized parameters" begin
+    blocks = map(probs) do prob
+        f = NonlinearFunction{true, SciMLBase.AutoDespecialize}(prob.f.f)
+        return NonlinearProblem(f, prob.u0, prob.p)
+    end
+    callbacks = map((explicitfun1_raw, explicitfun2_raw)) do transfer
+        wrapped = wrapped_transfer(transfer, ConcreteSol)
+        return (p::Vector{Float64}, history) -> wrapped(p, history)
+    end
+    sol = solve(SciMLBase.SCCNonlinearProblem(blocks, collect(callbacks)), scc_alg)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ ref_sol.u atol = 1.0e-10
+end
+
+@testset "Ordinary transfer callbacks receive a view" begin
+    transfer(p, history::SubArray) = explicitfun2_raw(p, history)
+    function strided_transfer(p, history::StridedVector)
+        @test stride(history, 1) == 1
+        @test pointer(history, 1) == pointer(parent(history))
+        return explicitfun2_raw(p, history)
+    end
+    for f in (transfer, strided_transfer), callback in (f, decorate(f))
+        blocks = [remake(prob; p = zero(prob.p)) for prob in probs]
+        sol = solve(SciMLBase.SCCNonlinearProblem(blocks, [explicitfun1_raw, callback]), scc_alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test blocks[2].p[1] == sol.u[1]
+        @test sol.u ≈ ref_sol.u atol = 1.0e-10
+    end
+end
+
+@testset "init/step!/solve!/reinit! with a FunctionWrapper on the stripped type" begin
+    SSol = ConcreteSol
+    direct = [wrapped_transfer(f, SSol) for f in (explicitfun1_raw, explicitfun2_raw)]
+    sccprob = SciMLBase.SCCNonlinearProblem(probs, direct)
+    scc_sol = solve(sccprob, scc_alg)
+    scc_sol_debug = solve(sccprob, scc_alg_debug)
+    cache = init(sccprob, scc_alg_debug)
+    @test eltype(cache.sols) === SSol
+    step!(cache)
+    @test length(cache.sols) == 1
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ scc_sol_debug.u atol = 1.0e-10
+    @test isconcretetype(eltype(sol.original))
+
+    SciMLBase.reinit!(cache)
+    @test isempty(cache.sols)
+    @test eltype(cache.sols) === SSol
+    @test solve!(cache).u ≈ scc_sol_debug.u atol = 1.0e-10
+    @test solve!(init(sccprob, scc_alg)).u ≈ scc_sol.u atol = 1.0e-10
 end
 
 @testset "Forwarding to an explicit FunctionWrapper" begin
@@ -129,10 +196,19 @@ end
         NonlinearProblem(nf1, zeros(2), zeros(3)),
         NonlinearProblem(nf2, zeros(3), zeros(3)),
     ]
+    LegacySSol = SciMLBase.NonlinearSolution{
+        Float64, 1, Vector{Float64}, Vector{Float64},
+        NamedTuple{(:p,), Tuple{Nothing}}, Nothing, Nothing, Nothing, Nothing, Nothing,
+    }
+    LegacySolsView = SubArray{
+        LegacySSol, 1, Vector{LegacySSol}, Tuple{UnitRange{Int64}}, true,
+    }
+    LegacyEFW = FunctionWrapper{Nothing, Tuple{Vector{Float64}, LegacySolsView}}
+    ef2_legacy = LegacyEFW(explicitfun2_raw)
     forward_calls = Ref(0)
     function forward(p, sols)
         forward_calls[] += 1
-        return ef2_wrapped(p, sols)
+        return ef2_legacy(p, sols)
     end
     forwarded = SciMLBase.SCCNonlinearProblem(forwarded_probs, Any[explicitfun1_raw, forward])
     sol = solve(forwarded, scc_alg_debug)
@@ -166,4 +242,36 @@ end
     for (subprob, subsol) in zip(probs, sol.original)
         @test subsol.retcode === solve(subprob, alg.nlalg).retcode
     end
+end
+
+@testset "Vector SCC blocks with tuple callbacks" begin
+    f(u, p) = u .- p
+    first_callback(p, sols) = nothing
+    function transfer(p, sols)
+        p[1] = 3 * sols[1].u[1]
+        return nothing
+    end
+    tuple_callback_prob = SciMLBase.SCCNonlinearProblem(
+        [
+            NonlinearProblem(f, [0.0], [2.0]),
+            NonlinearProblem(f, [0.0], [0.0]),
+        ],
+        (first_callback, transfer)
+    )
+    alg = NewtonRaphson()
+
+    cache = init(tuple_callback_prob, alg)
+    @test cache isa SCCNonlinearSolve.SCCNonlinearCache
+    step!(cache)
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ [2.0, 6.0]
+    @test iszero(sol.resid)
+
+    SciMLBase.reinit!(cache, [0.5, 1.0])
+    step!(cache)
+    reinit_sol = solve!(cache)
+    @test SciMLBase.successful_retcode(reinit_sol)
+    @test reinit_sol.u ≈ [2.0, 6.0]
+    @test iszero(reinit_sol.resid)
 end
