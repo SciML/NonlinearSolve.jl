@@ -312,6 +312,12 @@ block's own `explicitfuns!` receives.
     are chunked and distributed across blocks, and the `parameters_alias`
     requirement on `p`) before resetting progress on the updated problem.
 
+Unconfigured ChainRules `rrule` queries for `solve!` and `step!` return `nothing`
+on fresh or reinitialized caches and raise an `ArgumentError` if any block has
+already been solved, including on completed caches.
+Applying a Zygote pullback through vector-backed cache writes can fail on array mutation.
+Use `solve(prob, alg)` to differentiate the full solve.
+
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
 block-sequential structure and the same limitation).
