@@ -58,6 +58,14 @@ const DualNonlinearLeastSquaresProblem = NonlinearLeastSquaresProblem{
 
 abstract type AbstractSimpleNonlinearSolveAlgorithm <: AbstractNonlinearSolveAlgorithm end
 configure_autodiff(prob, alg::AbstractSimpleNonlinearSolveAlgorithm) = alg
+# AutoSpecialize wrapping; opt-in per algorithm because every AD call on the residual
+# must then use the `NonlinearSolveTag` dual signatures the wrapper was built with.
+function maybe_autospecialize(prob, alg::AbstractSimpleNonlinearSolveAlgorithm)
+    SciMLBase.isinplace(prob) || return prob, alg
+    SciMLBase.specialization(prob.f) === SciMLBase.AutoSpecialize || return prob, alg
+    prob, _ = NonlinearSolveBase.prepare_autospecialized_problem(prob, nothing, false)
+    return prob, alg
+end
 
 const NLBUtils = NonlinearSolveBase.Utils
 
@@ -130,6 +138,8 @@ function CommonSolve.solve(
     cache = SciMLBase.__init(prob, alg, args...; initializealg, kwargs...)
     prob = cache.prob
     if cache.retcode == ReturnCode.InitialFailure
+        # Wrap here too so this branch's solution type matches `simplenonlinearsolve_solve_up`'s.
+        prob, alg = maybe_autospecialize(prob, alg)
         return SciMLBase.build_solution(
             prob, alg, prob.u0,
             NonlinearSolveBase.Utils.evaluate_f(prob, prob.u0); cache.retcode
@@ -154,6 +164,9 @@ function simplenonlinearsolve_solve_up(
         u0_changed, p, p_changed, alg, args...; kwargs...
     )
     (u0_changed || p_changed) && (prob = remake(prob; u0, p))
+    # After the overrides so the wrapper sees the effective `u0`/`p` types; the AD
+    # overloads of this function keep the raw problem.
+    prob, alg = maybe_autospecialize(prob, alg)
     return SciMLBase.__solve(prob, alg, args...; kwargs...)
 end
 
