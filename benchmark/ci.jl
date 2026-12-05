@@ -1,5 +1,19 @@
 using AirspeedVelocity, Pkg, TOML
 
+# AirspeedVelocity develops the `[sources]` one at a time. Without native `[sources]`
+# support, a bound on a sibling that is not developed yet resolves against the registry,
+# which lacks the versions that are unreleased in the checkout.
+function drop_source_compat(checkout)
+    sources = TOML.parsefile(joinpath(checkout, "Project.toml"))["sources"]
+    for source in values(sources)
+        file = joinpath(checkout, source["path"], "Project.toml")
+        project = TOML.parsefile(file)
+        foreach(name -> delete!(project["compat"], name), keys(sources))
+        open(io -> TOML.print(io, project), file, "w")
+    end
+    return
+end
+
 function benchmark_revisions(repo, revisions, output; script = nothing, kwargs...)
     repo, output = abspath(repo), abspath(output)
     revisions = String.(revisions)
@@ -10,6 +24,7 @@ function benchmark_revisions(repo, revisions, output; script = nothing, kwargs..
         path = mktempdir(scratch)
         run(`git clone --shared --no-checkout $repo $path`)
         run(`git -C $path checkout --detach $revision`)
+        drop_source_compat(path)
         path
     end
     package = TOML.parsefile(joinpath(first(checkouts), "Project.toml"))["name"]
