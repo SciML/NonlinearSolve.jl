@@ -468,46 +468,35 @@ end
     return SciMLBase.successful_retcode(_solve_result_retcode(result))
 end
 
-@inline function _polyalg_solve_fu_prototype(cache::NonlinearSolvePolyAlgorithmCache)
-    return _polyalg_solve_fu_prototype(first(cache.caches), cache.prob, cache.u0)
-end
-@inline function _polyalg_solve_fu_prototype(subcache, prob, u0)
-    hasfield(typeof(subcache), :fu) && return get_fu(subcache)
-    return Utils.evaluate_f(prob, u0)
-end
-
-# Per-subcache trace sample for InitialFailure / type asserts. Prefer a single
-# typed `caches[i]` access over scanning the heterogeneous tuple (that allocates).
-@inline function _polyalg_solve_subcache_trace(subcache)
-    return hasfield(typeof(subcache), :trace) ? getfield(subcache, :trace) : nothing
-end
-
 @generated function CommonSolve.solve!(cache::NonlinearSolvePolyAlgorithmCache{Val{N}}) where {N}
-    # Select `_traceType` from the concrete subcache types at generate time. A NoInit
-    # sibling contributes `Nothing` so the winner's actual `sol.trace` (including
-    # `nothing`) type-checks; stepping-only ladders keep a single concrete type.
-    # Do not iterate `cache.caches` at runtime — heterogeneous tuple iteration allocates.
-    caches_type = fieldtype(cache, :caches)
-    trace_type = Nothing
-    for i in 1:N
-        sub_T = fieldtype(caches_type, i)
-        t_i = hasfield(sub_T, :trace) ? fieldtype(sub_T, :trace) : Nothing
-        trace_type = i == 1 ? t_i : Union{trace_type, t_i}
-    end
+    subcache_types = fieldtypes(fieldtype(cache, :caches))
+    stepping_only = all(T -> hasfield(T, :fu) && hasfield(T, :trace), subcache_types)
+    initial_trace = hasfield(first(subcache_types), :trace) ? :(cache.caches[1].trace) : :(nothing)
     calls = [
         quote
             1 ≤ cache.current ≤ $(N) || error("Current choices shouldn't get here!")
-            # Concrete types for Julia 1.10 inference across generated branches.
             _uType = typeof(cache.u0)
-            _fuType = typeof(_polyalg_solve_fu_prototype(cache))
-            _trace_proto = _polyalg_solve_subcache_trace(cache.caches[1])
-            _traceType = $(trace_type)
         end,
     ]
+    if stepping_only
+        # Keep stepping-only solves inferable across branches on Julia 1.10.
+        trace_type = Union{map(T -> fieldtype(T, :trace), subcache_types)...}
+        push!(
+            calls, quote
+                _fuType = typeof(get_fu(cache.caches[1]))
+                _traceType = $(trace_type)
+            end
+        )
+    end
 
     cache_syms = [gensym("cache") for i in 1:N]
     sol_syms = [gensym("sol") for i in 1:N]
     u_result_syms = [gensym("u_result") for i in 1:N]
+    result_u(i) = stepping_only ? :($(sol_syms[i]).u::_uType) : :($(sol_syms[i]).u)
+    result_resid(i) = stepping_only ? :($(sol_syms[i]).resid::_fuType) : :($(sol_syms[i]).resid)
+    result_trace(i) = stepping_only ? :($(sol_syms[i]).trace::_traceType) : :($(sol_syms[i]).trace)
+    initial_resid = :($(Utils.evaluate_f)(cache.prob, u))
+    stepping_only && (initial_resid = :($(initial_resid)::_fuType))
 
     push!(
         calls,
@@ -515,10 +504,8 @@ end
             if cache.retcode == ReturnCode.InitialFailure
                 u = $(SII.state_values)(cache)::_uType
                 return build_solution_less_specialize(
-                    cache.prob, cache.alg, u,
-                    $(Utils.evaluate_f)(cache.prob, u)::_fuType;
-                    cache.retcode, cache.stats,
-                    trace = (_trace_proto::_traceType),
+                    cache.prob, cache.alg, u, $(initial_resid);
+                    cache.retcode, cache.stats, trace = $(initial_trace),
                     cache.alg.store_original
                 )
             end
@@ -534,8 +521,9 @@ end
             # a `retain_best` reinit! only reinitialized the starting subcache;
             # escalation freshens each further subcache right before its attempt
             deferred_subcache_reinit!(cache, $(cache_syms[i]))
+        elseif cache.alias_u0
+            copyto!(cache.u0_aliased, cache.u0)
         end
-        cache.alias_u0 && copyto!(cache.u0_aliased, cache.u0)
         $(sol_syms[i]) = CommonSolve.solve!($(cache_syms[i]))
         if SciMLBase.successful_retcode($(sol_syms[i])) &&
                 $(sol_syms[i]).retcode != ReturnCode.StalledSuccess
@@ -545,14 +533,12 @@ end
                 copyto!(cache.u0, $(sol_syms[i]).u)
                 $(u_result_syms[i]) = cache.u0::_uType
             else
-                $(u_result_syms[i]) = $(sol_syms[i]).u::_uType
+                $(u_result_syms[i]) = $(result_u(i))
             end
-            fu = $(sol_syms[i]).resid::_fuType
             return build_solution_less_specialize(
-                cache.prob, cache.alg, $(u_result_syms[i]), fu;
+                cache.prob, cache.alg, $(u_result_syms[i]), $(result_resid(i));
                 retcode = $(sol_syms[i]).retcode::ReturnCode.T, stats,
-                original = $(sol_syms[i]),
-                trace = ($(sol_syms[i]).trace::_traceType),
+                original = $(sol_syms[i]), trace = $(result_trace(i)),
                 store_original = cache.alg.store_original
             )
         elseif cache.alias_u0
@@ -610,7 +596,7 @@ end
     push!(
         calls, quote
             fus = Base.tuple($(Tuple(resids)...))
-            minfu, idx = findmin_resids(cache.prob, fus)
+            _, idx = findmin_resids(cache.prob, fus)
         end
     )
     for i in 1:N
@@ -618,27 +604,22 @@ end
             calls,
             quote
                 if idx == $(i)
-                    u = cache.alias_u0 ? $(u_result_syms[i]) : $(sol_syms[i]).u
-                    retcode = $(sol_syms[i]).retcode::ReturnCode.T
-                    _trace = $(sol_syms[i]).trace::_traceType
+                    if cache.alias_u0
+                        copyto!(cache.u0, $(u_result_syms[i]))
+                        u = cache.u0
+                    else
+                        u = $(result_u(i))
+                    end
+                    return build_solution_less_specialize(
+                        cache.prob, cache.alg, u, $(result_resid(i));
+                        retcode = $(sol_syms[i]).retcode::ReturnCode.T,
+                        cache.stats, trace = $(result_trace(i)), cache.alg.store_original
+                    )
                 end
             end
         )
     end
-    push!(
-        calls,
-        quote
-            if cache.alias_u0
-                copyto!(cache.u0, u)
-                u = cache.u0
-            end
-            return build_solution_less_specialize(
-                cache.prob, cache.alg, u::_uType, fus[idx]::_fuType;
-                retcode, cache.stats, trace = _trace,
-                cache.alg.store_original
-            )
-        end
-    )
+    push!(calls, :(error("Current choices shouldn't get here!")))
 
     return Expr(:block, calls...)
 end
@@ -743,7 +724,7 @@ end
                 if current == $(i)
                     if alias_u0
                         copyto!(u0_aliased, u0)
-                        $(prob_syms[i]) = SciMLBase.remake(prob; u0 = u0_aliased)
+                        $(prob_syms[i]) = @set prob.u0 = u0_aliased
                     else
                         $(prob_syms[i]) = prob
                     end

@@ -143,3 +143,73 @@ end
         end
     end
 end
+
+@testset "parameter-changing solve-only reinit! (p = $initial_p)" for initial_p in (-1.0, 4.0)
+    f(u, p) = u - sqrt(p)
+    alg = NonlinearSolvePolyAlgorithm((SimpleNewtonRaphson(),))
+    cache = init(NonlinearProblem(f, 1.0, initial_p), alg)
+    reinit!(cache, 2.5; p = 9.0)
+    sol = solve!(cache)
+    @test (sol.u, sol.resid, sol.retcode) == (3.0, 0.0, ReturnCode.Success)
+    @test (sol.prob.u0, sol.prob.p) == (2.5, 9.0)
+
+    reinit!(cache, 2.5)
+    sol = solve!(cache)
+    @test (sol.u, sol.resid, sol.retcode) == (3.0, 0.0, ReturnCode.Success)
+end
+
+@testset "aliased solve-only fallback after reinit!" begin
+    f(u, p) = u .^ 2 .- 1
+    result(sol) = (sol.u, sol.resid, sol.retcode)
+    expected = ([2.0], [3.0], ReturnCode.MaxIters)
+    fresh = init(NonlinearProblem(f, [4.0]), simple_polyalg; alias_u0 = true, maxiters = 1)
+    @test result(solve!(fresh)) == expected
+
+    for retain_best in (false, true)
+        buffer = [2.0]
+        cache = init(NonlinearProblem(f, buffer), simple_polyalg; alias_u0 = true, maxiters = 1)
+        first_sol = solve!(cache)
+        @test first_sol.u == [1.0]
+        @test cache.best == 2
+
+        start = [4.0]
+        reinit!(cache, start; retain_best)
+        @test cache.current == (retain_best ? 2 : 1)
+        sol = solve!(cache)
+        @test result(sol) == expected
+        @test sol.u === buffer
+        @test start == [4.0]
+    end
+end
+
+@testset "finite fallback after a NaN residual" begin
+    f(u, p) = u < 0 ? oftype(u, NaN) : u^2 + 1
+    prob = NonlinearProblem(f, 0.5)
+    for sol in (solve!(init(prob, simple_polyalg; maxiters = 1)), solve(prob, simple_polyalg; maxiters = 1))
+        @test (sol.u, sol.resid, sol.retcode) == (0.0, 1.0, ReturnCode.MaxIters)
+    end
+end
+
+@testset "nested polyalgorithm trace (maxiters = $maxiters)" for maxiters in (1, 20)
+    inner = NonlinearSolvePolyAlgorithm((NewtonRaphson(),))
+    alg = NonlinearSolvePolyAlgorithm((SimpleNewtonRaphson(), inner); start_index = 2)
+    prob = NonlinearProblem(f_oop, 1.0, 2.0)
+    cache = init(prob, alg; maxiters, store_trace = Val(true))
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol) == (maxiters == 20)
+    @test sol.trace === cache.caches[2].caches[1].trace
+    @test !isempty(sol.trace.history)
+end
+
+@testset "solve-only result types ($retcode)" for (p, state_type, maxiters, retcode) in (
+        (2.0, BigFloat, 2, ReturnCode.Success), (3.0, Float64, 1, ReturnCode.MaxIters),
+    )
+    f(u, p) = u == 1.0 ? -1.0 : BigFloat(u) - p
+    jac(u, p) = 1.0
+    alg = NonlinearSolvePolyAlgorithm((SimpleNewtonRaphson(),))
+    prob = NonlinearProblem(NonlinearFunction(f; jac), 1.0, p)
+    sol = solve!(init(prob, alg; maxiters))
+    @test (sol.u, sol.resid, sol.retcode) == (2.0, BigFloat(2.0) - p, retcode)
+    @test sol.u isa state_type
+    @test sol.resid isa BigFloat
+end
