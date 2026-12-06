@@ -313,8 +313,12 @@ block's own `explicitfuns!` receives.
     requirement on `p`) before resetting progress on the updated problem.
 
 Differentiating `step!` raises an `ArgumentError`. Differentiate `solve!` on a
-fresh or reinitialized cache to include every block in the derivative.
-Vector-backed caches require an AD backend or rule that handles array mutation.
+fresh or reinitialized cache to include every block in the derivative: there,
+`ChainRulesCore.rrule(solve!, cache)` returns `nothing`, so AD engines trace
+`solve!` or use a more specific downstream rule. Once the cache has recorded
+block solutions (after `step!` or a previous `solve!`), that `rrule` call throws
+an `ArgumentError`; call `reinit!(cache)` first. Vector-backed caches require an
+AD backend or rule that handles array mutation.
 
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
@@ -348,14 +352,11 @@ function _scc_step!(
         ::Val{check_ad} = Val(false); kwargs...
     ) where {check_ad}
     probs = prob.probs
-    if check_ad
-        _check_step_duals((prob.p, values(cache.kwargs), values(kwargs)))
-    end
     cache.idx > length(probs) && return cache
     i = cache.idx
     block = probs[i]
     if check_ad
-        _check_step_duals((block.p, probvec(block)))
+        _check_step_duals((prob.p, values(cache.kwargs), values(kwargs), block.p, probvec(block)))
     end
     sols_so_far = probs isa Tuple ? cache.sols : view(cache.sols, 1:(i - 1))
     _sol = solve_single_scc(

@@ -48,6 +48,28 @@ const step_error = ArgumentError(
     end
 end
 
+const progressed_solve_error = ArgumentError(
+    "Reverse-mode differentiation of solve! on an SCCNonlinearCache with recorded block solutions is unsupported, including a completed cache. Call reinit!(cache) and differentiate solve! on the fresh cache."
+)
+
+@testset "Bare solve! rule on fresh and progressed SCC caches ($container)" for container in (Tuple, collect)
+    cache = init(coupled_problem([2.0], container), alg)
+    @test rrule(solve!, cache) === nothing
+    for steps in 1:2
+        step!(cache)
+        recorded_sols = cache.sols
+        @test_throws progressed_solve_error rrule(solve!, cache)
+        @test cache.idx == steps + 1
+        @test cache.sols === recorded_sols
+    end
+    reinit!(cache)
+    @test rrule(solve!, cache) === nothing
+    solve!(cache)
+    @test_throws progressed_solve_error rrule(solve!, cache)
+    reinit!(cache)
+    @test rrule(solve!, cache) === nothing
+end
+
 @testset "Primal solve resumes after a step" begin
     cache = init(coupled_problem([2.0]), alg)
     step!(cache)
@@ -79,6 +101,18 @@ end
     end
     p = [2.0]
     @test_throws step_error Zygote.gradient(() -> keyword_root(p[1]), Zygote.Params([p]))
+end
+
+@testset "step! on a completed cache is a no-op for $(typeof(p))" for p in (2.0, ForwardDiff.Dual(2.0, 1.0))
+    block = NonlinearProblem((u, target) -> u .- first(target), SVector(0.0), p)
+    prob = SCCNonlinearProblem((block,), (Returns(nothing),), p)
+    cache = init(prob, SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+    solve!(cache)
+    recorded_sols = cache.sols
+    @test step!(cache) === cache
+    @test cache.idx == 2
+    @test cache.sols === recorded_sols
+    @test only(cache.sols[1].u) == p
 end
 
 @testset "Zygote differentiates an unrelated scalar through a fresh SCC solve" begin
@@ -146,6 +180,8 @@ end
     blocks = [NonlinearProblem(residual, SVector(0.0), p) for p in (2.0, 3.0)]
     prob = SCCNonlinearProblem(blocks, [Returns(nothing), Returns(nothing)])
     cache = init(prob, SCCAlg(; nlalg = CustomRuleBlockAlgorithm()))
+    @test first(rrule(Zygote.ZygoteRuleConfig(), solve!, cache)).u == [2.0, 3.0]
+    reinit!(cache)
     result, back = Zygote.pullback(c -> sum(solve!(c).u), cache)
     @test result == 5.0
     @test map(block -> block.p, only(back(1.0)).prob.probs) == [1.0, 1.0]
