@@ -445,6 +445,6 @@ function SciMLBase.reinit!(
 end
 
 export scc_solve_up
-@public SCCNonlinearCache
+@public SCCAlg, SCCNonlinearCache
 
 end
