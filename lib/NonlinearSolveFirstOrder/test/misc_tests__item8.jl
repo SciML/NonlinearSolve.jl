@@ -1,4 +1,5 @@
 using NonlinearSolveFirstOrder
+using LinearSolve: LUFactorization
 using NonlinearSolveBase: AbsNormSafeBestTerminationMode, AbsNormSafeTerminationMode,
     AbsNormTerminationMode, AbsTerminationMode
 using SciMLBase: NonlinearProblem, NonlinearFunction, ReturnCode, solve
@@ -43,4 +44,14 @@ end
     prob = NonlinearProblem(cubic, [3.0])
     sol = solve(prob, NewtonRaphson(); maxiters = 4)
     @test sol.resid ≈ cubic(sol.u, nothing)
+end
+
+@testset "Initially converged residual with singular Jacobian" begin
+    prob = NonlinearProblem((u, p) -> u .^ 2, zeros(2))
+    sol = solve(prob, NewtonRaphson(; linsolve = LUFactorization());
+        termination_condition = AbsTerminationMode())
+    @test sol.retcode == ReturnCode.Success
+    @test sol.u == zeros(2)
+    @test iszero(sol.resid)
+    @test sol.stats.nsteps == sol.stats.nsolve == sol.stats.nfactors == 0
 end
