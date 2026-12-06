@@ -312,11 +312,9 @@ block's own `explicitfuns!` receives.
     are chunked and distributed across blocks, and the `parameters_alias`
     requirement on `p`) before resetting progress on the updated problem.
 
-Unconfigured ChainRules `rrule` queries for `solve!` and `step!` return `nothing`
-on fresh or reinitialized caches and raise an `ArgumentError` if any block has
-already been solved, including on completed caches.
-Applying a Zygote pullback through vector-backed cache writes can fail on array mutation.
-Use `solve(prob, alg)` to differentiate the full solve.
+Differentiating `step!` raises an `ArgumentError`. Differentiate `solve!` on a
+fresh or reinitialized cache to include every block in the derivative.
+Vector-backed caches require an AD backend or rule that handles array mutation.
 
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
@@ -333,19 +331,38 @@ mutable struct SCCNonlinearCache{A, K}
     idx::Int
 end
 
-function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
-    return _scc_step!(cache, cache.prob; kwargs...)
+function _step_ad_error()
+    throw(ArgumentError("Differentiating step! on an SCCNonlinearCache is unsupported. Differentiate solve! on a fresh or reinitialized cache instead."))
 end
 
-function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem; kwargs...)
+_check_step_ad(cache) = nothing
+_check_step_duals(x) = nothing
+
+function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
+    _check_step_ad(cache)
+    return _scc_step!(cache, cache.prob, Val(true); kwargs...)
+end
+
+function _scc_step!(
+        cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem,
+        ::Val{check_ad} = Val(false); kwargs...
+    ) where {check_ad}
     probs = prob.probs
+    if check_ad
+        _check_step_duals((prob.p, values(cache.kwargs), values(kwargs)))
+    end
     cache.idx > length(probs) && return cache
     i = cache.idx
+    block = probs[i]
+    if check_ad
+        _check_step_duals((block.p, probvec(block)))
+    end
     sols_so_far = probs isa Tuple ? cache.sols : view(cache.sols, 1:(i - 1))
     _sol = solve_single_scc(
-        cache.alg, probs[i], prob.explicitfuns![i], sols_so_far;
+        cache.alg, block, prob.explicitfuns![i], sols_so_far;
         cache.kwargs..., kwargs...
     )
+    check_ad && _check_step_duals(_sol.u)
     if probs isa Tuple
         cache.sols = (cache.sols..., _sol)
     else

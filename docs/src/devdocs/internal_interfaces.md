@@ -30,11 +30,9 @@ first block. This mirrors `SteadyStateDiffEq.jl`'s `SteadyStateSCCCache` for the
 analogous case of a `SteadyStateProblem` whose `lowered_problem` is an
 `SCCNonlinearProblem`.
 
-Unconfigured ChainRules `rrule` queries for `solve!` and `step!` return `nothing`
-on fresh or reinitialized caches and raise an `ArgumentError` if any block has
-already been solved, including on completed caches.
-Applying a Zygote pullback through vector-backed cache writes can fail on array mutation.
-Use `solve(prob, alg)` to differentiate the full solve.
+Differentiating `step!` raises an `ArgumentError`. Differentiate `solve!` on a
+fresh or reinitialized cache to include every block in the derivative.
+Vector-backed caches require an AD backend or rule that handles array mutation.
 
 ```jldoctest
 julia> using NonlinearSolve, SCCNonlinearSolve, SciMLBase
