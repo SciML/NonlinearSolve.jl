@@ -10,14 +10,33 @@ struct Alefeld <: AbstractBracketingAlgorithm end
 
 function SciMLBase.__solve(
         prob::IntervalNonlinearProblem, alg::Alefeld, args...;
-        maxiters = 1000, abstol = nothing, kwargs...
+        maxiters = 1000, abstol = nothing, verbose = NonlinearVerbosity(), kwargs...
     )
     f = Base.Fix2(prob.f, prob.p)
     a, b = prob.tspan
+    fa, fb = f(a), f(b)
     abstol = NonlinearSolveBase.get_tolerance(
         a, abstol, promote_type(eltype(a), eltype(b))
     )
-    c = a - (b - a) / (f(b) - f(a)) * f(a)
+
+    if iszero(fa)
+        return build_exact_solution(prob, alg, a, fa, ReturnCode.ExactSolutionLeft)
+    end
+
+    if iszero(fb)
+        return build_exact_solution(prob, alg, b, fb, ReturnCode.ExactSolutionRight)
+    end
+
+    if sign(fa) == sign(fb)
+        @SciMLMessage(
+            "The interval is not an enclosing interval, opposite signs at the \
+        boundaries are required.",
+            verbose, :non_enclosing_interval
+        )
+        return build_bracketing_solution(prob, alg, a, fa, a, b, ReturnCode.InitialFailure)
+    end
+
+    c = a - (b - a) / (fb - fa) * fa
 
     fc = f(c)
     if a == c || b == c
