@@ -4,9 +4,13 @@ Use `solve(prob)` for a problem with `lb` or `ub`. The bounded default is
 [`SobolMultistart`](@ref) wrapping [`FastShortcutBoundedPolyalg`](@ref): each start
 works in the original coordinates, trying `BoundedTrustRegion()` and then
 `BoundedGaussNewton()` with projected backtracking if needed, and a stalled local
-solve triggers deterministic restarts. Passing `FastShortcutBoundedPolyalg()`
-explicitly selects the purely local sequence without restarts. The
-[bound-constraints tutorial](../tutorials/bound_constraints.md) shows how to construct root and least-squares problems.
+solve triggers deterministic restarts. For an out-of-place `NonlinearLeastSquaresProblem`
+without a `postcondition`, the bounded default uses `BoundedGaussNewton()` on its own
+once it detects a scalar state and an array residual, or the reverse. This
+fallback accepts a restoration result only within the box bounds. Passing
+`FastShortcutBoundedPolyalg()` explicitly selects the purely local sequence without
+restarts. The [bound-constraints tutorial](../tutorials/bound_constraints.md) shows
+how to construct root and least-squares problems.
 
 ## Choosing a solver
 
@@ -116,8 +120,12 @@ requiring square systems use normal equations. A successful minimum-norm linear 
 does not by itself ensure fast nonlinear convergence.
 
 For a scalar state with an array residual, or an array state with a scalar residual,
-select `BoundedGaussNewton()` explicitly. The generalized dogleg stage used by the
-default currently requires matching scalar/array categories.
+select `BoundedGaussNewton()` explicitly for a `NonlinearProblem`. An out-of-place
+`NonlinearLeastSquaresProblem` without a `postcondition` supports these shapes with
+the bounded default as well. Explicit `BoundedTrustRegion()` and
+`FastShortcutBoundedPolyalg()` require the state and residual to be both scalars or
+both arrays. To use a `postcondition` with the bounded default, use matching state
+and residual categories so that `BoundedTrustRegion()` can apply the corrector.
 
 Analytic Jacobians and AD backends follow the usual solver interface. Native finite
 differences stay inside finite bounds and do not perturb fixed coordinates.

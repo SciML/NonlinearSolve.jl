@@ -25,6 +25,86 @@ using LinearSolve, SciMLOperators, LinearAlgebra, ForwardDiff
     end
 end
 
+@testset "Bounded defaults with mixed scalar and array shapes" begin
+    problems = (
+        NonlinearLeastSquaresProblem((u, p) -> [u - p, 1.0], 0.5, 2.0; lb = 0.0, ub = 1.0),
+        NonlinearLeastSquaresProblem((u, p) -> sum(u) - p, [0.25, 0.25], 1.0; lb = 0.0, ub = 1.0),
+    )
+    for prob in problems, cached in (false, true)
+        @testset "State $(typeof(prob.u0)), cached = $cached" begin
+            cache = cached ? init(prob) : nothing
+            sol = cached ? solve!(cache) : solve(prob)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.u ≈ (prob.u0 isa Number ? 1.0 : [0.5, 0.5])
+            @test typeof(sol.u) == typeof(prob.u0)
+            if cached
+                reinit!(cache; u0 = prob.u0, p = 0.75)
+                sol = solve!(cache)
+                @test SciMLBase.successful_retcode(sol)
+                @test sol.u ≈ (prob.u0 isa Number ? 0.75 : [0.375, 0.375])
+            end
+        end
+    end
+end
+
+@testset "Bounded defaults restart after a throwing first start" begin
+    prob = NonlinearLeastSquaresProblem(
+        (u, p) -> [sqrt(u[1] - 0.25) - 0.5], [0.0]; lb = 0.0, ub = 1.0
+    )
+    for cached in (false, true)
+        sol = cached ? solve!(init(prob)) : solve(prob)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ [0.5]
+    end
+end
+
+@testset "Mixed-shape defaults recover from a domain error" begin
+    prob = NonlinearLeastSquaresProblem(
+        (u, p) -> [sqrt(u - 0.25) - 0.5, 1.0], 0.0; lb = 0.0, ub = 1.0
+    )
+    for cached in (false, true)
+        sol = cached ? solve!(init(prob)) : solve(prob)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ 0.5
+    end
+end
+
+@testset "Mixed-shape least squares with one-sided bounds" begin
+    cases = (
+        ((u, p) -> [u - p], 0.5),
+        ((u, p) -> sum(u) - p, [0.5]),
+    )
+    for (bounds, target, bound) in (((; ub = 1.0), 2.0, 1.0), ((; lb = 0.0), -1.0, 0.0)),
+            (f, u0) in cases,
+            cached in (false, true)
+
+        prob = NonlinearLeastSquaresProblem(f, u0, target; bounds...)
+        sol = cached ? solve!(init(prob)) : solve(prob)
+        @test SciMLBase.successful_retcode(sol)
+        @test all(sol.u .≈ bound)
+        @test typeof(sol.u) == typeof(u0)
+    end
+end
+
+@testset "Bounded least squares rejects near-bound restoration outside the box" begin
+    p = nextfloat(1.0f0, 8)
+    f(u, p) = 1000.0f0 * (u[1] - p) + 8.0f0 * (u[2] - 10000.0f0) -
+        32000.0f0 * (u[2] - 10000.0f0)^2
+    prob = NonlinearLeastSquaresProblem(
+        f, [1.0f0, 10000.0f0], p; lb = [0.0f0, 0.0f0], ub = [1.0f0, Inf32]
+    )
+    tol = (; abstol = 1.0f-8, reltol = 0.0f0)
+    for cached in (false, true)
+        @testset "Cached = $cached" begin
+            sol = cached ? solve!(init(prob; tol...)) : solve(prob; tol...)
+            @test sol.retcode === ReturnCode.Stalled
+            @test all(prob.lb .<= sol.u .<= prob.ub)
+            @test sol.resid == f(sol.u, p)
+            @test abs(only(sol.resid)) >= 1000.0f0 * (p - 1.0f0) - 5.0f-4
+        end
+    end
+end
+
 @testset "Boundary stationarity and root failure" begin
     for bounds in ((; lb = 0.0), (; ub = 1.0), (; lb = 0.0, ub = 1.0), (; lb = 1.0, ub = 1.0))
         target = haskey(bounds, :ub) ? 2.0 : -1.0
@@ -143,15 +223,24 @@ end
     initprob = NonlinearProblem((u, p) -> u .- 0.75, [0.5]; lb = 0.0, ub = 1.0)
     calls = Ref(0)
     update_init! = (prob, context) -> (calls[] += 1; nothing)
-    initdata = SciMLBase.OverrideInitData(initprob, update_init!, sol -> sol.u, (_, sol) -> 0.75)
-    residual(u, p) = (p == 0.75 || error("initializer has not run"); u .- p)
-    nf = NonlinearFunction(residual; initialization_data = initdata)
-    for constructor in (NonlinearProblem, NonlinearLeastSquaresProblem), cached in (false, true)
-        prob = constructor(nf, [0.1], 0.0; lb = 0.0, ub = 1.0)
+    function residual(u, p)
+        p == 0.75 || error("initializer has not run")
+        return u isa Number ? [u - p] : u .- p
+    end
+    cases = (
+        (NonlinearProblem, [0.1]),
+        (NonlinearLeastSquaresProblem, [0.1]),
+        (NonlinearLeastSquaresProblem, 0.1),
+    )
+    for (constructor, u0) in cases, cached in (false, true)
+        initial_u(sol) = u0 isa Number ? only(sol.u) : sol.u
+        initdata = SciMLBase.OverrideInitData(initprob, update_init!, initial_u, (_, sol) -> 0.75)
+        nf = NonlinearFunction(residual; initialization_data = initdata)
+        prob = constructor(nf, u0, 0.0; lb = 0.0, ub = 1.0)
         before = calls[]
         sol = cached ? solve!(init(prob)) : solve(prob)
         @test SciMLBase.successful_retcode(sol)
-        @test sol.u ≈ [0.75]
+        @test sol.u ≈ (u0 isa Number ? 0.75 : [0.75])
         @test calls[] == before + 1
     end
 end
@@ -206,6 +295,7 @@ end
         @test !SciMLBase.successful_retcode(
             solve(prob, local_alg; postcondition = H, maxiters = 1)
         )
+        @test_throws ErrorException init(prob, BoundedGaussNewton(); postcondition = H)
     end
 end
 
