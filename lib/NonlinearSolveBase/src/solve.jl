@@ -469,23 +469,34 @@ end
 end
 
 @generated function CommonSolve.solve!(cache::NonlinearSolvePolyAlgorithmCache{Val{N}}) where {N}
+    subcache_types = fieldtypes(fieldtype(cache, :caches))
+    stepping_only = all(T -> hasfield(T, :fu) && hasfield(T, :trace), subcache_types)
+    initial_trace = hasfield(first(subcache_types), :trace) ? :(cache.caches[1].trace) : :(nothing)
     calls = [
         quote
             1 ≤ cache.current ≤ $(N) || error("Current choices shouldn't get here!")
-            # Compute concrete types from the cache to help inference on Julia 1.10
-            # where the compiler can't track them across branches.
             _uType = typeof(cache.u0)
-            _fuType = typeof(NonlinearSolveBase.get_fu(cache.caches[1]))
-            _traceType = typeof(cache.caches[1].trace)
         end,
     ]
+    if stepping_only
+        # Keep stepping-only solves inferable across branches on Julia 1.10.
+        trace_type = Union{map(T -> fieldtype(T, :trace), subcache_types)...}
+        push!(
+            calls, quote
+                _fuType = typeof(get_fu(cache.caches[1]))
+                _traceType = $(trace_type)
+            end
+        )
+    end
 
     cache_syms = [gensym("cache") for i in 1:N]
     sol_syms = [gensym("sol") for i in 1:N]
     u_result_syms = [gensym("u_result") for i in 1:N]
-    attempted_syms = [gensym("attempted") for i in 1:N]
-
-    push!(calls, :($(Expr(:block, (:($(s) = false) for s in attempted_syms)...))))
+    result_u(i) = stepping_only ? :($(sol_syms[i]).u::_uType) : :($(sol_syms[i]).u)
+    result_resid(i) = stepping_only ? :($(sol_syms[i]).resid::_fuType) : :($(sol_syms[i]).resid)
+    result_trace(i) = stepping_only ? :($(sol_syms[i]).trace::_traceType) : :($(sol_syms[i]).trace)
+    initial_resid = :($(Utils.evaluate_f)(cache.prob, u))
+    stepping_only && (initial_resid = :($(initial_resid)::_fuType))
 
     push!(
         calls,
@@ -493,10 +504,8 @@ end
             if cache.retcode == ReturnCode.InitialFailure
                 u = $(SII.state_values)(cache)::_uType
                 return build_solution_less_specialize(
-                    cache.prob, cache.alg, u,
-                    $(Utils.evaluate_f)(cache.prob, u)::_fuType;
-                    cache.retcode, cache.stats,
-                    trace = (cache.caches[1].trace::_traceType),
+                    cache.prob, cache.alg, u, $(initial_resid);
+                    cache.retcode, cache.stats, trace = $(initial_trace),
                     cache.alg.store_original
                 )
             end
@@ -512,10 +521,10 @@ end
             # a `retain_best` reinit! only reinitialized the starting subcache;
             # escalation freshens each further subcache right before its attempt
             deferred_subcache_reinit!(cache, $(cache_syms[i]))
+        elseif cache.alias_u0
+            copyto!(cache.u0_aliased, cache.u0)
         end
-        cache.alias_u0 && copyto!(cache.u0_aliased, cache.u0)
         $(sol_syms[i]) = CommonSolve.solve!($(cache_syms[i]))
-        $(attempted_syms[i]) = true
         if SciMLBase.successful_retcode($(sol_syms[i])) &&
                 $(sol_syms[i]).retcode != ReturnCode.StalledSuccess
             stats = $(sol_syms[i]).stats
@@ -524,13 +533,12 @@ end
                 copyto!(cache.u0, $(sol_syms[i]).u)
                 $(u_result_syms[i]) = cache.u0::_uType
             else
-                $(u_result_syms[i]) = $(sol_syms[i]).u::_uType
+                $(u_result_syms[i]) = $(result_u(i))
             end
-            fu = NonlinearSolveBase.get_fu($(cache_syms[i]))::_fuType
             return build_solution_less_specialize(
-                cache.prob, cache.alg, $(u_result_syms[i]), fu;
-                retcode = $(sol_syms[i]).retcode, stats,
-                original = $(sol_syms[i]), trace = ($(sol_syms[i]).trace::_traceType),
+                cache.prob, cache.alg, $(u_result_syms[i]), $(result_resid(i));
+                retcode = $(sol_syms[i]).retcode::ReturnCode.T, stats,
+                original = $(sol_syms[i]), trace = $(result_trace(i)),
                 store_original = cache.alg.store_original
             )
         elseif cache.alias_u0
@@ -581,18 +589,14 @@ end
         )
     end
 
-    # Only subcaches attempted in this call are fallback candidates: the others hold
-    # residuals from `init`/`reinit!` (or a previous solve) and, with `alias_u0`, have
-    # no saved iterate.
-    resids = map(Base.Fix2(Symbol, :resid), cache_syms)
-    for (sym, attempted, resid) in zip(cache_syms, attempted_syms, resids)
-        push!(calls, :($(resid) = $(attempted) ? NonlinearSolveBase.get_fu($(sym)) : nothing))
+    resids = map(Base.Fix2(Symbol, :resid), sol_syms)
+    for (sym, resid) in zip(sol_syms, resids)
+        push!(calls, :($(resid) = @isdefined($(sym)) ? $(sym).resid : nothing))
     end
     push!(
         calls, quote
             fus = Base.tuple($(Tuple(resids)...))
-            # Use findmin_resids directly since fus already contains residual vectors from get_fu
-            minfu, idx = findmin_resids(cache.prob, fus)
+            _, idx = findmin_resids(cache.prob, fus)
         end
     )
     for i in 1:N
@@ -600,28 +604,22 @@ end
             calls,
             quote
                 if idx == $(i)
-                    u = cache.alias_u0 ? $(u_result_syms[i]) :
-                        NonlinearSolveBase.get_u(cache.caches[$(i)])
+                    if cache.alias_u0
+                        copyto!(cache.u0, $(u_result_syms[i]))
+                        u = cache.u0
+                    else
+                        u = $(result_u(i))
+                    end
+                    return build_solution_less_specialize(
+                        cache.prob, cache.alg, u, $(result_resid(i));
+                        retcode = $(sol_syms[i]).retcode::ReturnCode.T,
+                        cache.stats, trace = $(result_trace(i)), cache.alg.store_original
+                    )
                 end
             end
         )
     end
-    push!(
-        calls,
-        quote
-            retcode = cache.caches[idx].retcode::ReturnCode.T
-            if cache.alias_u0
-                copyto!(cache.u0, u)
-                u = cache.u0
-            end
-            _trace = cache.caches[idx].trace::_traceType
-            return build_solution_less_specialize(
-                cache.prob, cache.alg, u::_uType, fus[idx]::_fuType;
-                retcode, cache.stats, trace = _trace,
-                cache.alg.store_original
-            )
-        end
-    )
+    push!(calls, :(error("Current choices shouldn't get here!")))
 
     return Expr(:block, calls...)
 end
@@ -953,6 +951,13 @@ function SciMLBase.reinit!(
     cache.prob = SciMLBase.remake(cache.prob; u0, p)
     cache.kwargs = merge(cache.kwargs, kwargs)
     return cache
+end
+
+function InternalAPI.reinit!(
+        cache::NonlinearSolveNoInitCache, args...;
+        u0 = cache.prob.u0, p = cache.prob.p, u = nothing, kwargs...
+    )
+    return SciMLBase.reinit!(cache, u0; p, kwargs...)
 end
 
 function Base.show(io::IO, ::MIME"text/plain", cache::NonlinearSolveNoInitCache)

@@ -212,12 +212,22 @@ end
 # one status-quo-style ladder step per interval.
 const RETAIN_REPROBE_INTERVAL = 8
 
+function polyalg_working_u0(cache::NonlinearSolvePolyAlgorithmCache, u0)
+    return cache.alias_u0 ? copyto!(cache.u0_aliased, u0) : u0
+end
+
 function InternalAPI.reinit!(
         cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.prob.p, u0 = cache.u0,
         retain_best::Bool = false, kwargs...
     )
-    # `solve!` seeds every attempt from `cache.u0` when aliasing
-    cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, u0)
+    if cache.alias_u0
+        u0 !== cache.u0 && copyto!(cache.u0, u0)
+        u0 = cache.u0
+    end
+    prob = cache.prob
+    @set! prob.u0 = convert(typeof(prob.u0), u0)
+    @set! prob.p = convert(typeof(prob.p), p)
+    cache.prob = prob
     cache.retain_best = retain_best
     cache.retain_count = retain_best ? cache.retain_count + 1 : 0
     retained = retain_best && 1 ≤ cache.best ≤ Utils.unwrap_val(cache.static_length)
@@ -230,6 +240,7 @@ function InternalAPI.reinit!(
         cache.deferred_u0 = u0
         cache.deferred_p = p
     end
+    u0 = polyalg_working_u0(cache, u0)
     if retain_best && isempty(kwargs)
         # Lazy subcache reinitialization: every subcache `reinit!` evaluates the
         # residual at the new `u0` (`Utils.reinit_common!`), so eagerly
@@ -255,8 +266,9 @@ end
 # `retain_best = true` `reinit!`, at the moment ladder escalation reaches it.
 # Mirrors the kwargs of the eager loop in `reinit!` above.
 function deferred_subcache_reinit!(cache::NonlinearSolvePolyAlgorithmCache, subcache)
+    u0 = polyalg_working_u0(cache, cache.deferred_u0)
     InternalAPI.reinit!(
-        subcache; u = get_u(subcache), p = cache.deferred_p, u0 = cache.deferred_u0
+        subcache; u = get_u(subcache), p = cache.deferred_p, u0
     )
     return nothing
 end
@@ -458,12 +470,12 @@ end
     idx = findfirst(Base.Fix2(!==, nothing), caches)
     # This is an internal function so we assume that inputs are consistent and there is
     # atleast one non-`nothing` value
-    fx_idx = norm_fn(caches[idx])
+    nan_to_inf(fx) = isnan(fx) ? oftype(fx, Inf) : fx
+    fx_idx = nan_to_inf(norm_fn(caches[idx]))
     idx == length(caches) && return fx_idx, idx
     fmin = @closure xᵢ -> begin
         xᵢ === nothing && return oftype(fx_idx, Inf)
-        fx = norm_fn(xᵢ)
-        return ifelse(isnan(fx), oftype(fx, Inf), fx)
+        return nan_to_inf(norm_fn(xᵢ))
     end
     x_min, x_min_idx = findmin(fmin, caches[(idx + 1):length(caches)])
     x_min < fx_idx && return x_min, x_min_idx + idx
