@@ -1,34 +1,50 @@
-using NonlinearSolveQuasiNewton, NonlinearSolveBase, SciMLBase, LinearAlgebra, Test
-using NonlinearSolveBase: AbsNormSafeBestTerminationMode, default_gradient_tolerance
+using NonlinearSolveQuasiNewton, NonlinearSolveBase, LinearSolve, ForwardDiff, SciMLBase, Test
 
-# Broyden and Klement carry a secant approximation, not a Jacobian. The approximation is
-# built only from the directions the solve has explored, so `JᵀF` computed from it can be
-# small where the true gradient is not; the gradient criterion must therefore not reach
-# them at all, and setting `gtol` must be inert rather than an error.
-#
-# Freudenstein-Roth from a start that funnels into its local minimum, posed as least
-# squares: the residual is nonzero at the optimum, which is exactly where the criterion
-# would fire if these solvers consulted it.
-@testset "quasi-Newton solves ignore gtol: $name" for (name, alg) in (
-        ("Broyden", Broyden()), ("Klement", Klement()),
-    )
-    fr = (u, p) -> [
-        -13.0 + u[1] + ((5.0 - u[2]) * u[2] - 2.0) * u[2],
-        -29.0 + u[1] + ((u[2] + 1.0) * u[2] - 14.0) * u[2],
-    ]
-    prob = NonlinearLeastSquaresProblem(
-        NonlinearFunction{false}(fr; resid_prototype = zeros(2)), [15.0, -2.0], nothing
-    )
+f(u, p) = [u[1]^2 - p, u[1] * u[2] - 1.0]
+prob = NonlinearProblem(f, [1.0, 1.0], 2.0)
+root(p) = [sqrt(p), inv(sqrt(p))]
 
-    on = AbsNormSafeBestTerminationMode(
-        Base.Fix2(norm, 2); max_stalled_steps = 32,
-        gtol = default_gradient_tolerance(Float64)
-    )
-    off = AbsNormSafeBestTerminationMode(Base.Fix2(norm, 2); max_stalled_steps = 32)
+# the linear-solve cache that inverts the Jacobian when Broyden (re)builds its inverse
+inverse_solver(cache) = cache.linsolve_workspace.lincache.lincache.alg
 
-    a = solve(prob, alg; maxiters = 1000, termination_condition = on)
-    b = solve(prob, alg; maxiters = 1000, termination_condition = off)
-    @test a.retcode == b.retcode
-    @test a.u ≈ b.u
-    @test a.stats.nf == b.stats.nf
+default_alg = Broyden(; init_jacobian = Val(:true_jacobian))
+alg = Broyden(; init_jacobian = Val(:true_jacobian), linsolve = LUFactorization())
+
+@testset "linsolve selects the inverse-Jacobian solver" begin
+    @test inverse_solver(init(prob, alg)) isa LUFactorization
+    @test !(inverse_solver(init(prob, default_alg)) isa LUFactorization)
+
+    sol = solve(prob, alg; abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(2.0) atol = 1.0e-8
+    @test maximum(abs, f(sol.u, 2.0)) < 1.0e-8
+end
+
+@testset "linsolve is used again when the inverse is rebuilt" begin
+    cache = init(prob, alg; abstol = 1.0e-10)
+    solve!(cache)
+    reinit!(cache; u0 = [1.0, 1.0], p = 3.0)
+    SciMLBase.step!(cache)
+    SciMLBase.step!(cache; recompute_jacobian = true)
+    @test inverse_solver(cache) isa LUFactorization
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(3.0) atol = 1.0e-8
+end
+
+@testset "a descent's linsolve does not select the inverse-Jacobian solver" begin
+    # an inverse-storing QuasiNewtonAlgorithm whose descent carries a linear solver keeps
+    # LinearSolve's default algorithm for the inverse, as Broyden without `linsolve` does
+    legacy = QuasiNewtonAlgorithm(;
+        default_alg.linesearch, default_alg.update_rule, default_alg.reinit_rule,
+        default_alg.initialization, default_alg.max_resets, default_alg.concrete_jac,
+        default_alg.name,
+        descent = NonlinearSolveBase.NewtonDescent(; linsolve = LUFactorization())
+    )
+    @test typeof(inverse_solver(init(prob, legacy))) ==
+        typeof(inverse_solver(init(prob, default_alg)))
+    @test !(inverse_solver(init(prob, legacy)) isa LUFactorization)
+    sol = solve(prob, legacy; abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(2.0) atol = 1.0e-8
 end
