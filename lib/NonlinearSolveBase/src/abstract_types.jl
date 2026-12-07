@@ -60,6 +60,10 @@ module InternalAPI
     `DualAbstractNonlinearProblem` dispatch does not apply — for example duals nested
     inside a structured parameter object. Returns `nothing` to fall through to the
     standard solve path.
+
+    The ForwardDiff extension strips Duals from numbers, arrays, tuples, named tuples,
+    dictionaries and `SciMLStructures` portions. A problem with a Dual anywhere else, such
+    as a field of a user-defined struct, takes the standard path in Dual arithmetic.
     """
     forwarddiff_solve(args...; kwargs...) = nothing
 

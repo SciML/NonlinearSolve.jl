@@ -263,7 +263,7 @@ end
 
 function _dual_view(x::AbstractArray)
     concrete = isconcretetype(eltype(x))
-    concrete && SciMLBase.anyeltypedual(eltype(x)) === Any && return nothing
+    concrete && !_has_duals(eltype(x)) && return nothing
     items = vec(collect(x))
     subs = Any[_dual_view(v) for v in items]
     # A concrete Dual-carrying eltype cannot hold the rebuilt items, so narrow.
@@ -305,7 +305,7 @@ function _dual_view(x::AbstractDict)
     catch
         nothing
     end
-    assemble = if probe !== nothing && SciMLBase.anyeltypedual(probe) === Any
+    assemble = if probe !== nothing && !_has_duals(probe)
         v -> typeof(x)(zip(ks, v))
     else
         v -> Dict(zip(ks, v))
@@ -410,19 +410,39 @@ _type_has_dual(::Type{<:Dual}) = true
 _type_has_dual(::Type{T}) where {T} = any(_type_has_dual, fieldtypes(T))
 
 # An isbits value's type determines whether it holds Duals. Deciding that in a
-# generator keeps `SciMLBase.anyeltypedual`, which only folds through concrete
+# generator keeps SciMLBase's Dual search, which only folds through concrete
 # evaluation, out of GPU kernels compiled with an overlay method table.
 @generated _isbits_dual_free(x) = isbitstype(x) && !_type_has_dual(x)
 
-_has_duals(x) = !_isbits_dual_free(x) && SciMLBase.anyeltypedual(x) !== Any
+# `promote_u0` searches only the tunable portion of a SciMLStructure `p`, so the
+# 1-tuple makes it search all of `x`.
+function _has_duals(x)
+    return !_isbits_dual_free(x) && SciMLBase.promote_u0(false, (x,), nothing) isa Dual
+end
 
-# Cheap type-level gate mirroring SciMLBase's `promote_u0` detection so that the
-# flattening machinery only runs when duals are actually present.
+# Cheap gate so that the flattening machinery only runs when Duals are present.
 function _problem_has_duals(prob)
     hasproperty(prob, :p) && _has_duals(prob.p) && return true
     hasproperty(prob, :u0) && _has_duals(prob.u0) && return true
     hasproperty(prob, :tspan) && _has_duals(prob.tspan) && return true
     return false
+end
+
+_primal(x) = x
+_primal(x::Dual) = _primal(ForwardDiff.value(x))
+
+# Whether every Dual in `x`, at any nesting depth, is a leaf that can be rebuilt.
+function _can_strip(x)
+    _has_duals(x) || return true
+    view = _dual_view(x)
+    view === nothing && return false
+    return !_has_duals(view.rebuild(map(_primal, view.values)))
+end
+
+function _use_implicit_sensitivity(prob)
+    _problem_has_duals(prob) || return false
+    hasproperty(prob, :p) && !_can_strip(prob.p) && return false
+    return !hasproperty(prob, :u0) || _can_strip(prob.u0)
 end
 
 # If the flat primals are Dual-free but the rebuilt object still carries Duals,
@@ -432,8 +452,8 @@ end
 # legitimately strip one level per recursive dispatch.
 function _check_stripped(view, stripped, name)
     view === nothing && return
-    SciMLBase.anyeltypedual(view.values) === Any || return
-    SciMLBase.anyeltypedual(stripped) === Any && return
+    _has_duals(view.values) && return
+    _has_duals(stripped) || return
     throw(
         ArgumentError(
             "failed to strip ForwardDiff Duals from problem $name; the " *
@@ -505,8 +525,7 @@ function _forwarddiff_solve_impl(prob, args...; kwargs...)
     # structure cannot be rebuilt — error loudly rather than run the solve in
     # Dual arithmetic. Duals remaining after a successful strip (nested Duals)
     # are handled by recursive dispatch into the inner solve.
-    if pview === nothing && hasproperty(prob, :p) &&
-            SciMLBase.anyeltypedual(prob.p) !== Any
+    if pview === nothing && hasproperty(prob, :p) && _has_duals(prob.p)
         throw(
             ArgumentError(
                 "failed to strip ForwardDiff Duals from problem parameters; the " *
@@ -730,7 +749,7 @@ const _FD_HOOK_PROBLEMS = Union{
 function InternalAPI.forwarddiff_solve(prob::AbstractNonlinearProblem, args...; kwargs...)
     prob isa DualAbstractNonlinearProblem && return nothing
     prob isa _FD_HOOK_PROBLEMS || return nothing
-    _problem_has_duals(prob) || return nothing
+    _use_implicit_sensitivity(prob) || return nothing
     res = _forwarddiff_solve_impl(prob, args...; kwargs...)
     res === nothing && return nothing
     sol, partials, dualsrc = res
@@ -763,18 +782,8 @@ function InternalAPI.forwarddiff_init(prob::AbstractNonlinearProblem, args...; k
     prob isa Union{
         NonlinearProblem, ImmutableNonlinearProblem, NonlinearLeastSquaresProblem,
     } || return nothing
-    _problem_has_duals(prob) || return nothing
+    _use_implicit_sensitivity(prob) || return nothing
     newprob, pview = _forwarddiff_rebuild_prob(prob)
-    if pview === nothing && hasproperty(prob, :p) &&
-            SciMLBase.anyeltypedual(prob.p) !== Any
-        throw(
-            ArgumentError(
-                "failed to strip ForwardDiff Duals from problem parameters; the " *
-                    "parameter object $(typeof(prob.p)) contains Duals in a structure " *
-                    "NonlinearSolve cannot rebuild",
-            ),
-        )
-    end
     cache = init(newprob, args...; kwargs...)
     alg = length(args) > 0 ? args[1] :
         (hasproperty(cache, :alg) ? cache.alg : nothing)

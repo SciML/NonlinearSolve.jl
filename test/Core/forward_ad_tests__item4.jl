@@ -336,3 +336,44 @@ end
     @test ForwardDiff.partials(sol.u[1])[1] ≈ 1.0 atol = 1.0e-8
     @test ForwardDiff.partials(sol.u[2])[1] ≈ 2.0 atol = 1.0e-8
 end
+
+struct OpaqueParams{T}
+    a::T
+end
+
+@testset "Duals in a parameter struct that cannot be rebuilt" begin
+    nf = NonlinearFunction((u, p) -> u - p.a; jac = (u, p) -> one(u))
+    mixed = NonlinearFunction((u, p) -> u - p.a - p.s.a; jac = (u, p) -> one(u))
+    for (name, f, p_of, slope) in (
+            ("struct", nf, OpaqueParams, 1.0),
+            ("struct beside a Dual", mixed, a -> (; a, s = OpaqueParams(a)), 2.0),
+        )
+        @testset "$name" begin
+            for alg in (SimpleNewtonRaphson(), NewtonRaphson(), Broyden())
+                g = a -> solve(NonlinearProblem(f, 1.0, p_of(a)), alg).u
+                @test ForwardDiff.derivative(g, 2.0) ≈ slope
+            end
+            g = a -> solve!(init(NonlinearProblem(f, 1.0, p_of(a)), NewtonRaphson())).u
+            @test ForwardDiff.derivative(g, 2.0) ≈ slope
+        end
+    end
+end
+
+@testset "Dual-free non-numeric p ($(repr(p)))" for p in (:mode, "label", (:mode, 1.0))
+    f = (u, p) -> u .* u .- 2
+    for alg in (SimpleNewtonRaphson(), NewtonRaphson(), Broyden())
+        sol = solve(NonlinearProblem(f, [1.0], p), alg)
+        @test sol.u ≈ [sqrt(2)]
+    end
+    @test solve!(init(NonlinearProblem(f, [1.0], p), NewtonRaphson())).u ≈ [sqrt(2)]
+end
+
+@testset "Duals wrapped in Complex u0" begin
+    d = ForwardDiff.Dual{:testtag}(1.0, 0.0)
+    prob = NonlinearProblem((u, p) -> u .* u .- p, [complex(d, d)], 2.0im)
+    # ForwardDiff cannot seed a Complex state, whichever backend is the default.
+    sol = solve(prob, NewtonRaphson(; autodiff = AutoFiniteDiff()))
+    @test sol.retcode == ReturnCode.Success
+    @test ForwardDiff.value.(real.(sol.u)) ≈ [1.0]
+    @test ForwardDiff.value.(imag.(sol.u)) ≈ [1.0]
+end
