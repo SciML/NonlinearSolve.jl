@@ -13,8 +13,9 @@ run_qa(
     ei_kwargs = (;
         # Still non-public in their owning packages after the make-public round:
         #   SciMLBase: build_linear_solution, strip_solution;  Base: Cartesian
+        #   FunctionWrappers: FunctionWrapper
         all_qualified_accesses_are_public = (;
-            ignore = (:Cartesian, :build_linear_solution, :strip_solution),
+            ignore = (:Cartesian, :FunctionWrapper, :build_linear_solution, :strip_solution),
         ),
     ),
 )
