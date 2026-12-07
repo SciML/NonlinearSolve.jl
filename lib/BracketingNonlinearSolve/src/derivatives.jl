@@ -38,6 +38,7 @@ function interval_derivative(prob::IntervalNonlinearProblem, alg, x)
 end
 
 value(d::UserDerivative, x) = d.f(x)
+value(d::ADDerivative, x) = d.f(x, d.p)
 derivative(d::UserDerivative, x) = d.jac(x)
 
 function value_and_derivative(d::ADDerivative, x)
