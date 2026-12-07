@@ -12,16 +12,21 @@ sol = solve(prob, NewtonBisection())
 ```
 
 Otherwise it comes from automatic differentiation with the `autodiff` backend, for example
-`NewtonBisection(; autodiff = AutoForwardDiff())` after `using ADTypes: AutoForwardDiff` and `using ForwardDiff`, which gives `f`
-and its derivative together in one evaluation. Without `jac` and without `autodiff` it is
-an error: with automatic differentiation the method is often slower than [`ModAB`](@ref),
-see below.
+`NewtonBisection(; autodiff = AutoForwardDiff())` after `using ADTypes: AutoForwardDiff` and `using ForwardDiff`. Without `jac`
+and without `autodiff` it is an error: with automatic differentiation the method is often
+slower than [`ModAB`](@ref), see below.
 
-Each iteration evaluates `f` once and then its derivative at the same point, so the two
-can share work, for example through a cache of the last point. It takes the Newton step
-from the last point, and bisects the bracket instead when that step leaves the bracket or
-is not shorter than half the step before the previous one, as `rtsafe` of Numerical
-Recipes does. Near a root of multiplicity `m`, where Newton's method converges only
+Automatic differentiation is only applied inside the bracket, so the first step is a
+bisection. At those points, ForwardDiff gives `f` and its derivative together in one
+evaluation for ordinary scalar brackets. The ends of the bracket are evaluated with `f`
+alone, which also confirms an exact root found by automatic differentiation.
+
+With `jac`, each iteration evaluates `f` once and then its derivative at the same point,
+so the two can share work, for example through a cache of the last point.
+
+The method takes the Newton step from the last point, and bisects the bracket instead when
+that step leaves the bracket or is not shorter than half the step before the previous one,
+as `rtsafe` of Numerical Recipes does. Near a root of multiplicity `m`, where Newton's method converges only
 linearly, successive steps from the same end shrink by a ratio `ρ ≈ (m - 1)/m`; when
 `ρ > 1/2`, the step is multiplied by `m ≈ 1/(1 - ρ)` (at most 16) if that stays inside the
 bracket. Once the Newton step is within the tolerance, the next point is placed just
@@ -56,10 +61,8 @@ function SciMLBase.__solve(
     @assert !SciMLBase.isinplace(prob) "`NewtonBisection` only supports out-of-place problems."
 
     left, right = floating_bracket(prob.tspan)
-    return newton_bisection(
-        prob, alg, interval_derivative(prob, alg, left), left, right;
-        maxiters, abstol, verbose
-    )
+    fun = interval_derivative(prob, alg, newton_bisection_midpoint(left, right))
+    return newton_bisection(prob, alg, fun, left, right; maxiters, abstol, verbose)
 end
 
 function newton_bisection(prob, alg, fun, left, right; maxiters, abstol, verbose)
@@ -68,20 +71,19 @@ function newton_bisection(prob, alg, fun, left, right; maxiters, abstol, verbose
         left, abstol, promote_type(eltype(left), eltype(right))
     )
 
-    # The derivative is always evaluated right after `f`, at the same point.
-    fl, dfl = value_then_derivative(fun, left)
+    fl = value(fun, left)
     isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
     if iszero(fl)
         return build_exact_solution(prob, alg, left, fl, ReturnCode.ExactSolutionLeft)
     end
-    dfl = derivative_after(fun, left, dfl)
+    dfl = endpoint_derivative(fun, left, fl)
 
-    fr, dfr = value_then_derivative(fun, right)
+    fr = value(fun, right)
     isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
     if iszero(fr)
         return build_exact_solution(prob, alg, right, fr, ReturnCode.ExactSolutionRight)
     end
-    dfr = derivative_after(fun, right, dfr)
+    dfr = endpoint_derivative(fun, right, fr)
 
     if sign(fl) == sign(fr)
         @SciMLMessage(
@@ -142,6 +144,7 @@ function newton_bisection_steps(prob, alg, fun, left, right, fl, fr, x, fx, dfx,
         older_step, last_step = last_step, abs(t - x)
 
         ft, dft = value_then_derivative(fun, t)
+        iszero(ft) && (ft = confirm_zero(fun, t, ft))
         isnan(ft) && return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
         iszero(ft) && return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
         was_left = x == left
@@ -165,6 +168,13 @@ value_then_derivative(d::UserDerivative, x) = (value(d, x), nothing)
 value_then_derivative(d::ADDerivative, x) = value_and_derivative(d, x)
 derivative_after(d::UserDerivative, x, ::Nothing) = derivative(d, x)
 derivative_after(::ADDerivative, x, dfx) = dfx
+
+# A seeded Dual at an end of the bracket can order past it and take another branch of `f`,
+# so AD takes no slope there: a zero slope makes the first step a bisection.
+endpoint_derivative(d::UserDerivative, x, fx) = derivative(d, x)
+endpoint_derivative(::ADDerivative, x, fx) = zero(fx / oneunit(x))
+confirm_zero(::UserDerivative, x, fx) = fx
+confirm_zero(d::ADDerivative, x, fx) = value(d, x)
 
 # The bracket is within the tolerance, or its ends are adjacent floating-point numbers.
 newton_bisection_done(left, right, abstol) = nextfloat(left) == right || (right - left) / 2 < abstol

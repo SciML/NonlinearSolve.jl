@@ -53,6 +53,31 @@ solve_allocations(prob, alg) = @allocated solve(prob, alg; abstol = 0.0)
     end
 end
 
+@testset "$outside outside the bracket, tspan = $tspan, dual = $dual" for outside in (:zero, :nan, :error),
+        tspan in ((0.0, 1.0), (1.0, 0.0)), dual in (false, true)
+
+    f = function (x, p)
+        0.0 <= x <= 1.0 && return x - 0.5
+        outside === :error && throw(DomainError(x))
+        return outside === :zero ? zero(x) : oftype(x, NaN)
+    end
+    sol = solve(IntervalNonlinearProblem(f, dual ? Dual.(tspan, 0.0) : tspan), AD_ALG; abstol = 0.0)
+    u, left, right = ForwardDiff.value.((sol.u, sol.left, sol.right))
+    @test SciMLBase.successful_retcode(sol)
+    @test u == 0.5
+    @test min(left, right) <= 0.5 <= max(left, right)
+    @test sol.resid == f(u, nothing) == 0.0
+end
+
+@testset "Zero from the AD evaluation only, tspan = $tspan" for tspan in ((0.0, 1.0), (1.0, 0.0))
+    # only a Dual at 0.5 orders strictly between 0.5 and nextfloat(0.5)
+    f(x, p) = x <= 0.5 ? -one(x) : x < nextfloat(0.5) ? zero(x) : x < 0.75 ? -one(x) : one(x)
+    sol = solve(IntervalNonlinearProblem(f, tspan), AD_ALG; abstol = 0.0)
+    @test SciMLBase.successful_retcode(sol)
+    @test minmax(sol.left, sol.right) == (prevfloat(0.75), 0.75)
+    @test sol.resid == f(sol.u, nothing)
+end
+
 @testset "No jac and no available AD backend" for alg in (NewtonBisection(), NewtonBisection(; autodiff = AutoEnzyme())),
         tspan in ((1.0, 20.0), Dual.((1.0, 20.0), 0.0))
 

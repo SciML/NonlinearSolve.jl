@@ -85,19 +85,22 @@ SciMLBase.isinplace(::StrippedJacobian, args...; kwargs...) = false
 
 # Differentiating `f_stripped` itself would nest the new tag inside the Duals that `f`
 # closes over, which `ForwardDiff.value` then strips in the wrong order; so the derivative
-# is taken of `f` and stripped afterwards.
-function autodiff_jac(alg, f)
+# is taken of `f` and stripped afterwards. The ends of the bracket get a zero slope, since
+# a seeded Dual there can order past the bound.
+function autodiff_jac(alg, f, bounds)
     alg.autodiff === nothing && return nothing
     DI.check_available(alg.autodiff) || throw(
         ArgumentError("The automatic differentiation backend $(alg.autodiff) is not available. Load its package, for example `using ForwardDiff`.")
     )
-    return StrippedJacobian((t, p) -> DI.derivative(s -> f(s, p), alg.autodiff, t))
+    return StrippedJacobian() do t, p
+        t in bounds ? zero(t) : DI.derivative(s -> f(s, p), alg.autodiff, t)
+    end
 end
 
-stripped_function(alg, f) = (t, p) -> ForwardDiff.value(f(t, p))
-function stripped_function(alg::Union{NewtonBisection, ModABNewton}, f)
+stripped_function(alg, f, bounds) = (t, p) -> ForwardDiff.value(f(t, p))
+function stripped_function(alg::Union{NewtonBisection, ModABNewton}, f, bounds)
     f_stripped(t, p) = ForwardDiff.value(f(t, p))
-    jac = SciMLBase.has_jac(f) ? StrippedJacobian(f.jac) : autodiff_jac(alg, f)
+    jac = SciMLBase.has_jac(f) ? StrippedJacobian(f.jac) : autodiff_jac(alg, f, bounds)
     return IntervalNonlinearFunction{false}(f_stripped; jac)
 end
 
@@ -117,7 +120,7 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisecti
         # Strip Duals from tspan and f returns (and its derivative) for the solver
         tspan = (ForwardDiff.value(prob.tspan[1]), ForwardDiff.value(prob.tspan[2]))
         f_orig = prob.f
-        newf = stripped_function(alg, f_orig)
+        newf = stripped_function(alg, f_orig, float.(tspan))
         newprob = IntervalNonlinearProblem{false}(newf, tspan, prob.p; prob.kwargs...)
         sol = CommonSolve.solve(newprob, alg, args...; kwargs...)
 
