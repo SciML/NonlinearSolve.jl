@@ -217,6 +217,7 @@ function make_sparse end
 # `is_extension_loaded(Val(:SparseArrays))`.
 function structural_sparse end
 
+condition_number(J::Number) = cond(J)
 condition_number(J::AbstractMatrix) = cond(J)
 function condition_number(J::AbstractVector)
     if !ArrayInterface.can_setindex(J)

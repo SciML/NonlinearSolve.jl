@@ -164,6 +164,16 @@ NonlinearSolveBase.@internal_caches(
     :jac_cache, :descent_cache, :linesearch_cache, :trustregion_cache, :forcing_cache
 )
 
+function _trace_needs_jacobian(;
+        show_trace::Val = Val(false),
+        store_trace::Val = Val(false),
+        trace_level = NonlinearSolveBase.TraceMinimal(),
+        kwargs...
+    )
+    return !(show_trace isa Val{false} && store_trace isa Val{false}) &&
+        !(trace_level.trace_mode isa Val{:minimal})
+end
+
 function SciMLBase.__init(
         prob::AbstractNonlinearProblem, alg::GeneralizedFirstOrderAlgorithm, args...;
         stats = NLStats(0, 0, 0, 0, 0), alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = false), maxiters = 1000,
@@ -335,8 +345,18 @@ function SciMLBase.__init(
             resolve_jacobian_reuse(alg.jacobian_reuse, u), J, fu, internalnorm
         )
 
+        J_trace = if _trace_needs_jacobian(; kwargs...) &&
+                !(J isa SciMLOperators.AbstractSciMLOperator) &&
+                (
+                difference_cache !== nothing || u isa Number ||
+                    SciMLBase.has_jac(_ad_prob.f) || _ad_prob.f.jac_prototype !== nothing
+            )
+            jac_cache(u)
+        else
+            J
+        end
         trace = NonlinearSolveBase.init_nonlinearsolve_trace(
-            prob, alg, u, fu, J, du; kwargs...
+            prob, alg, u, fu, J_trace, du; kwargs...
         )
 
         cache = GeneralizedFirstOrderAlgorithmCache(
@@ -552,7 +572,9 @@ function InternalAPI.step!(
         cache.make_new_jacobian = jacobian_is_stale(cache.jacobian_reuse_cache)
     end
 
-    update_trace!(cache, α)
+    update_trace!(
+        cache.trace, cache.nsteps + 1, cache.u, cache.fu, J, SciMLBase.get_du(cache), α
+    )
     @bb copyto!(cache.u_cache, cache.u)
 
     NonlinearSolveBase.callback_into_cache!(cache)

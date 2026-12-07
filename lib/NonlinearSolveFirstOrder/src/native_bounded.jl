@@ -138,7 +138,7 @@ function SciMLBase.__init(
         nothing
     end
     du = zero(u)
-    trace = NonlinearSolveBase.init_nonlinearsolve_trace(prob, alg, u, fu, nothing, du; kwargs...)
+    trace = NonlinearSolveBase.init_nonlinearsolve_trace(prob, alg, u, fu, J, du; kwargs...)
     cache = NativeBoundedCache(
         fu, u, copy(u), du, prob.p, prob, alg, lb, ub, jac_cache, linear_cache, linesearch_cache,
         T(alg.initial_trust_radius), T(_box_initial_damping(alg)),
@@ -249,7 +249,9 @@ function InternalAPI.step!(cache::NativeBoundedCache; kwargs...)
         return nothing
     end
     accepted = _native_bounded_step!(cache.alg.method, cache, J, x, f, g)
-    update_trace!(cache, accepted)
+    update_trace!(
+        cache.trace, cache.nsteps + 1, cache.u, cache.fu, J, SciMLBase.get_du(cache), accepted
+    )
     return nothing
 end
 
