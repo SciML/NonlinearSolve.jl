@@ -95,7 +95,7 @@ function construct_linear_solver(
         # An owned materialization protects operator storage from factorizations and keeps
         # large operator closures out of the default solver's cache type. Explicit
         # matrix-free solvers retain the operator and its coefficient updates.
-        A = if (linsolve === nothing || needs_concrete_A(linsolve))
+        A = if (linsolve === nothing || needs_concrete_A(linsolve)) && has_concretization(A)
             copy(convert(AbstractMatrix, A))
         else
             A
