@@ -48,14 +48,14 @@ run_qa(
         #     isdualtype, set_mooncakeoriginator_if_mooncake, specialization
         #   ForwardDiff: Dual, Partials, Tag, can_dual, derivative, gradient, jacobian,
         #     partials, pickchunksize, value
+        #   ForwardDiff.Chunk is documented and computes the configured default batch width.
         #   Base: add_sum;  Core(.Compiler): Compiler, return_type;  LinearAlgebra: inv!
         #   FunctionWrappers: FunctionWrapper
         #   NonlinearSolveBase(.Utils/.InternalAPI): additional_incompatible_backend_check,
         #     condition_number, get_raw_f, get_u, linsolve_workspace,
         #     is_extension_loaded, make_sparse, maybe_symmetric, init_similar_array!!,
         #     implicit_sensitivity_solve, nlls_generate_vjp_function, nodual_value,
-        #     nonlinearsolve_∂f_∂p, nonlinearsolve_∂f_∂u, normal_form_jacobian!!,
-        #     normal_form_workspace, reinit!, restructure,
+        #     nonlinearsolve_∂f_∂p, nonlinearsolve_∂f_∂u, reinit!, restructure,
         #     safe_reshape, safe_similar, sparse_or_structured_prototype, structural_sparse,
         #   SciMLBase: anyeltypedual
         all_qualified_accesses_are_public = (;
@@ -64,13 +64,13 @@ run_qa(
                 :NonConcreteEltypeError, :NonNumberEltypeError, :OverrideInitData, :Void,
                 :get_root_indp, :has_colorvec, :isdualtype,
                 :set_mooncakeoriginator_if_mooncake, :specialization,
-                :Dual, :Partials, :Tag, :can_dual, :derivative, :gradient, :jacobian,
+                :Chunk, :Dual, :Partials, :Tag, :can_dual, :derivative, :gradient, :jacobian,
                 :partials, :pickchunksize, :value, :add_sum, :Compiler, :return_type, :inv!,
                 :FunctionWrapper, :additional_incompatible_backend_check, :condition_number,
                 :get_raw_f, :get_u, :linsolve_workspace, :is_extension_loaded,
                 :make_sparse, :init_similar_array!!,
                 :maybe_symmetric, :implicit_sensitivity_solve, :nlls_generate_vjp_function,
-                :nodual_value, :normal_form_jacobian!!, :normal_form_workspace,
+                :nodual_value,
                 Symbol("nonlinearsolve_∂f_∂p"), Symbol("nonlinearsolve_∂f_∂u"),
                 :reinit!, :restructure, :safe_reshape, :safe_similar,
                 :sparse_or_structured_prototype, :structural_sparse,
@@ -86,8 +86,8 @@ run_qa(
         #   ForwardDiff: Dual, pickchunksize;  SparseArrays: AbstractSparseMatrixCSC
         #   StaticArraysCore: StaticArray
         #   NonlinearSolveBase (own internal): NonlinearSolveForwardDiffCache,
-        #     NonlinearSolveTag, Utils, is_fw_wrapped, standardize_forwarddiff_tag,
-        #     wrapfun_iip
+        #     NonlinearSolveTag, Utils, is_fw_wrapped, jacobian_batch_width, prepare_forwarddiff_batch,
+        #     standardize_forwarddiff_tag, wrapfun_iip
         all_explicit_imports_are_public = (;
             ignore = (
                 :ImmutableNonlinearProblem, :KeywordArgError,
@@ -97,7 +97,7 @@ run_qa(
                 :promote_u0, :wrap_sol, :Dual, :pickchunksize,
                 :AbstractSparseMatrixCSC, :StaticArray, :NonlinearSolveForwardDiffCache,
                 :NonlinearSolveTag, :Utils, :is_fw_wrapped, :standardize_forwarddiff_tag,
-                :wrapfun_iip,
+                :jacobian_batch_width, :prepare_forwarddiff_batch, :wrapfun_iip,
             ),
         ),
     ),

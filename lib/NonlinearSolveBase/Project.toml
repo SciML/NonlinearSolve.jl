@@ -1,6 +1,6 @@
 name = "NonlinearSolveBase"
 uuid = "be0214bd-f91f-a760-ac4e-3421ce2b2da0"
-version = "2.56.0"
+version = "2.58.0"
 authors = ["Avik Pal <avikpal@mit.edu> and contributors"]
 
 [deps]
@@ -74,7 +74,7 @@ ChainRulesCore = "1"
 CommonSolve = "0.2.4"
 Compat = "4.15"
 ConcreteStructs = "0.2.3"
-DifferentiationInterface = "0.7.3"
+DifferentiationInterface = "0.7.4"
 EnumX = "1"
 Enzyme = "0.13.90"
 EnzymeCore = "0.8.16"
@@ -83,6 +83,7 @@ ForwardDiff = "1"
 FunctionWrappers = "1.1.2"
 FunctionWrappersWrappers = "1.9.3"
 InteractiveUtils = "<0.0.1, 1"
+JLArrays = "0.3"
 LineSearch = "0.1.4"
 LinearAlgebra = "1.10"
 LinearSolve = "5.4"
@@ -123,12 +124,14 @@ ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+JLArrays = "27aeb0d3-9eb9-45fb-866b-73c2ecf80fcb"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 SciMLStructures = "53ae85a6-f571-4167-b2af-e1d143709226"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
+SparseMatrixColorings = "0a514795-09f3-496d-8182-132a7b665d35"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 SafeTestsets = "1bc83da4-3b8d-516f-aca4-4fe02f6d838f"
 SciMLTesting = "09d9d899-5365-40a9-917a-5f67fddea283"
 [targets]
-test = ["BandedMatrices", "LinearSolve", "StaticArrays", "ChainRulesCore", "Enzyme", "ForwardDiff", "InteractiveUtils", "LinearAlgebra", "SciMLStructures", "SparseArrays", "Test", "SafeTestsets", "SciMLTesting"]
+test = ["BandedMatrices", "LinearSolve", "StaticArrays", "ChainRulesCore", "Enzyme", "ForwardDiff", "InteractiveUtils", "JLArrays", "LinearAlgebra", "SciMLStructures", "SparseArrays", "SparseMatrixColorings", "Test", "SafeTestsets", "SciMLTesting"]
