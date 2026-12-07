@@ -450,6 +450,8 @@ function _at_least_single(J::AbstractMatrix)
 end
 _at_least_single(J) = J
 
+_scalar_indexable(x) = Utils.fast_scalar_indexing(x) ? x : Array(x)
+
 function _gradient_stationarity_measure(J::Number, f̂, f̂_norm)
     iszero(J) && return nothing
     return abs(J' * f̂) / (abs(J) * f̂_norm)
@@ -458,7 +460,7 @@ end
 function _gradient_stationarity_measure(J::AbstractMatrix, f̂, f̂_norm)
     f̂_vec = Utils.safe_vec(f̂)
     size(J, 1) == length(f̂_vec) || return nothing
-    g = J' * f̂_vec
+    g = _scalar_indexable(J' * f̂_vec)
     measure = zero(f̂_norm)
     any_nonzero_column = false
     for (j, gⱼ) in zip(axes(J, 2), g)

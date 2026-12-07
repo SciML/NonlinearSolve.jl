@@ -99,6 +99,26 @@ end
     @test Array(sol.u) ≈ [0.5, 0.5]
 end
 
+line_residual(u, p) = p.A * u .- p.b
+@testset "Nonzero-residual least squares, $(name)" for (name, alg) in (
+        "GaussNewton" => GaussNewton(),
+        "LevenbergMarquardt" => LevenbergMarquardt(),
+        "TrustRegion" => TrustRegion(),
+    )
+    A = JLArray([ones(5) 0.0:4.0])
+    b = JLArray([1.0, 3.0, 2.0, 5.0, 4.0])
+    cache = init(NonlinearLeastSquaresProblem(line_residual, JLArray(zeros(2)), (; A, b)), alg)
+    sol = solve!(cache)
+    @test sol.retcode == ReturnCode.Success
+    @test sol.u isa JLArray
+    @test Array(sol.u) ≈ [1.4, 0.8]
+
+    reinit!(cache, JLArray(zeros(2)); p = (; A, b = 2 .* b))
+    sol = solve!(cache)
+    @test sol.retcode == ReturnCode.Success
+    @test Array(sol.u) ≈ [2.8, 1.6]
+end
+
 using PolyesterForwardDiff: PolyesterForwardDiff
 
 @testset "$(nameof(f)), NewtonRaphson, PolyesterForwardDiff" for f in (quadratic, quadratic!)
