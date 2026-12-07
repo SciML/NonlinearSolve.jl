@@ -106,7 +106,7 @@ end
     @test_throws ArgumentError solve(IntervalNonlinearProblem((x, p) -> x^2 - 2, bounds), alg)
 end
 
-@testset "NewtonBisection precision and iteration limits" begin
+@testset "Safeguarded Newton precision and iteration limits" begin
     @testset "Promoted residual, sign=$sgn, reverse=$rev, mode=$mode" for
         sgn in (-1, 1), rev in (false, true), mode in (:jac, :ad)
         bounds = sgn > 0 ? (1.0f0, 2.0f0) : (-2.0f0, -1.0f0)
@@ -135,8 +135,8 @@ end
         @test sol.u ≈ sgn * sqrt(1 + 2.0e-8) atol = 2eps(Float64) rtol = 0
     end
 
-    @testset "Final step, reverse=$rev, tolerance=$abstol" for
-        rev in (false, true), abstol in (0.3, 0.0)
+    @testset "Final step, $alg, reverse=$rev, tolerance=$abstol" for
+        alg in (NewtonBisection(), ModABNewton()), rev in (false, true), abstol in (0.3, 0.0)
         bounds = abstol > 0 ? (0.0, 1.0) : (1.0, nextfloat(1.0, 2))
         midpoint = sum(bounds) / 2
         calls = Ref(0)
@@ -145,11 +145,24 @@ end
         prob = IntervalNonlinearProblem(
             IntervalNonlinearFunction(f; jac = df), rev ? reverse(bounds) : bounds
         )
-        sol = solve(prob, NewtonBisection(); maxiters = 1, abstol)
+        sol = solve(prob, alg; maxiters = 1, abstol)
         @test sol.retcode == (abstol > 0 ? ReturnCode.Success : ReturnCode.FloatingPointLimit)
-        @test calls[] == 2
+        @test calls[] == (alg isa NewtonBisection ? 2 : 0)
         @test minmax(sol.left, sol.right) == (midpoint, last(bounds))
-        sol = solve(prob, NewtonBisection(); maxiters = 0, abstol)
+        sol = solve(prob, alg; maxiters = 0, abstol)
         @test sol.retcode == ReturnCode.MaxIters
+    end
+
+    @testset "ModABNewton linear last step, reverse=$rev, tolerance=$abstol" for
+        rev in (false, true), abstol in (0.3, 0.1)
+        calls = Ref(0)
+        df(x, p) = (calls[] += 1; 1.0)
+        prob = IntervalNonlinearProblem(
+            IntervalNonlinearFunction((x, p) -> x - 0.8; jac = df), rev ? (1.0, 0.0) : (0.0, 1.0)
+        )
+        sol = solve(prob, ModABNewton(); maxiters = 1, abstol)
+        @test sol.retcode == (abstol > 0.25 ? ReturnCode.Success : ReturnCode.MaxIters)
+        @test calls[] == 0
+        @test minmax(sol.left, sol.right) == (0.5, 1.0)
     end
 end

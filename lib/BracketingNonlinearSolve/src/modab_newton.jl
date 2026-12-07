@@ -8,6 +8,7 @@ test, then switches to Newton's method safeguarded by bisection. The derivative 
 of the `IntervalNonlinearFunction` when it has one, otherwise it comes from automatic
 differentiation with the `autodiff` backend, for example `AutoForwardDiff()` after
 `using ADTypes: AutoForwardDiff` and `using ForwardDiff`. Without either it is an error.
+As in `NewtonBisection`, automatic differentiation is only applied inside the bracket.
 
 Delaying Newton steps can reduce derivative evaluations compared with `NewtonBisection`.
 The evaluation counts depend on the function and initial bracket.
@@ -27,7 +28,8 @@ function SciMLBase.__solve(
     @assert !SciMLBase.isinplace(prob) "`ModABNewton` only supports out-of-place problems."
 
     left, right = floating_bracket(prob.tspan)
-    fun = interval_derivative(prob, alg, left)
+    bounds = (left, right)
+    fun = interval_derivative(prob, alg, newton_bisection_midpoint(left, right))
     fl, fr = value(fun, left), value(fun, right)
     isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
     isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
@@ -53,11 +55,14 @@ function SciMLBase.__solve(
         return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
     end
 
-    for i in 1:maxiters
+    for iter in 0:maxiters
         if newton_bisection_done(left, right, abstol)
             retcode = nextfloat(left) == right ? ReturnCode.FloatingPointLimit : ReturnCode.Success
             return newton_bisection_solution(prob, alg, left, right, fl, fr, retcode)
         end
+
+        iter == maxiters && break
+
         mid = newton_bisection_midpoint(left, right)
         fm = value(fun, mid)
         isnan(fm) && return build_bracketing_solution(prob, alg, mid, fm, left, right, ReturnCode.Failure)
@@ -71,15 +76,16 @@ function SciMLBase.__solve(
         else
             right, fr = mid, fm
         end
-        if linear && !newton_bisection_done(left, right, abstol)
+        remaining = maxiters - iter - 1
+        if linear && remaining > 0 && !newton_bisection_done(left, right, abstol)
             x, fx = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
             # A user Jacobian may reuse work from the preceding residual evaluation.
             if fun isa UserDerivative && x != mid
                 value(fun, x)
             end
+            dfx = x in bounds ? endpoint_derivative(fun, x, fx) : derivative(fun, x)
             return newton_bisection_steps(
-                prob, alg, fun, left, right, fl, fr, x, fx, derivative(fun, x), abstol,
-                maxiters - i
+                prob, alg, fun, left, right, fl, fr, x, fx, dfx, abstol, remaining
             )
         end
     end

@@ -71,18 +71,31 @@ solve_allocations(prob, alg) = @allocated solve(prob, alg; abstol = 0.0)
     end
 end
 
-@testset "ModABNewton evaluates the derivative less often than NewtonBisection" for (f, df, tspan) in (
-        (u -> u^2 - 2, u -> 2u, (1.0, 20.0)),
-        (u -> exp(u) - 10, u -> exp(u), (0.0, 5.0)),
-        (u -> atan(u) - 1, u -> 1 / (1 + u^2), (-10.0, 20.0)),
+@testset "ModABNewton evaluates the derivative less often than NewtonBisection" for (f, df, tspan, root) in (
+        (u -> u^2 - 2, u -> 2u, (1.0, 20.0), sqrt(2)),
+        (u -> exp(u) - 10, u -> exp(u), (0.0, 5.0), log(10)),
+        (u -> atan(u) - 1, u -> 1 / (1 + u^2), (-10.0, 20.0), tan(1)),
     )
     function jac_calls(alg)
         calls = Ref(0)
         fun = IntervalNonlinearFunction((u, p) -> f(u); jac = (u, p) -> (calls[] += 1; df(u)))
-        solve(IntervalNonlinearProblem(fun, tspan), alg; abstol = 0.0)
+        sol = solve(IntervalNonlinearProblem(fun, tspan), alg; abstol = 0.0)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ root
         return calls[]
     end
     @test jac_calls(ModABNewton()) < jac_calls(NewtonBisection())
+end
+
+# after one bisection the end with the smaller residual is an end of the initial bracket
+@testset "AD only inside the bracket, root = $root, tspan = $tspan, dual = $dual" for root in (0.2, 0.8),
+        tspan in ((0.0, 1.0), (1.0, 0.0)), dual in (false, true)
+
+    f(x, p) = 0.0 <= x <= 1.0 ? x - root : throw(DomainError(x))
+    prob = IntervalNonlinearProblem(f, dual ? Dual.(tspan, 0.0) : tspan)
+    sol = solve(prob, modab_newton(:ad); abstol = 0.0)
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(sol.u) ≈ root
 end
 
 @testset "No jac and no available AD backend" for alg in (ModABNewton(), ModABNewton(; autodiff = AutoEnzyme()))

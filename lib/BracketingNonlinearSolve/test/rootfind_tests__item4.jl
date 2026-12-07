@@ -1,5 +1,6 @@
 using BracketingNonlinearSolve
 
+using ADTypes: AutoForwardDiff
 using ForwardDiff: ForwardDiff, Dual, Partials, Tag, partials
 
 # Mixed case: tspan has Duals AND f's closure captures Dual-valued state.
@@ -48,4 +49,30 @@ struct TestPureTag end
     @test partials(sol.u, 1) == 0.0
     @test partials(sol.left, 1) == 0.0
     @test partials(sol.right, 1) == 0.0
+end
+
+struct TestBoundedTag end
+@testset "mixed: residual only defined on the bracket, $alg" for alg in (
+        Alefeld(), Bisection(), Brent(), Falsi(), ITP(), Ridder(), ModAB(), nothing,
+        NewtonBisection(), NewtonBisection(; autodiff = AutoForwardDiff()),
+        ModABNewton(), ModABNewton(; autodiff = AutoForwardDiff()),
+    )
+    @testset "tspan = $tspan, root = $root" for (tspan, root) in (
+            ((1.0, 1.0000000001), 1.00000000005), ((1.0000000001, 1.0), 1.00000000005),
+            ((1.0, 1.0000000001), 1.0), ((1.0, 1.0000000001), 1.0000000001),
+            ((1.0, 0.0), 1.0e-10),
+        )
+        TTag = typeof(Tag(TestBoundedTag(), Float64))
+        θ = Dual{TTag}(root, Partials((1.0,)))
+        lo, hi = minmax(tspan...)
+        f(t, _) = lo <= ForwardDiff.value(t) <= hi ? t - θ : throw(DomainError(ForwardDiff.value(t)))
+        # only `NewtonBisection()` and `ModABNewton()` without `autodiff` need the `jac`
+        needs_jac = alg isa Union{NewtonBisection, ModABNewton} && alg.autodiff === nothing
+        fun = needs_jac ? IntervalNonlinearFunction{false}(f; jac = (t, _) -> one(t)) :
+            IntervalNonlinearFunction{false}(f)
+        bounds = (Dual{TTag}(tspan[1], 0.0), Dual{TTag}(tspan[2], 0.0))
+        sol = solve(IntervalNonlinearProblem{false}(fun, bounds), alg; abstol = 0.0)
+        @test ForwardDiff.value(sol.u) ≈ root
+        @test partials(sol.u, 1) ≈ 1 rtol = 1.0e-6
+    end
 end
