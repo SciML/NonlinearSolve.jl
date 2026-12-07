@@ -6,6 +6,11 @@ A general way to define PolyAlgorithms for `NonlinearProblem` and
 tried in order until one succeeds. If none succeed, then the algorithm with the lowest
 residual is returned.
 
+If every stage natively supports box bounds, the polyalgorithm preserves the original
+bounded coordinates and projects an infeasible initial guess onto the box without
+mutating the supplied state. Otherwise, bound handling uses the variable transformation shared
+by algorithms without native bound support.
+
 ### Arguments
 
   - `algs`: a tuple of algorithms to try in-order! (If this is not a Tuple, then the
@@ -60,7 +65,8 @@ residual cost from one evaluation per subalgorithm to one per subalgorithm actua
 attempted (usually just the retained one). A consequence is that the shared `stats`
 of a solution produced after mid-solve escalation only reflect the subalgorithms run
 since the last deferred reinitialization, i.e. effectively the winning subalgorithm's
-own effort.
+own effort. Updating solver options in the same `reinit!` eagerly updates every
+subcache so that later escalation observes the new values.
 """
 @concrete struct NonlinearSolvePolyAlgorithm <: AbstractNonlinearSolveAlgorithm
     static_length <: Val
@@ -73,6 +79,16 @@ function NonlinearSolvePolyAlgorithm(algs; start_index::Int = 1, store_original 
     @assert 0 < start_index ≤ length(algs)
     algs = Tuple(algs)
     return NonlinearSolvePolyAlgorithm(Val(length(algs)), algs, start_index, store_original)
+end
+
+function supports_postcondition(alg::NonlinearSolvePolyAlgorithm)
+    return all(supports_postcondition, alg.algs)
+end
+
+SciMLBase.allowsbounds(alg::NonlinearSolvePolyAlgorithm) = all(SciMLBase.allowsbounds, alg.algs)
+
+function prepare_default_bounds(prob, alg::NonlinearSolvePolyAlgorithm)
+    return SciMLBase.allowsbounds(alg) ? prepare_default_bounds(prob, nothing) : prob
 end
 
 @concrete mutable struct NonlinearSolvePolyAlgorithmCache <: AbstractNonlinearSolveCache
@@ -118,6 +134,17 @@ end
     verbose
 end
 
+# A polyalgorithm holds no termination cache of its own; the subsolver it is currently
+# running owns one. Forwarding lets `solve_cache!`, `get_abstol` and `get_reltol` work on a
+# polyalgorithm cache instead of throwing `has no field termination_cache`.
+function get_termination_cache(cache::NonlinearSolvePolyAlgorithmCache)
+    return get_termination_cache(cache.caches[cache.current])
+end
+
+function get_trace(cache::NonlinearSolvePolyAlgorithmCache)
+    return get_trace(cache.caches[cache.current])
+end
+
 function update_initial_values!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
     foreach(cache.caches) do subcache
         update_initial_values!(subcache, u0, p)
@@ -131,6 +158,12 @@ function NonlinearSolveBase.get_abstol(cache::NonlinearSolvePolyAlgorithmCache)
 end
 function NonlinearSolveBase.get_reltol(cache::NonlinearSolvePolyAlgorithmCache)
     return NonlinearSolveBase.get_reltol(cache.caches[cache.current])
+end
+function NonlinearSolveBase.get_u(cache::NonlinearSolvePolyAlgorithmCache)
+    return NonlinearSolveBase.get_u(cache.caches[cache.current])
+end
+function NonlinearSolveBase.get_fu(cache::NonlinearSolvePolyAlgorithmCache)
+    return NonlinearSolveBase.get_fu(cache.caches[cache.current])
 end
 
 function SII.symbolic_container(cache::NonlinearSolvePolyAlgorithmCache)
@@ -157,11 +190,17 @@ function Base.show(io::IO, ::MIME"text/plain", cache::NonlinearSolvePolyAlgorith
     return NonlinearSolveBase.show_nonlinearsolve_cache(io, cache.caches[cache.current], 4)
 end
 
-function SciMLBase.reinit!(cache::NonlinearSolvePolyAlgorithmCache; kwargs...)
-    return InternalAPI.reinit!(cache; kwargs...)
+function SciMLBase.reinit!(
+        cache::NonlinearSolvePolyAlgorithmCache; p = cache.prob.p, kwargs...
+    )
+    p = _prepare_reinit_parameters(p, cache.prob.p)
+    return InternalAPI.reinit!(cache; p, kwargs...)
 end
-function SciMLBase.reinit!(cache::NonlinearSolvePolyAlgorithmCache, u0; kwargs...)
-    return InternalAPI.reinit!(cache; u0, kwargs...)
+function SciMLBase.reinit!(
+        cache::NonlinearSolvePolyAlgorithmCache, u0; p = cache.prob.p, kwargs...
+    )
+    p = _prepare_reinit_parameters(p, cache.prob.p)
+    return InternalAPI.reinit!(cache; u0, p, kwargs...)
 end
 # Every RETAIN_REPROBE_INTERVAL-th retained `reinit!` whose retained subalgorithm sits
 # above `start_index` starts one solve from `start_index` again instead. Without this,
@@ -175,8 +214,10 @@ const RETAIN_REPROBE_INTERVAL = 8
 
 function InternalAPI.reinit!(
         cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.prob.p, u0 = cache.u0,
-        retain_best::Bool = false
+        retain_best::Bool = false, kwargs...
     )
+    # `solve!` seeds every attempt from `cache.u0` when aliasing
+    cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, u0)
     cache.retain_best = retain_best
     cache.retain_count = retain_best ? cache.retain_count + 1 : 0
     retained = retain_best && 1 ≤ cache.best ≤ Utils.unwrap_val(cache.static_length)
@@ -186,23 +227,27 @@ function InternalAPI.reinit!(
     cache.start_current = cache.current
     cache.wrapped = false
     if retain_best
+        cache.deferred_u0 = u0
+        cache.deferred_p = p
+    end
+    if retain_best && isempty(kwargs)
         # Lazy subcache reinitialization: every subcache `reinit!` evaluates the
         # residual at the new `u0` (`Utils.reinit_common!`), so eagerly
         # reinitializing all N subcaches costs N residual calls per warm-started
         # solve even though a retained solve usually runs only the starting
         # subalgorithm. Reinitialize just that one here and defer the rest to the
         # moment escalation actually reaches them (`deferred_subcache_reinit!`).
-        cache.deferred_u0 = u0
-        cache.deferred_p = p
         subcache = cache.caches[cache.current]
-        InternalAPI.reinit!(subcache, args...; u = get_u(subcache), p, u0)
+        InternalAPI.reinit!(subcache, args...; u = get_u(subcache), p, u0, kwargs...)
     else
         foreach(cache.caches) do cache
-            InternalAPI.reinit!(cache, args...; u = get_u(cache), p, u0)
+            InternalAPI.reinit!(cache, args...; u = get_u(cache), p, u0, kwargs...)
         end
     end
     InternalAPI.reinit!(cache.stats)
     cache.nsteps = 0
+    cache.force_stop = false
+    cache.retcode = ReturnCode.Default
     return cache.total_time = 0.0
 end
 
@@ -224,6 +269,10 @@ end
 reinit_retaining!(cache, u0) = SciMLBase.reinit!(cache, u0)
 function reinit_retaining!(cache::NonlinearSolvePolyAlgorithmCache, u0)
     return SciMLBase.reinit!(cache, u0; retain_best = true)
+end
+reinit_retaining!(cache, u0, p) = SciMLBase.reinit!(cache, u0; p)
+function reinit_retaining!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
+    return SciMLBase.reinit!(cache, u0; p, retain_best = true)
 end
 
 function SciMLBase.__init(
@@ -252,6 +301,13 @@ function SciMLBase.__init(
         verbose = NonlinearVerbosity(verbose)
     end
 
+    # Native child caches evaluate the residual and validate bounds during construction.
+    initialize_before_cache = has_box_bounds(prob) && SciMLBase.allowsbounds(alg)
+    success = true
+    if initialize_before_cache
+        prob, success = run_initialization!(prob, initializealg, prob)
+    end
+
     u0 = prob.u0
     u0_aliased = alias_u0 ? copy(u0) : u0
     alias_u0 && (prob = SciMLBase.remake(prob; u0 = u0_aliased))
@@ -274,7 +330,11 @@ function SciMLBase.__init(
         ReturnCode.Default, false, maxiters, internalnorm,
         u0, u0_aliased, alias_u0, initializealg, verbose
     )
-    run_initialization!(cache)
+    if initialize_before_cache
+        success || (cache.retcode = ReturnCode.InitialFailure)
+    else
+        run_initialization!(cache)
+    end
     return cache
 end
 

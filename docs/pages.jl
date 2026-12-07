@@ -5,6 +5,7 @@ pages = [
     "Getting Started with Nonlinear Rootfinding in Julia" => "tutorials/getting_started.md",
     "Tutorials" => Any[
         "tutorials/bound_constraints.md",
+        "tutorials/nonlinear_preconditioning.md",
         "tutorials/code_optimization.md",
         "tutorials/large_systems.md",
         "tutorials/modelingtoolkit.md",
@@ -31,6 +32,7 @@ pages = [
         "solvers/bracketing_solvers.md",
         "solvers/steady_state_solvers.md",
         "solvers/nonlinear_least_squares_solvers.md",
+        "solvers/bounded_solvers.md",
         "solvers/fixed_point_solvers.md",
     ],
     "Native Functionalities" => Any[
@@ -61,6 +63,7 @@ pages = [
     ],
     "Development Documentation" => [
         "devdocs/internal_interfaces.md",
+        "devdocs/termination_cache.md",
         "devdocs/linear_solve.md",
         "devdocs/jacobian.md",
         "devdocs/operators.md",

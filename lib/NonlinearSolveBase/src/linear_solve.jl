@@ -86,6 +86,7 @@ function construct_linear_solver(
 
     u_fixed = fix_incompatible_linsolve_arguments(A, b, u)
     @bb u_cache = copy(u_fixed)
+    local linprob::LinearProblem
     if alias !== nothing
         # caller-forced aliasing: the caller owns A/b outright (e.g. the inverse-Jacobian
         # workspace), so no defensive copy of A is made
@@ -94,7 +95,7 @@ function construct_linear_solver(
         # An owned materialization protects operator storage from factorizations and keeps
         # large operator closures out of the default solver's cache type. Explicit
         # matrix-free solvers retain the operator and its coefficient updates.
-        A = if linsolve === nothing || needs_concrete_A(linsolve)
+        A = if (linsolve === nothing || needs_concrete_A(linsolve))
             copy(convert(AbstractMatrix, A))
         else
             A

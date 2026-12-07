@@ -9,8 +9,11 @@ diagnostic messages, warnings, and errors during nonlinear system solution.
 ## Error Control Group
 - `non_enclosing_interval`: Messages when interval doesn't enclose root (bracketing methods)
 - `alias_u0_immutable`: Messages when aliasing u0 with immutable array
-- `linsolve_failed_noncurrent`: Messages when linear solve fails on non-current iteration
+- `linsolve_failed_noncurrent`: Messages when a linear solve or line search retries with
+  non-current Jacobian information
 - `termination_condition`: Messages about termination conditions
+- `unsupported_postcondition`: Messages when a `postcondition` corrector is supplied to a
+  solver that cannot apply it (the corrector is then ignored)
 
 ## Numerical Group
 - `threshold_state`: Messages about threshold state in low-rank methods
@@ -33,7 +36,7 @@ Create a `NonlinearVerbosity` using a preset configuration:
 - `SciMLLogging.Detailed()`: Comprehensive debugging information
 - `SciMLLogging.All()`: Maximum verbosity
 
-    NonlinearVerbosity(; error_control=nothing, numerical=nothing, sensitivity=nothing, linear_verbosity=nothing, kwargs...)
+    NonlinearVerbosity(; error_control = nothing, numerical = nothing, sensitivity = nothing, linear_verbosity = nothing, kwargs...)
 
 Create a `NonlinearVerbosity` with group-level or individual field control.
 
@@ -69,7 +72,7 @@ NonlinearVerbosity
     toggles = (
         :non_enclosing_interval, :alias_u0_immutable,
         :linsolve_failed_noncurrent, :termination_condition, :threshold_state, :forcing,
-        :sensitivity_vjp_choice,
+        :sensitivity_vjp_choice, :unsupported_postcondition,
     )
 
     presets = (
@@ -82,6 +85,7 @@ NonlinearVerbosity
             threshold_state = Silent(),
             forcing = Silent(),
             sensitivity_vjp_choice = Silent(),
+            unsupported_postcondition = Silent(),
         ),
         Minimal = (
             linear_verbosity = None(),
@@ -92,6 +96,7 @@ NonlinearVerbosity
             threshold_state = Silent(),
             forcing = Silent(),
             sensitivity_vjp_choice = Silent(),
+            unsupported_postcondition = ErrorLevel(),
         ),
         Standard = (
             linear_verbosity = None(),
@@ -102,6 +107,7 @@ NonlinearVerbosity
             threshold_state = WarnLevel(),
             forcing = InfoLevel(),
             sensitivity_vjp_choice = WarnLevel(),
+            unsupported_postcondition = ErrorLevel(),
         ),
         Detailed = (
             linear_verbosity = Detailed(),
@@ -112,6 +118,7 @@ NonlinearVerbosity
             threshold_state = WarnLevel(),
             forcing = InfoLevel(),
             sensitivity_vjp_choice = WarnLevel(),
+            unsupported_postcondition = ErrorLevel(),
         ),
         All = (
             linear_verbosity = Detailed(),
@@ -122,6 +129,7 @@ NonlinearVerbosity
             threshold_state = InfoLevel(),
             forcing = InfoLevel(),
             sensitivity_vjp_choice = WarnLevel(),
+            unsupported_postcondition = ErrorLevel(),
         ),
     )
 

@@ -1,10 +1,17 @@
 using SciMLTesting, NonlinearSolveSciPy, Test
 using JET
 
+
+const SCIPY_EXTERNAL_REEXPORTS = union(
+    public_api_names(NonlinearSolveSciPy.SciMLBase),
+    public_api_names(NonlinearSolveSciPy.NonlinearSolveBase),
+    (:SciMLBase, :NonlinearSolveBase),
+)
+
 run_qa(
     NonlinearSolveSciPy;
     explicit_imports = true,
-    jet_kwargs = (; target_defined_modules = true),
+    reexports_allow = SCIPY_EXTERNAL_REEXPORTS,
     # persistent_tasks: intermittently errors on Julia >=1.11 because the registered
     # NonlinearSolveBase ships a leaked `[sources]` (SciMLJacobianOperators =
     # {path = "../SciMLJacobianOperators"}) that Pkg >=1.11 honors during Aqua's

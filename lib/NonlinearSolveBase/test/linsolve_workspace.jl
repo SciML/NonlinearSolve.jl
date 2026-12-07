@@ -1,7 +1,17 @@
 using NonlinearSolveBase: NonlinearSolveBase, Utils
+using ArrayInterface
 using LinearSolve  # linsolve_identity!! routes matrices through the LinearSolve default
 using LinearAlgebra
 using Test
+
+struct NoFastScalarMatrix{T} <: AbstractMatrix{T}
+    data::Matrix{T}
+end
+
+Base.size(A::NoFastScalarMatrix) = size(A.data)
+Base.getindex(A::NoFastScalarMatrix, i::Int, j::Int) = A.data[i, j]
+Base.copy(A::NoFastScalarMatrix) = copy(A.data)
+ArrayInterface.fast_scalar_indexing(::Type{<:NoFastScalarMatrix}) = false
 
 @testset "nonsingular input matches inv" begin
     n = 20
@@ -27,6 +37,13 @@ using Test
         @test Utils.linsolve_identity!!(workspace, Utils.linsolve_identity!!(workspace, A)) ≈
             A_orig
     end
+end
+
+@testset "arrays without fast scalar indexing use pinv" begin
+    A = NoFastScalarMatrix(rand(5, 5))
+    workspace, A_ret = Utils.linsolve_workspace(A)
+    @test workspace === nothing && A_ret === A
+    @test Utils.linsolve_identity!!(workspace, A) ≈ pinv(A.data)
 end
 
 @testset "singular input takes the pivoted-QR rescue" begin
@@ -131,4 +148,18 @@ end
     As_sing = SA[0.0 0.0; 0.0 0.0]
     Xs_sing = Utils.linsolve_identity!!(nothing, As_sing)
     @test Xs_sing isa SMatrix && all(iszero, Xs_sing)
+end
+
+@testset "an explicit linsolve builds the workspace (dense and sparse)" begin
+    using SparseArrays
+    for A in ([2.0 1.0; 0.0 3.0], sparse([2.0 1.0; 0.0 3.0]))
+        original = copy(A)
+        workspace, _ = Utils.linsolve_workspace(A, LinearSolve.LUFactorization())
+        @test workspace.lincache.lincache.alg isa LinearSolve.LUFactorization
+        # inv([2 1; 0 3]) = [1/2 -1/6; 0 1/3]
+        @test Utils.linsolve_identity!!(workspace, A) ≈ [1 / 2 -1 / 6; 0 1 / 3]
+        @test A == original
+        @test Utils.linsolve_identity!!(workspace, 2A) ≈ [1 / 4 -1 / 12; 0 1 / 6]
+        @test A == original
+    end
 end

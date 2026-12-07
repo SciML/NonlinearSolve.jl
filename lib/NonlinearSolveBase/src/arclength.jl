@@ -1,10 +1,12 @@
 """
-    ArcLengthContinuation(; inner = nothing, initial_step_factor = 0.1,
+    ArcLengthContinuation(;
+        inner = nothing, initial_step_factor = 0.1,
         adaptive = true, min_ds = nothing, max_step_factor = 1.0,
         expand_factor = 2.0, expand_threshold = 2, max_angle = π / 6,
         predictor = :secant, autodiff = nothing, linsolve = nothing,
         tracking_maxiters = 10, maxsteps = 10000, theta = 0.5,
-        store_original = Val(false))
+        store_original = Val(false)
+    )
 
 Pseudo-arclength continuation solver for a `SciMLBase.HomotopyProblem`. Unlike
 [`HomotopySweep`](@ref), which marches the scalar parameter ``λ`` monotonically, this
@@ -562,7 +564,7 @@ function _arclength_jac_cache(
     end
     autodiff = select_jacobian_autodiff(gprob, alg.autodiff)
     return construct_jacobian_cache(
-        gprob, alg, gf, fu, x, prob.p; stats, autodiff, linsolve = alg.linsolve
+        gprob, alg, gf, fu, x, prob.p; stats, autodiff, alg.linsolve
     )
 end
 
@@ -829,10 +831,10 @@ function CommonSolve.solve(
         # and discovers the winner) instead of re-failing the cheaper ladder members
         # on every warm-started step.
         reinit_retaining!(corr_cache, xpred)
-        last_sol = CommonSolve.solve!(corr_cache)
+        last_sol = _solve_without_solution!(corr_cache)
 
-        if SciMLBase.successful_retcode(last_sol)
-            xnew = last_sol.u
+        if _solve_result_successful(last_sol)
+            xnew = _solve_result_u(last_sol)
             # realized chord, built in the (currently free) secant scratch
             @. tscratch = xnew - xcur
             nchord = _theta_norm(tscratch, wu, wλ, n)
@@ -892,7 +894,8 @@ function CommonSolve.solve(
             # sweep — see `_effort_growth_factor`), giving the arclength driver an effort
             # signal alongside the purely geometric bend-angle test.
             if alg.adaptive
-                nit = last_sol.stats === nothing ? -1 : Int(last_sol.stats.nsteps)
+                result_stats = _solve_result_stats(last_sol)
+                nit = result_stats === nothing ? -1 : Int(result_stats.nsteps)
                 if _effort_wants_shrink(nit, budget)
                     ds / 2 >= min_ds && (ds = ds / 2)
                     streak = 0
@@ -913,7 +916,8 @@ function CommonSolve.solve(
         else
             return build_solution_less_specialize(
                 prob, alg, u, nothing;
-                retcode = last_sol.retcode, original = last_sol,
+                retcode = _solve_result_retcode(last_sol),
+                original = _solve_result_original(last_sol),
                 store_original = alg.store_original
             )
         end

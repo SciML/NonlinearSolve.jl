@@ -2,7 +2,8 @@
     QuasiNewtonAlgorithm(;
         linesearch = missing, trustregion = missing, descent, update_rule, reinit_rule,
         initialization, max_resets::Int = typemax(Int), name::Symbol = :unknown,
-        max_shrink_times::Int = typemax(Int), concrete_jac = Val(false)
+        max_shrink_times::Int = typemax(Int), concrete_jac = Val(false),
+        inverse_linsolve = nothing
     )
 
 Nonlinear Solve Algorithms using an Iterative Approximation of the Jacobian. Most common
@@ -23,6 +24,10 @@ examples include [`Broyden`](@ref)'s Method.
   - `initialization`: The initialization method to use to initialize the Jacobian. This
     needs to follow the [`NonlinearSolveBase.AbstractJacobianInitialization`](@ref)
     interface.
+  - `inverse_linsolve`: the linear solver that builds the inverse Jacobian for update
+    rules that store it, at initialization and at resets. `nothing` (the default)
+    selects LinearSolve's default algorithm. The descent's linear solver is not used for
+    this.
 """
 @concrete struct QuasiNewtonAlgorithm <: AbstractNonlinearSolveAlgorithm
     linesearch
@@ -37,16 +42,31 @@ examples include [`Broyden`](@ref)'s Method.
 
     concrete_jac <: Union{Val{false}, Val{true}}
     name::Symbol
+
+    inverse_linsolve
 end
+
+function QuasiNewtonAlgorithm(
+        linesearch, trustregion, descent, update_rule, reinit_rule, initialization,
+        max_resets, max_shrink_times, concrete_jac, name
+    )
+    return QuasiNewtonAlgorithm(
+        linesearch, trustregion, descent, update_rule, reinit_rule, initialization,
+        max_resets, max_shrink_times, concrete_jac, name, nothing
+    )
+end
+
+NonlinearSolveBase.supports_postcondition(::QuasiNewtonAlgorithm) = true
 
 function QuasiNewtonAlgorithm(;
         linesearch = missing, trustregion = missing, descent, update_rule, reinit_rule,
         initialization, max_resets::Int = typemax(Int), name::Symbol = :unknown,
-        max_shrink_times::Int = typemax(Int), concrete_jac = Val(false)
+        max_shrink_times::Int = typemax(Int), concrete_jac = Val(false),
+        inverse_linsolve = nothing
     )
     return QuasiNewtonAlgorithm(
         linesearch, trustregion, descent, update_rule, reinit_rule, initialization,
-        max_resets, max_shrink_times, concrete_jac, name
+        max_resets, max_shrink_times, concrete_jac, name, inverse_linsolve
     )
 end
 
@@ -120,6 +140,10 @@ function InternalAPI.reinit_self!(
         maxtime = hasproperty(cache, :maxtime) ? cache.maxtime : nothing, kwargs...
     )
     Utils.reinit_common!(cache, u0, p, alias_u0)
+
+    NonlinearSolveBase.reset_update_rule_state!(
+        cache.update_rule_cache, NonlinearSolveBase.get_fu(cache)
+    )
 
     InternalAPI.reinit!(cache.stats)
     cache.nsteps = 0
@@ -220,7 +244,7 @@ function SciMLBase.__init(
 
         linsolve_workspace,
             J = Utils.unwrap_val(inverted_jac) ?
-            Utils.linsolve_workspace(J) : (nothing, J)
+            Utils.linsolve_workspace(J, alg.inverse_linsolve) : (nothing, J)
 
         descent_cache = InternalAPI.init(
             prob, alg.descent, J, fu, u;
@@ -405,6 +429,9 @@ function InternalAPI.step!(
             else
                 @static_timeit cache.timer "step" begin
                     @bb axpy!(α, δu, cache.u)
+                    cache.u = NonlinearSolveBase.apply_postcondition!!(
+                        cache.u, cache.u_cache, cache
+                    )
                     Utils.evaluate_f!(cache, cache.u, cache.p)
                 end
             end
@@ -416,7 +443,14 @@ function InternalAPI.step!(
                 )
                 if tr_accepted
                     @bb copyto!(cache.u, u_new)
-                    @bb copyto!(cache.fu, fu_new)
+                    if NonlinearSolveBase.get_postcondition(cache) === nothing
+                        @bb copyto!(cache.fu, fu_new)
+                    else
+                        cache.u = NonlinearSolveBase.apply_postcondition!!(
+                            cache.u, cache.u_cache, cache
+                        )
+                        Utils.evaluate_f!(cache, cache.u, cache.p)
+                    end
                 end
                 if hasfield(typeof(cache.trustregion_cache), :shrink_counter) &&
                         cache.trustregion_cache.shrink_counter > cache.max_shrink_times
@@ -428,6 +462,9 @@ function InternalAPI.step!(
         elseif cache.globalization isa Val{:None}
             @static_timeit cache.timer "step" begin
                 @bb axpy!(1, δu, cache.u)
+                cache.u = NonlinearSolveBase.apply_postcondition!!(
+                    cache.u, cache.u_cache, cache
+                )
                 Utils.evaluate_f!(cache, cache.u, cache.p)
             end
             α = true

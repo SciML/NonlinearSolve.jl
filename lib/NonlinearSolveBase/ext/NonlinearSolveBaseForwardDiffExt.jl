@@ -17,9 +17,73 @@ using NonlinearSolveBase: NonlinearSolveBase, Utils, InternalAPI,
     NonlinearSolvePolyAlgorithm, NonlinearSolveForwardDiffCache,
     NonlinearSolveTag, is_fw_wrapped
 
-import NonlinearSolveBase: wrapfun_iip, standardize_forwarddiff_tag
+import NonlinearSolveBase: wrapfun_iip, standardize_forwarddiff_tag, jacobian_batch_width,
+    prepare_forwarddiff_batch
 
 const DI = DifferentiationInterface
+
+function jacobian_batch_width(
+        ::Union{AutoForwardDiff{nothing}, AutoPolyesterForwardDiff{nothing}}, n
+    )
+    return jacobian_batch_width(ForwardDiff.Chunk(max(1, n)))
+end
+jacobian_batch_width(::ForwardDiff.Chunk{N}) where {N} = Val(N)
+
+struct ForwardDiffJacobianBatch{F, T, X, Y}
+    f::F
+    tag::Type{T}
+    dual_u::X
+    dual_fu::Y
+end
+
+function prepare_forwarddiff_batch(
+        ::Val{B}, f, fu, autodiff::Union{AutoForwardDiff, AutoPolyesterForwardDiff}, u
+    ) where {B}
+    tag = isnothing(autodiff.tag) ? ForwardDiff.Tag(f, eltype(u)) : autodiff.tag
+    T = typeof(tag)
+    dual_u = similar(u, Dual{T, eltype(u), B})
+    dual_fu = SciMLBase.isinplace(f) ? similar(fu, Dual{T, eltype(fu), B}) : nothing
+    return ForwardDiffJacobianBatch(f, T, dual_u, dual_fu)
+end
+
+function (batch::ForwardDiffJacobianBatch{F, T})(
+        dest, u, columns, directions, p
+    ) where {F, T}
+    (; f, dual_u, dual_fu) = batch
+    if first(columns) == 1
+        dual_u .= eltype(dual_u).(u)
+    end
+    u_vector, dual_vector = vec(u), vec(dual_u)
+    values = view(u_vector, columns .+ (firstindex(u_vector) - 1))
+    active = view(dual_vector, columns .+ (firstindex(dual_vector) - 1))
+    seeds = length(columns) == length(directions) ? directions :
+        map(direction -> view(direction, 1:length(columns)), directions)
+    active .= Dual{T}.(values, seeds...)
+    y = if dual_fu === nothing
+        f(dual_u, p)
+    else
+        f(dual_fu, dual_u, p)
+        dual_fu
+    end
+    partial_at(y, i) = ForwardDiff.partials(T, y, i)
+    dest .= partial_at.(vec(y), transpose(1:size(dest, 2)))
+    # All rows outside the next batch must have zero partials.
+    active .= eltype(dual_u).(values)
+    return dest
+end
+
+_cache_storage_type(
+    ::FunctionWrappersWrappers.FunctionWrappersWrapper{FW, P, CS}
+) where {FW, P, CS} = CS
+
+# Derive the concrete storage type through the public cache-mode constructor.
+const FWW_SINGLE_CACHE_STORAGE_TYPE = _cache_storage_type(
+    FunctionWrappersWrappers.FunctionWrappersWrapper(
+        identity, (Tuple{Float64},), (Float64,);
+        cache = FunctionWrappersWrappers.SingleCache(),
+        policy = FunctionWrappersWrappers.AllowNonIsBits(),
+    )
+)
 
 # --- AutoSpecialize / norecompile infrastructure for ForwardDiff ---
 
@@ -71,21 +135,20 @@ end
 # wrapped callable is one inference cannot see through: a functor such as the homotopy
 # drivers' `FixLambda` / `AugmentedHomotopy` / `HomotopyResidual` residuals (the same reason
 # DiffEqBase hit this with many-parameter `ODEFunction`s). Binding each arglist as a
-# `::Type{A}` type parameter makes `FunctionWrapper{Nothing, A}(vff)` fully inferrable, so
+# `::Type{A}` type parameter makes `FunctionWrapper{Nothing, A}(vff)` fully inferable, so
 # `typeof(fwt)` — and the wrapper — stays concrete. `vff` is `@nospecialize`d because it is
 # already type-erased through `Void` (that is what makes the norecompile path precompile).
 function _make_fww_iip(
         @nospecialize(vff), ::Type{A1}, ::Type{A2}, ::Type{A3}, ::Type{A4}
     ) where {A1, A2, A3, A4}
     FW = FunctionWrappers.FunctionWrapper
-    fwt = (
-        FW{Nothing, A1}(vff), FW{Nothing, A2}(vff),
-        FW{Nothing, A3}(vff), FW{Nothing, A4}(vff),
-    )
-    cs = FunctionWrappersWrappers.SingleCacheStorage()
+    FWT = Tuple{
+        FW{Nothing, A1}, FW{Nothing, A2},
+        FW{Nothing, A3}, FW{Nothing, A4},
+    }
     return FunctionWrappersWrappers.FunctionWrappersWrapper{
-        typeof(fwt), FunctionWrappersWrappers.AllowNonIsBits, typeof(cs),
-    }(fwt, cs)
+        FWT, FunctionWrappersWrappers.AllowNonIsBits, FWW_SINGLE_CACHE_STORAGE_TYPE,
+    }(vff)
 end
 
 # IIP wrapfun: wraps f(du, u, p) with dual-aware type combinations.
@@ -222,21 +285,7 @@ function NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob, f::F, u, p) where {F}
     return ForwardDiff.jacobian(Base.Fix2(f, p), u)
 end
 
-_forwarddiff_implicit_solve(A::Number, B) = A \ B
-
-function _forwarddiff_implicit_solve(A, B)
-    Utils.is_extension_loaded(Val(:LinearSolve)) || return A \ B
-
-    T = promote_type(typeof(oneunit(eltype(A)) / oneunit(eltype(A))), eltype(B))
-    u = similar(B, T, size(B))
-    lincache = NonlinearSolveBase.construct_linear_solver(
-        nothing, nothing, A, B, u, nothing;
-        stats = SciMLBase.NLStats(0, 0, 0, 0, 0), verbose = false
-    )
-    linres = lincache()
-    linres.success || error("Linear solve failed while differentiating a nonlinear solve.")
-    return linres.u
-end
+_forwarddiff_implicit_solve(A, B) = NonlinearSolveBase.implicit_sensitivity_solve(A, B)
 
 function NonlinearSolveBase.nonlinearsolve_dual_solution(
         u::Number, partials,

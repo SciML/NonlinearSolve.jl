@@ -1,9 +1,17 @@
 using SciMLTesting, BracketingNonlinearSolve, Test
 import ForwardDiff
 
+
+const BRACKETING_EXTERNAL_REEXPORTS = union(
+    public_api_names(BracketingNonlinearSolve.SciMLBase),
+    public_api_names(BracketingNonlinearSolve.NonlinearSolveBase),
+    (:SciMLBase, :NonlinearSolveBase),
+)
+
 run_qa(
     BracketingNonlinearSolve;
     explicit_imports = true,
+    reexports_allow = BRACKETING_EXTERNAL_REEXPORTS,
     aqua_kwargs = (;
         stale_deps = (; ignore = [:SciMLJacobianOperators]),
         deps_compat = (; ignore = [:SciMLJacobianOperators]),

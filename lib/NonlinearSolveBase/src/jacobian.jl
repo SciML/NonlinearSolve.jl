@@ -9,7 +9,7 @@ Construct a cache for the Jacobian of `f` w.r.t. `u`.
 
 ### Arguments
 
-  - `prob`: A [`NonlinearProblem`](@ref) or a [`NonlinearLeastSquaresProblem`](@ref).
+  - `prob`: A `NonlinearProblem` or a `NonlinearLeastSquaresProblem` from SciMLBase.
   - `alg`: A [`AbstractNonlinearSolveAlgorithm`](@ref). Used to check for
     [`concrete_jac`](@ref).
   - `f`: The function to compute the Jacobian of.
@@ -46,7 +46,7 @@ function construct_jacobian_cache(
     )
     needs_jac = linsolve_needs_jac || concrete_jac(alg)
 
-    fu_cache = Utils.safe_similar(fu)
+    fu_cache = fu
 
     if op_jac === nothing && !has_analytic_jac && needs_jac
         if autodiff === nothing
@@ -65,10 +65,14 @@ function construct_jacobian_cache(
                 (_uses_enzyme_ad(autodiff) || _uses_ad_sparsity_detector(autodiff))
             f = @set f.f = get_raw_f(f.f)
         end
-        di_extras = if SciMLBase.isinplace(f)
-            DI.prepare_jacobian(f, fu_cache, autodiff, u, Constant(p), strict = Val(false))
+        fu_cache = SciMLBase.isinplace(f) ? Utils.safe_similar(fu) : fu
+        args = jacobian_residual_args(f, fu_cache)
+        di_extras = if needs_batched_forwarddiff(autodiff, u)
+            prepare_batched_jacobian(
+                jacobian_batch_width(autodiff, length(u)), f, fu_cache, autodiff, u
+            )
         else
-            DI.prepare_jacobian(f, autodiff, u, Constant(p), strict = Val(false))
+            DI.prepare_jacobian(args..., autodiff, u, Constant(p); strict = Val(false))
         end
     else
         di_extras = nothing
@@ -109,12 +113,11 @@ function construct_jacobian_cache(
                 Utils.safe_similar(
                     fu, promote_type(eltype(fu), eltype(u)), length(fu), length(u)
                 )
+            elseif di_extras isa BatchedJacobianPrep
+                J = similar(fu, promote_type(eltype(fu), eltype(u)), length(fu), length(u))
+                batched_jacobian!(J, di_extras, u, p)
             else
-                if SciMLBase.isinplace(f)
-                    DI.jacobian(f, fu_cache, di_extras, autodiff, u, Constant(p))
-                else
-                    DI.jacobian(f, di_extras, autodiff, u, Constant(p))
-                end
+                DI.jacobian(jacobian_residual_args(f, fu_cache)..., di_extras, autodiff, u, Constant(p))
             end
         else
             if eltype(f.jac_prototype) <: Bool
@@ -125,7 +128,8 @@ function construct_jacobian_cache(
         end
     end
 
-    return JacobianCache(J, f, fu, p, stats, autodiff, di_extras)
+    J_destination = jacobian_destination(J, autodiff)
+    return JacobianCache(J, J_destination, f, fu_cache, p, stats, autodiff, di_extras)
 end
 
 function construct_jacobian_cache(
@@ -134,7 +138,7 @@ function construct_jacobian_cache(
         linsolve = missing
     )
     if SciMLBase.has_jac(f) || SciMLBase.has_vjp(f) || SciMLBase.has_jvp(f)
-        return JacobianCache(fu, f, fu, p, stats, autodiff, nothing)
+        return JacobianCache(fu, fu, f, fu, p, stats, autodiff, nothing)
     end
     if autodiff === nothing
         throw(ArgumentError("`autodiff` argument to `construct_jacobian_cache` must be \
@@ -145,11 +149,33 @@ function construct_jacobian_cache(
     @assert !(autodiff isa AutoSparse) "`autodiff` cannot be `AutoSparse` for scalar \
                                         nonlinear problems."
     di_extras = DI.prepare_derivative(f, autodiff, u, Constant(prob.p))
-    return JacobianCache(u, f, fu, p, stats, autodiff, di_extras)
+    return JacobianCache(u, u, f, fu, p, stats, autodiff, di_extras)
 end
+
+struct FixedShapeJacobianDestination{T, A <: Matrix{T}} <: AbstractMatrix{T}
+    parent::A
+end
+
+Base.size(destination::FixedShapeJacobianDestination) = size(destination.parent)
+Base.axes(destination::FixedShapeJacobianDestination) = axes(destination.parent)
+Base.IndexStyle(::Type{<:FixedShapeJacobianDestination}) = IndexLinear()
+@inline Base.getindex(destination::FixedShapeJacobianDestination, indices...) =
+    getindex(destination.parent, indices...)
+@inline Base.setindex!(destination::FixedShapeJacobianDestination, value, indices...) =
+    setindex!(destination.parent, value, indices...)
+function Base.reshape(destination::FixedShapeJacobianDestination, dims::Dims)
+    size(destination) == dims || throw(DimensionMismatch("cannot reshape Jacobian destination"))
+    return destination
+end
+Base.reshape(destination::FixedShapeJacobianDestination, dims::Int...) =
+    reshape(destination, dims)
+
+jacobian_destination(J::Matrix, ::AutoForwardDiff) = FixedShapeJacobianDestination(J)
+jacobian_destination(J, autodiff) = J
 
 @concrete mutable struct JacobianCache <: AbstractJacobianCache
     J
+    J_destination
     f <: NonlinearFunction
     fu
     p
@@ -159,7 +185,7 @@ end
 end
 
 function InternalAPI.reinit!(cache::JacobianCache; p = cache.p, kwargs...)
-    return cache.p = p
+    return cache.p = _prepare_reinit_parameters(p, cache.p)
 end
 
 # Deprecations
@@ -210,22 +236,49 @@ function (cache::JacobianCache{<:Number})(u)
     return cache.J
 end
 
+"""
+    checked_jacobian(J_stored, J)
+
+Convert `J` to the stored Jacobian's type (`jac_prototype`, or a dense `Matrix` when it is
+`nothing`), or throw an `ArgumentError` naming the accepted types when that conversion
+has no method.
+"""
+function checked_jacobian(J_stored, J)
+    try
+        return convert(typeof(J_stored), J)
+    catch err
+        err isa MethodError || rethrow()
+        throw(
+            ArgumentError(
+                "`jac(u, p)` returned a `$(typeof(J))` that cannot be converted to the \
+                 stored Jacobian type `$(typeof(J_stored))` (the type of `jac_prototype`, \
+                 a dense `Matrix` if it is `nothing`). Pass a `jac_prototype` that is an \
+                 `AbstractMatrix` or an `AbstractSciMLOperator` of the type `jac` returns."
+            )
+        )
+    end
+end
+
 ## Actually Compute the Jacobian
 function (cache::JacobianCache)(u)
     cache.stats.njacs += 1
     (; f, J, p) = cache
+    if cache.di_extras isa BatchedJacobianPrep
+        return batched_jacobian!(J, cache.di_extras, u, p)
+    end
     if SciMLBase.isinplace(f)
         if SciMLBase.has_jac(f)
             f.jac(J, u, p)
         else
             DI.jacobian!(
-                f, cache.fu, J, cache.di_extras, cache.autodiff, u, Constant(p)
+                f, cache.fu, cache.J_destination, cache.di_extras, cache.autodiff, u,
+                Constant(p)
             )
         end
         return J
     else
         if SciMLBase.has_jac(cache.f)
-            cache.J = f.jac(u, p)
+            cache.J = checked_jacobian(cache.J, f.jac(u, p))
         else
             cache.J = DI.jacobian(f, cache.di_extras, cache.autodiff, u, Constant(p))
         end
@@ -256,6 +309,55 @@ function (cache::JacobianCache{<:AbstractSciMLOperator})(u)
     # may be `NullParameters`. Its owner — e.g. the ODE integrator via `_update_nlsolvealg_W!`
     # — refreshes the operator's coefficients with the correct `t`/`gamma` between solves.
     return cache.J
+end
+
+struct BatchedJacobianPrep{D, S, P}
+    directions::D
+    output_workspace::S
+    pushforward::P
+end
+
+jacobian_residual_args(f, fu) = SciMLBase.isinplace(f) ? (f, fu) : (f,)
+
+needs_batched_forwarddiff(ad, u) = false
+# ForwardDiff.jacobian seeds duals with scalar writes. Pushforwards seed them by broadcast.
+needs_batched_forwarddiff(::Union{AutoForwardDiff, ADTypes.AutoPolyesterForwardDiff}, u) =
+    !ArrayInterface.fast_scalar_indexing(u)
+
+function jacobian_batch_width(
+        ::Union{AutoForwardDiff{C}, ADTypes.AutoPolyesterForwardDiff{C}}, n
+    ) where {C}
+    return Val(min(C, max(1, n)))
+end
+
+function prepare_forwarddiff_batch end
+
+function prepare_batched_jacobian(width::Val{B}, f, fu, autodiff, u) where {B}
+    seeds = similar(u, eltype(u), B, B)
+    seeds .= (1:B) .== transpose(1:B)
+    directions = ntuple(b -> view(seeds, :, b), width)
+    output_workspace = similar(fu, length(fu), B)
+    pushforward = prepare_forwarddiff_batch(width, f, fu, autodiff, u)
+    return BatchedJacobianPrep(directions, output_workspace, pushforward)
+end
+
+function batched_jacobian!(J, prep::BatchedJacobianPrep, u, p)
+    (; directions, output_workspace, pushforward) = prep
+    width = length(directions)
+    n = length(u)
+    m = size(J, 1)
+    direct = typeof(J) === typeof(output_workspace)
+    for start in 1:width:n
+        cols = min(width, n - start + 1)
+        columns = start:(start + cols - 1)
+        if direct && cols == width
+            pushforward(view(J, :, columns), u, columns, directions, p)
+        else
+            pushforward(output_workspace, u, columns, directions, p)
+            copyto!(J, (start - 1) * m + 1, output_workspace, 1, cols * m)
+        end
+    end
+    return J
 end
 
 # Sparse Automatic Differentiation

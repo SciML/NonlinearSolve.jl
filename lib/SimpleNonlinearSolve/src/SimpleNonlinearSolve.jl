@@ -1,3 +1,22 @@
+"""
+    SimpleNonlinearSolve
+
+Small, dependency-light nonlinear solvers.
+
+This subpackage provides straightforward nonlinear solver algorithms such as
+`SimpleNewtonRaphson`, `SimpleBroyden`, `SimpleTrustRegion`, and `SimpleDFSane`.
+They are intended for direct use on small problems, scalar problems, and allocation
+sensitive contexts where the full NonlinearSolve.jl stack is unnecessary.
+
+### Example
+
+```julia
+using SimpleNonlinearSolve, SciMLBase
+
+prob = NonlinearProblem((u, p) -> u^2 - p, 1.0, 2.0)
+sol = solve(prob, SimpleNewtonRaphson())
+```
+"""
 module SimpleNonlinearSolve
 
 using ConcreteStructs: @concrete
@@ -63,6 +82,9 @@ function CommonSolve.solve(
     if prob.u0 === nothing
         return NonlinearSolveBase.build_null_solution(prob, args...; kwargs...)
     end
+    if NonlinearSolveBase.needs_conditioning(prob, kwargs)
+        prob = NonlinearSolveBase.transform_conditioned_problem(prob, alg, kwargs)
+    end
     prob = convert(ImmutableNonlinearProblem, prob)
     return solve(prob, alg, args...; kwargs...)
 end
@@ -101,6 +123,9 @@ function CommonSolve.solve(
     if prob.u0 === nothing
         return NonlinearSolveBase.build_null_solution(prob, args...; kwargs...)
     end
+    if NonlinearSolveBase.needs_conditioning(prob, kwargs)
+        prob = NonlinearSolveBase.transform_conditioned_problem(prob, alg, kwargs)
+    end
     alg = configure_autodiff(prob, alg)
     cache = SciMLBase.__init(prob, alg, args...; initializealg, kwargs...)
     prob = cache.prob
@@ -117,8 +142,8 @@ function CommonSolve.solve(
     new_p = p !== nothing ? p : prob.p
     return simplenonlinearsolve_solve_up(
         prob, sensealg,
-        new_u0, u0 === nothing,
-        new_p, p === nothing,
+        new_u0, u0 !== nothing,
+        new_p, p !== nothing,
         alg, args...;
         prob.kwargs..., kwargs...
     )
