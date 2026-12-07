@@ -16,9 +16,13 @@ scalar and static array problems.
     automatic backend selection). Valid choices include jacobian backends from
     `DifferentiationInterface.jl`.
   - `max_trust_radius`: the maximum radius of the trust region. Defaults to
-    `max(norm(f(u0)), maximum(u0) - minimum(u0))`.
+    `max(norm(f(u0)), maximum(u0) - minimum(u0), norm(δN))`, where `δN = J(u0) \\ f(u0)`
+    is the Newton (Gauss-Newton for least squares) step at `u0`. Not used if
+    `nlsolve_update_rule = Val(true)`.
   - `initial_trust_radius`: the initial trust region radius. Defaults to
-    `max_trust_radius / 11`.
+    `max_trust_radius / 11` if `max_trust_radius` is given, and otherwise to
+    `max(norm(f(u0)), maximum(u0) - minimum(u0), min(norm(δN), max(norm(u0), 1))) / 11`.
+    If `nlsolve_update_rule = Val(true)`, defaults to `norm(u0)`, or `1` if that is zero.
   - `step_threshold`: the threshold for taking a step. In every iteration, the threshold is
     compared with a value `r`, which is the actual reduction in the objective function
     divided by the predicted reduction. If `step_threshold > r` the model is not a good
@@ -113,17 +117,6 @@ function SciMLBase.__solve(
         prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
     )
 
-    # Set default trust region radius if not specified by user.
-    iszero(Δₘₐₓ) && (Δₘₐₓ = max(L2_NORM(fx), maximum(x) - minimum(x)))
-    if iszero(Δ)
-        if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
-            norm_x = L2_NORM(x)
-            Δ = T(ifelse(norm_x > 0, norm_x, 1))
-        else
-            Δ = T(Δₘₐₓ / 11)
-        end
-    end
-
     fₖ = norm_fx^2 / T(2)
     H = transpose(J) * J
     g = NLBUtils.restructure(x, J' * NLBUtils.safe_vec(fx))
@@ -139,6 +132,29 @@ function SciMLBase.__solve(
         tc_cache, fx, x, xo, prob
     )
     solved && return SciMLBase.build_solution(prob, alg, x_sol, fx_sol; retcode)
+
+    # Set default trust region radius if not specified by user. This follows the
+    # termination check since `J` can be singular at a `u0` that is already a root.
+    if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
+        if iszero(Δ)
+            norm_x = L2_NORM(x)
+            Δ = T(ifelse(norm_x > 0, norm_x, 1))
+        end
+    elseif iszero(Δₘₐₓ)
+        # The radius bounds a step in `u`, which the residual norm does not measure if the
+        # residual is scaled or `J` is ill-conditioned, so also use the Newton step length.
+        # A near-singular `J` makes that arbitrarily long, hence its limit in `Δ`.
+        norm_δN = L2_NORM(J \ NLBUtils.safe_vec(fx))
+        norm_δN = ifelse(isfinite(norm_δN), norm_δN, zero(norm_δN))
+        radius_scale = max(norm_fx, maximum(x) - minimum(x))
+        Δₘₐₓ = T(max(radius_scale, norm_δN))
+        if iszero(Δ)
+            norm_u = max(L2_NORM(x), one(norm_δN))
+            Δ = T(max(radius_scale, min(norm_δN, norm_u)) / 11)
+        end
+    elseif iszero(Δ)
+        Δ = T(Δₘₐₓ / 11)
+    end
 
     for _ in 1:maxiters
         # Solve the trust region subproblem.
