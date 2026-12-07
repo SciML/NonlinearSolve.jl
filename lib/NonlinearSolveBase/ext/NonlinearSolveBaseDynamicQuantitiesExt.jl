@@ -1,6 +1,6 @@
 module NonlinearSolveBaseDynamicQuantitiesExt
 
-using NonlinearSolveBase
+using NonlinearSolveBase: NonlinearSolveBase
 using DynamicQuantities: AbstractQuantity, AbstractRealQuantity, ustrip
 
 # A DynamicQuantities type does not carry its units, so the default tolerance takes them
