@@ -24,10 +24,12 @@ function (cache::LinearSolveJLCache)(;
     linu !== nothing && NonlinearSolveBase.set_lincache_u!(cache, linu)
 
     linres = solve!(cache.lincache)
-    if linres.retcode === ReturnCode.Failure
-        return LinearSolveResult(; linres.u, success = false)
+    if linres.retcode === ReturnCode.Failure || linres.retcode === ReturnCode.Singular ||
+            linres.retcode === ReturnCode.Infeasible ||
+            linres.retcode === ReturnCode.APosterioriSafetyFailure
+        return LinearSolveResult(; linres.u, success = false, retcode = linres.retcode)
     else
-        return LinearSolveResult(; linres.u)
+        return LinearSolveResult(; linres.u, success = true, retcode = linres.retcode)
     end
 end
 
