@@ -7,7 +7,7 @@ using NonlinearSolveBase: nonlinearsolve_forwarddiff_solve, nonlinearsolve_dual_
 using SciMLBase: SciMLBase, IntervalNonlinearFunction, IntervalNonlinearProblem
 
 using BracketingNonlinearSolve: Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB,
-    NewtonBisection
+    NewtonBisection, ModABNewton
 
 const DualIntervalNonlinearProblem{
     T,
@@ -17,7 +17,7 @@ const DualIntervalNonlinearProblem{
     uType, iip, <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
 } where {uType, iip}
 
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection)
+for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection, ModABNewton)
     @eval function CommonSolve.solve(
             prob::DualIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
             kwargs...
@@ -45,7 +45,7 @@ const DualBothIntervalNonlinearProblem{
     <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
 } where {iip}
 
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection)
+for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection, ModABNewton)
     @eval function CommonSolve.solve(
             prob::DualBothIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
             kwargs...
@@ -73,7 +73,8 @@ end
 #
 # We compute this by evaluating f at the root and a nearby offset point, then applying
 # the secant formula in Dual arithmetic. The offset uses sqrt(ε) spacing so the secant
-# slope is well-conditioned (unlike machine-precision brackets where rounding dominates).
+# slope is well-conditioned (unlike machine-precision brackets where rounding dominates),
+# and is shortened when needed to stay inside the bracket.
 # Using the same Dual tag T as the tspan avoids introducing a foreign tag that would
 # conflict with the caller's type system (e.g. ODE interpolant buffers typed for T).
 
@@ -98,7 +99,7 @@ function autodiff_jac(alg, f, bounds)
 end
 
 stripped_function(alg, f, bounds) = (t, p) -> ForwardDiff.value(f(t, p))
-function stripped_function(alg::NewtonBisection, f, bounds)
+function stripped_function(alg::Union{NewtonBisection, ModABNewton}, f, bounds)
     f_stripped(t, p) = ForwardDiff.value(f(t, p))
     jac = SciMLBase.has_jac(f) ? StrippedJacobian(f.jac) : autodiff_jac(alg, f, bounds)
     return IntervalNonlinearFunction{false}(f_stripped; jac)
@@ -112,7 +113,7 @@ const DualTspanIntervalNonlinearProblem{
     iip, <:Tuple{Dual{T, V, P}, Dual{T, V, P}},
 } where {iip}
 
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection)
+for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection, ModABNewton)
     @eval function CommonSolve.solve(
             prob::DualTspanIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
             kwargs...
@@ -134,12 +135,14 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisecti
             # Evaluate f at the root (where f ≈ 0) and a nearby offset point
             # to get an accurate secant slope for df/dt.
             delta = sqrt(eps(V)) * max(one(V), abs(sol.u))
-            t_hi = ForwardDiff.value(prob.tspan[2])
-            t_lo = ForwardDiff.value(prob.tspan[1])
+            t_lo, t_hi = minmax(tspan...)
             if sol.u + delta ≤ t_hi
                 t_other = sol.u + delta
-            else
+            elseif sol.u - delta ≥ t_lo || t_lo == t_hi
                 t_other = sol.u - delta
+            else
+                # the bracket is narrower than the offset: take its farther end
+                t_other = t_hi - sol.u ≥ sol.u - t_lo ? t_hi : t_lo
             end
             f_at_other = f_orig(t_other, prob.p)
 
