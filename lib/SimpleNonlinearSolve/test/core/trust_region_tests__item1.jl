@@ -38,3 +38,20 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test sol.u == zeros(2)
 end
+
+@testset "Newton step does not lengthen a usable initial radius" begin
+    # The Trigonometric function, where a longer first step ends away from any root
+    f(u, p) = length(u) - sum(cos, u) .+ eachindex(u) .* (1 .- cos.(u)) .- sin.(u)
+    sol = solve(NonlinearProblem(f, fill(0.1, 10)), SimpleTrustRegion())
+    @test SciMLBase.successful_retcode(sol)
+    @test maximum(abs, f(sol.u, nothing)) ≤ 1.0e-4
+end
+
+@testset "Float32 scaled residual" begin
+    A = SA_F32[1.0f-8 0; 0 1.0f-8]
+    root = SA_F32[1, 2]
+    prob = NonlinearProblem((u, p) -> A * u .- p, zero(root), A * root)
+    sol = solve(prob, SimpleTrustRegion(); abstol = 1.0f-11)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root rtol = 1.0f-2
+end

@@ -21,7 +21,8 @@ scalar and static array problems.
     `nlsolve_update_rule = Val(true)`.
   - `initial_trust_radius`: the initial trust region radius. Defaults to
     `max_trust_radius / 11` if `max_trust_radius` is given, and otherwise to
-    `max(norm(f(u0)), maximum(u0) - minimum(u0), min(norm(δN), max(norm(u0), 1))) / 11`.
+    `max(norm(f(u0)), maximum(u0) - minimum(u0), min(norm(δN), h)) / 11`, where
+    `h = eps(T)^(1/4) * max(norm(u0), 1)` for the floating point type `T`.
     If `nlsolve_update_rule = Val(true)`, defaults to `norm(u0)`, or `1` if that is zero.
   - `step_threshold`: the threshold for taking a step. In every iteration, the threshold is
     compared with a value `r`, which is the actual reduction in the objective function
@@ -143,14 +144,15 @@ function SciMLBase.__solve(
     elseif iszero(Δₘₐₓ)
         # The radius bounds a step in `u`, which the residual norm does not measure if the
         # residual is scaled or `J` is ill-conditioned, so also use the Newton step length.
-        # A near-singular `J` makes that arbitrarily long, hence its limit in `Δ`.
+        # `Δ` takes only enough of it for a step to change the residual in floating point.
         norm_δN = L2_NORM(J \ NLBUtils.safe_vec(fx))
         norm_δN = ifelse(isfinite(norm_δN), norm_δN, zero(norm_δN))
         radius_scale = max(norm_fx, maximum(x) - minimum(x))
         Δₘₐₓ = T(max(radius_scale, norm_δN))
         if iszero(Δ)
             norm_u = max(L2_NORM(x), one(norm_δN))
-            Δ = T(max(radius_scale, min(norm_δN, norm_u)) / 11)
+            min_step = sqrt(sqrt(eps(typeof(norm_δN)))) * norm_u
+            Δ = T(max(radius_scale, min(norm_δN, min_step)) / 11)
         end
     elseif iszero(Δ)
         Δ = T(Δₘₐₓ / 11)
