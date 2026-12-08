@@ -156,18 +156,34 @@ function __scc_explicitfun!(
 end
 
 # Whether `f` is, or holds, a `FunctionWrapper` accepting a history of type `V` but not `D`.
-# Mutable values are not searched: reading their atomic fields this way throws.
-function __scc_requires_history(
-        ::FunctionWrappers.FunctionWrapper{R, Tuple{P, A}}, ::Type{V}, ::Type{D}, depth
-    ) where {R, P, A, V, D}
-    return V <: A && !(D <: A)
-end
-
+# Mutable values (`FunctionWrapper` is one) are judged by their declared field and element
+# types alone, since reading an atomic field this way throws.
 function __scc_requires_history(f, ::Type{V}, ::Type{D}, depth) where {V, D}
-    (depth == 0 || ismutable(f)) && return false
+    ismutable(f) && return __scc_declares_history(typeof(f), V, D, depth)
+    depth == 0 && return false
     return any(1:nfields(f)) do i
         isdefined(f, i) && __scc_requires_history(getfield(f, i), V, D, depth - 1)
     end
+end
+
+function __scc_declares_history(::Type{T}, ::Type{V}, ::Type{D}, depth) where {T, V, D}
+    (depth == 0 || !isconcretetype(T)) && return false
+    return any(1:fieldcount(T)) do i
+        __scc_declares_history(fieldtype(T, i), V, D, depth - 1)
+    end
+end
+
+function __scc_declares_history(
+        ::Type{T}, ::Type{V}, ::Type{D}, depth
+    ) where {T <: AbstractArray, V, D}
+    # `eltype(Union{})` throws, and `Union{}` dispatches here
+    return depth > 0 && isconcretetype(T) && __scc_declares_history(eltype(T), V, D, depth - 1)
+end
+
+function __scc_declares_history(
+        ::Type{FunctionWrappers.FunctionWrapper{R, Tuple{P, A}}}, ::Type{V}, ::Type{D}, depth
+    ) where {R, P, A, V, D}
+    return V <: A && !(D <: A)
 end
 
 function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
@@ -331,10 +347,11 @@ and `cache.sols[i]`/indexing into it works exactly as the `sols` argument that a
 block's own `explicitfuns!` receives.
 
 For vector-form blocks, an entry of `explicitfuns!` that is, or holds in its
-immutable fields (e.g. as a closure capture), a `FunctionWrapper` typed on a view
-of the concrete block-solution type receives a copy of the history with that
-element type. A closure that reaches such a wrapper through a global or a mutable
-object is not detected.
+fields (e.g. as a closure capture), a `FunctionWrapper` typed on a view of the
+concrete block-solution type receives a copy of the history with that element
+type. A wrapper reached through a global, or through a mutable object whose field
+or element types do not name it (an `Any` field, a boxed variable, a `Vector{Any}`),
+is not detected.
 
 ### Interface
 

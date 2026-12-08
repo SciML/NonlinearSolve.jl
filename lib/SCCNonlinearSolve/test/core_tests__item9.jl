@@ -27,6 +27,14 @@ end
 wrap(g) = FunctionWrapper{Nothing, Tuple{Vector{Float64}, Hist}}(g)
 decorate(w) = (p, sols) -> w(p, sols)
 
+mutable struct MutableDecorator{F}
+    const f::F
+    calls::Int
+end
+(d::MutableDecorator)(p, sols) = (d.calls += 1; d.f(p, sols))
+through_ref(r) = (p, sols) -> r[](p, sols)
+through_vector(ws) = (p, sols) -> ws[1](p, sols)
+
 @testset "callbacks typed on the concrete history view: $name" for (name, callbacks) in (
         "bare FunctionWrapper" => () -> [wrap(first_callback), wrap(transfer)],
         "closure over FunctionWrapper" =>
@@ -35,6 +43,14 @@ decorate(w) = (p, sols) -> w(p, sols)
         "Any-typed holder of a closure" =>
             () -> SciMLBase.Void{Any}.([first_callback, decorate(wrap(transfer))]),
         "typed wrapper after an untyped callback" => () -> Any[first_callback, wrap(transfer)],
+        "mutable struct holding the wrapper" =>
+            () -> [first_callback, MutableDecorator(wrap(transfer), 0)],
+        "mutable struct holding a closure" =>
+            () -> [first_callback, MutableDecorator(decorate(wrap(transfer)), 0)],
+        "closure over a Ref of the wrapper" =>
+            () -> [first_callback, through_ref(Ref(wrap(transfer)))],
+        "closure over a vector of wrappers" =>
+            () -> [first_callback, through_vector([wrap(transfer)])],
     )
     alg = SCCNonlinearSolve.SCCAlg(; nlalg = NewtonRaphson(), store_original = Val(true))
     makeprob() = SciMLBase.SCCNonlinearProblem(makeprobs(), callbacks())
@@ -77,5 +93,10 @@ end
     lk = ReentrantLock()
     locked(p, sols) = lock(() -> transfer(p, sols), lk)
     prob = SciMLBase.SCCNonlinearProblem(makeprobs(), [first_callback, locked])
+    @test solve(prob, NewtonRaphson()).u == [2.0, 2.0]
+
+    empty = Union{}[]
+    holding(p, sols) = (isempty(empty); transfer(p, sols))
+    prob = SciMLBase.SCCNonlinearProblem(makeprobs(), [first_callback, holding])
     @test solve(prob, NewtonRaphson()).u == [2.0, 2.0]
 end
