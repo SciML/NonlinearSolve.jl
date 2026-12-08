@@ -2,30 +2,32 @@ using NonlinearSolveBase, SciMLBase, Test
 using NonlinearSolveBase: AbsNormTerminationMode, AbsTerminationMode
 using SciMLBase: NonlinearProblem, init, reinit!
 
-# A Float32-backed number type that refuses construction from Float64, standing in
-# for strict number types that reject precision-narrowing conversions.
-struct Strict32 <: AbstractFloat
-    x::Float32
-    Strict32(x::Float32) = new(x)
+# A float-backed number type that refuses construction from any other float width,
+# standing in for strict number types that reject cross-precision conversions.
+struct Strict{F <: AbstractFloat} <: AbstractFloat
+    x::F
+    Strict{F}(x::F) where {F <: AbstractFloat} = new{F}(x)
 end
-Strict32(x::Strict32) = x
-Strict32(x::Integer) = Strict32(Float32(x))
-Strict32(::Float64) = throw(ArgumentError("Strict32 forbids Float64 construction"))
+Strict{F}(x::Strict{F}) where {F} = x
+Strict{F}(x::Integer) where {F} = Strict{F}(F(x))
+function Strict{F}(x::AbstractFloat) where {F}
+    throw(ArgumentError("Strict{$F} forbids $(typeof(x)) construction"))
+end
 
-Base.promote_rule(::Type{Strict32}, ::Type{<:Integer}) = Strict32
-Base.abs(a::Strict32) = Strict32(abs(a.x))
-Base.:-(a::Strict32) = Strict32(-a.x)
-Base.:-(a::Strict32, b::Strict32) = Strict32(a.x - b.x)
-Base.:+(a::Strict32, b::Strict32) = Strict32(a.x + b.x)
-Base.:*(a::Strict32, b::Strict32) = Strict32(a.x * b.x)
-Base.:<(a::Strict32, b::Strict32) = a.x < b.x
-Base.:(<=)(a::Strict32, b::Strict32) = a.x <= b.x
-Base.:(==)(a::Strict32, b::Strict32) = a.x == b.x
-Base.isinf(a::Strict32) = isinf(a.x)
-Base.isfinite(a::Strict32) = isfinite(a.x)
-Base.isnan(a::Strict32) = isnan(a.x)
-Base.zero(::Type{Strict32}) = Strict32(0.0f0)
-Base.one(::Type{Strict32}) = Strict32(1.0f0)
+Base.promote_rule(::Type{Strict{F}}, ::Type{<:Integer}) where {F} = Strict{F}
+Base.abs(a::Strict{F}) where {F} = Strict{F}(abs(a.x))
+Base.:-(a::Strict{F}) where {F} = Strict{F}(-a.x)
+for op in (:-, :+, :*, :/)
+    @eval Base.$op(a::Strict{F}, b::Strict{F}) where {F} = Strict{F}($op(a.x, b.x))
+end
+for op in (:<, :(<=), :(==))
+    @eval Base.$op(a::Strict{F}, b::Strict{F}) where {F} = $op(a.x, b.x)
+end
+Base.isinf(a::Strict) = isinf(a.x)
+Base.isfinite(a::Strict) = isfinite(a.x)
+Base.isnan(a::Strict) = isnan(a.x)
+Base.zero(::Type{Strict{F}}) where {F} = Strict{F}(zero(F))
+Base.one(::Type{Strict{F}}) where {F} = Strict{F}(one(F))
 
 is_positive_inf(x, ::Type{T}) where {T} = x isa T && isinf(x) && x > zero(T)
 
@@ -54,25 +56,31 @@ floats = (Float16, Float32, Float64, BigFloat)
     @test !cache(T[1, 1], u0, u0)
 end
 
-@testset "strict Float32 type: $name" for (name, mode) in modes
-    T = Strict32
-    @test_throws ArgumentError T(Inf)
+strict_cases = ((Strict{Float32}, Inf), (Strict{Float64}, Inf32))
+
+@testset "strict type $T: $name" for (T, other_inf) in strict_cases, (name, mode) in modes
+    @test_throws ArgumentError T(other_inf)
 
     u0 = [T(1), T(1)]
     prob = NonlinearProblem((u, p) -> u, u0)
-    tol = T(1.0f-3)
+    tol = T(1) / T(100)
     cache = init(prob, mode, u0, u0; abstol = tol, reltol = tol)
     @test is_positive_inf(cache.best_objective_value, T)
 
     cache.best_objective_value = zero(T)
     reinit!(cache, u0, u0)
     @test is_positive_inf(cache.best_objective_value, T)
+
+    @test !cache([T(1), T(1)], u0, u0)
+    reinit!(cache, u0, u0)
+    @test cache([T(0), T(0)], u0, u0)
 end
 
-@testset "strict Float32 type, reinit! on its own: $name" for (name, mode) in modes
-    T = Strict32
+@testset "strict type $T, reinit! on its own: $name" for (T, _) in strict_cases,
+        (name, mode) in modes
+
     u0 = [T(1), T(1)]
-    tol = T(1.0f-3)
+    tol = T(1) / T(100)
     # Built without `init`, so the `reinit!` reset is checked independently of it.
     direct = NonlinearSolveBase.NonlinearTerminationModeCache(
         nothing, SciMLBase.ReturnCode.Default, tol, tol, zero(T), mode,
