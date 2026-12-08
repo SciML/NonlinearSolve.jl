@@ -221,7 +221,9 @@ end
 
 __scc_vector_sol_type(probs::AbstractVector, explicitfuns) = __scc_vector_sol_type(probs)
 
-function iteratively_build_sols(alg, probs::AbstractVector, explicitfuns::AbstractVector; kwargs...)
+function iteratively_build_sols(
+        alg, probs::AbstractVector, explicitfuns::Union{AbstractVector, Tuple}; kwargs...
+    )
     ST = __scc_vector_sol_type(probs, explicitfuns)
     sols = Vector{ST}(undef, length(probs))
     for i in eachindex(probs)
