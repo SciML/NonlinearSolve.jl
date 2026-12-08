@@ -22,6 +22,25 @@ both nonlinear and linear subproblems.
     `original` field of the returned solution. Default `Val(false)` to keep
     the return type simple (required for Enzyme AD compatibility). Set to
     `Val(true)` for debugging to inspect individual sub-solutions.
+
+### `FunctionWrapper` callbacks
+
+With vector-form blocks, the history passed to `explicitfuns!` does not have a
+concrete element type. An entry that is, or holds in its fields (e.g. as a closure
+capture), a `FunctionWrapper` typed on a view of the concrete block-solution type
+receives a copy of the history with that element type. An entry that also
+holds a wrapper accepting only the non-concrete history keeps that history.
+
+Such a wrapper is not found, and calling it throws a `MethodError`, when the entry
+reaches it through a global or through storage whose declared type does not name it
+(an `Any` field, a reassigned captured variable, a `Vector{Any}`). Capture the
+wrapper itself instead:
+
+```julia
+explicitfun = let w = wrapper
+    (p, sols) -> w(p, sols)
+end
+```
 """
 struct SCCAlg{N, L, S <: Val}
     nlalg::N
@@ -145,7 +164,8 @@ function __scc_explicitfun!(
     if !isconcretetype(ST)
         CT = ST{SciMLBase.ReturnCode.T}
         V = SubArray{CT, 1, Vector{CT}, Tuple{UnitRange{Int}}, true}
-        if __scc_requires_history(explicitfun, V, typeof(sols), 4)
+        if __scc_requires_history(explicitfun, V, typeof(sols), 4) &&
+                !__scc_requires_history(explicitfun, typeof(sols), V, 4)
             history = view(Vector{CT}(sols), 1:length(sols))
             SciMLBase.invoke_with_despecialized_parameters(explicitfun, (p, history))
             return nothing
@@ -345,13 +365,6 @@ far, in the *same* container representation `solve` itself builds up internally
 vector-form blocks) — `length(cache.sols)` is the number of blocks solved so far,
 and `cache.sols[i]`/indexing into it works exactly as the `sols` argument that a
 block's own `explicitfuns!` receives.
-
-For vector-form blocks, an entry of `explicitfuns!` that is, or holds in its
-fields (e.g. as a closure capture), a `FunctionWrapper` typed on a view of the
-concrete block-solution type receives a copy of the history with that element
-type. A wrapper reached through a global, or through a mutable object whose field
-or element types do not name it (an `Any` field, a boxed variable, a `Vector{Any}`),
-is not detected.
 
 ### Interface
 

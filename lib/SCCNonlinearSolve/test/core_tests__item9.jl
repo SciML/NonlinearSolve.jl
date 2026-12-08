@@ -87,6 +87,13 @@ end
     sol = solve(prob, NewtonRaphson())
     @test SciMLBase.successful_retcode(sol)
     @test sol.u == [2.0, 2.0, 2.0]
+
+    # A callback holding both kinds of wrapper may call either, so it keeps the shared history
+    choose(a, b) = (p, sols) -> isempty(p) ? a(p, sols) : b(p, sols)
+    prob = SciMLBase.SCCNonlinearProblem(
+        makeprobs(), [first_callback, choose(wrap(transfer), short)]
+    )
+    @test solve(prob, NewtonRaphson()).u == [2.0, 2.0]
 end
 
 @testset "callbacks holding mutable state" begin
