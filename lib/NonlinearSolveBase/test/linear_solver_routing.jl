@@ -60,7 +60,7 @@ res = lc_fact(; A = 2 .* A_fact, b, linu = u, reuse_A_if_factorization = false)
 @test res.u ≈ (2 .* A_fact) \ b
 @test stats_reuse.nfactors == 2
 
-# Singular matrix preserves ReturnCode.Singular through LinearSolveResult and DescentResult
+# The linear solver's retcode is carried by LinearSolveResult and DescentResult
 A_sing = [1.0 1.0; 1.0 1.0]
 lc_sing = NonlinearSolveBase.construct_linear_solver(
     nothing, LUFactorization(), copy(A_sing), copy(b[1:2]), copy(u[1:2]), nothing;
@@ -68,13 +68,13 @@ lc_sing = NonlinearSolveBase.construct_linear_solver(
 )
 res_sing = lc_sing(; A = A_sing, b = b[1:2], linu = u[1:2], reuse_A_if_factorization = false)
 @test !res_sing.success
-@test res_sing.retcode === ReturnCode.Singular
+@test res_sing.retcode === solve(LinearProblem(A_sing, b[1:2]), LUFactorization()).retcode
 @test res.retcode === ReturnCode.Success
 
 dr_pos = NonlinearSolveBase.DescentResult(zeros(2), missing, false, false, (;))
 @test dr_pos.linsolve_retcode === ReturnCode.Failure
 dr_kw = NonlinearSolveBase.DescentResult(;
     δu = zeros(2), success = false, linsolve_success = false,
-    linsolve_retcode = ReturnCode.Singular
+    linsolve_retcode = ReturnCode.Infeasible
 )
-@test dr_kw.linsolve_retcode === ReturnCode.Singular
+@test dr_kw.linsolve_retcode === ReturnCode.Infeasible

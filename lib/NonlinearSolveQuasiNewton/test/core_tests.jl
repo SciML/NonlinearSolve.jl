@@ -12,4 +12,4 @@
 @safetestset "reinit! resets the update rule state" include("core_tests__item12.jl")
 @safetestset "No-change reset requires every component to stall" include("core_tests__item13.jl")
 @safetestset "Broyden: linsolve keyword" include("core_tests__item14.jl")
-@safetestset "Broyden: singular retcode propagation" include("core_tests__item15.jl")
+@safetestset "Klement: singular retcode propagation" include("core_tests__item15.jl")

@@ -450,8 +450,8 @@ function InternalAPI.step!(
     if !descent_result.linsolve_success
         if new_jacobian
             # Jacobian Information is current and linear solve failed terminate the solve
-            cache.retcode = descent_result.linsolve_retcode === ReturnCode.Singular ?
-                ReturnCode.Singular : ReturnCode.InternalLinearSolveFailed
+            cache.retcode = descent_result.linsolve_retcode === SINGULAR_RETCODE ?
+                descent_result.linsolve_retcode : ReturnCode.InternalLinearSolveFailed
             cache.force_stop = true
             return
         else

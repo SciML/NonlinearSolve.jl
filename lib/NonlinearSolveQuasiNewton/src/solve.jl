@@ -400,8 +400,8 @@ function InternalAPI.step!(
             # Extremely pathological case. Jacobian was just initialized/reset and linear
             # solve failed. Should ideally never happen in practice unless true jacobian init
             # is used.
-            cache.retcode = descent_result.linsolve_retcode === ReturnCode.Singular ?
-                ReturnCode.Singular : ReturnCode.InternalLinearSolveFailed
+            cache.retcode = descent_result.linsolve_retcode === SINGULAR_RETCODE ?
+                descent_result.linsolve_retcode : ReturnCode.InternalLinearSolveFailed
             cache.force_stop = true
             return
         else

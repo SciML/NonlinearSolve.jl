@@ -341,8 +341,8 @@ function _box_linear_solve!(cache, J, b, scale, diagonal, lower_rhs)
     InternalAPI.reinit!(linear.lincache; u = _box_vector(cache.u), p = cache.p)
     result = linear.lincache(; A = linear.system, b = rhs, linu = zero(scale))
     if !result.success || !all(isfinite, result.u)
-        cache.retcode = result.retcode === ReturnCode.Singular ?
-            ReturnCode.Singular : ReturnCode.InternalLinearSolveFailed
+        cache.retcode = result.retcode === SINGULAR_RETCODE ?
+            result.retcode : ReturnCode.InternalLinearSolveFailed
         cache.force_stop = true
         return zero(scale)
     end

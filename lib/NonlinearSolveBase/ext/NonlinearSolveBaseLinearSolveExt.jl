@@ -13,6 +13,10 @@ using NonlinearSolveBase: NonlinearSolveBase, LinearSolveJLCache, LinearSolveRes
 
 Utils.is_extension_loaded(::Val{:LinearSolve}) = true
 
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
+    nothing
+
 function (cache::LinearSolveJLCache)(;
         A = nothing, b = nothing, linu = nothing,
         reuse_A_if_factorization = false, kwargs...
@@ -24,7 +28,7 @@ function (cache::LinearSolveJLCache)(;
     linu !== nothing && NonlinearSolveBase.set_lincache_u!(cache, linu)
 
     linres = solve!(cache.lincache)
-    if linres.retcode === ReturnCode.Failure || linres.retcode === ReturnCode.Singular ||
+    if linres.retcode === ReturnCode.Failure || linres.retcode === SINGULAR_RETCODE ||
             linres.retcode === ReturnCode.Infeasible ||
             linres.retcode === ReturnCode.APosterioriSafetyFailure
         return LinearSolveResult(; linres.u, success = false, retcode = linres.retcode)
