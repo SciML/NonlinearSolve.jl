@@ -111,7 +111,8 @@ function f_full(du, u, p)
     du[2] = sin(u[1] + u[2]) + u[2]
     du[3] = 2u[4] + u[3] + u[1]
     du[4] = u[5]^2 + u[4]
-    return du[5] = u[3]^2 + u[5]
+    du[5] = u[3]^2 + u[5]
+    return
 end
 ref_prob = NonlinearProblem(f_full, zeros(5))
 ref_sol = solve(ref_prob, NewtonRaphson())
@@ -121,4 +122,48 @@ ref_sol = solve(ref_prob, NewtonRaphson())
 if VERSION >= v"1.11"
     stats = @timed solve(sccprob, scc_alg)
     @test stats.compile_time == 0.0
+end
+
+@testset "Forwarding to an explicit FunctionWrapper" begin
+    forwarded_probs = [
+        NonlinearProblem(nf1, zeros(2), zeros(3)),
+        NonlinearProblem(nf2, zeros(3), zeros(3)),
+    ]
+    forward_calls = Ref(0)
+    function forward(p, sols)
+        forward_calls[] += 1
+        return ef2_wrapped(p, sols)
+    end
+    forwarded = SciMLBase.SCCNonlinearProblem(forwarded_probs, Any[explicitfun1_raw, forward])
+    sol = solve(forwarded, scc_alg_debug)
+    @test SciMLBase.successful_retcode(sol)
+    @test forward_calls[] == 1
+    @test forwarded_probs[2].p[1] == sol.original[1].u[1]
+    @test sol.u ≈ ref_sol.u atol = 1.0e-10
+    @test isconcretetype(eltype(sol.original))
+end
+
+struct SCCWrappedRetcode
+    code::SciMLBase.ReturnCode.T
+end
+
+Base.convert(::Type{SciMLBase.ReturnCode.T}, retcode::SCCWrappedRetcode) = retcode.code
+
+struct SCCWrappedRetcodeAlgorithm <: SciMLBase.AbstractNonlinearAlgorithm end
+
+function SciMLBase.solve(prob::NonlinearProblem, ::SCCWrappedRetcodeAlgorithm; kwargs...)
+    sol = solve(prob, NewtonRaphson(; autodiff = AutoFiniteDiff()); kwargs...)
+    retcode = length(prob.u0) == 2 ? SCCWrappedRetcode(sol.retcode) : sol.retcode
+    return SciMLBase.build_solution(prob, nothing, sol.u, sol.resid; retcode)
+end
+
+@testset "Different subsolution return-code types" begin
+    alg = SCCNonlinearSolve.SCCAlg(; nlalg = SCCWrappedRetcodeAlgorithm(), store_original = Val(true))
+    prob = SciMLBase.SCCNonlinearProblem(probs, [explicitfun1_raw, explicitfun2_raw])
+    sol = solve(prob, alg)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ ref_sol.u atol = 1.0e-10
+    for (subprob, subsol) in zip(probs, sol.original)
+        @test subsol.retcode === solve(subprob, alg.nlalg).retcode
+    end
 end

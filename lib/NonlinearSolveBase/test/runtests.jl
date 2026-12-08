@@ -326,9 +326,9 @@ run_tests(;
 
             # Vector{Float64} u0 — wraps.
             prob_f64 = NonlinearProblem(f, [1.0, 2.0], [0.5, 0.25])
-            @test NonlinearSolveBase.is_fw_wrapped(
-                NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_f64)
-            )
+            wrapped_f64 = NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_f64)
+            @test NonlinearSolveBase.is_fw_wrapped(wrapped_f64)
+            @test SciMLBase.unwrapped_f(wrapped_f64) === resid!
 
             # Vector{Dual} u0 — must NOT wrap.
             DualF = ForwardDiff.Dual{ForwardDiff.Tag{typeof(identity), Float64}, Float64, 2}
@@ -408,6 +408,8 @@ run_tests(;
 
         @safetestset "linsolve_identity!! workspace (#1020)" include("linsolve_workspace.jl")
 
+        @safetestset "oop jac return type error" include("jacobian_return_type.jl")
+
         @safetestset "Linear solver routing" include("linear_solver_routing.jl")
 
         @safetestset "Descent buffers start defined" include("descent_buffer_init.jl")
@@ -435,6 +437,12 @@ run_tests(;
         )
         @safetestset "safe_similar hands out zeroed buffers" include("safe_similar.jl")
         @safetestset "construct_extension_jac scalar and matrix u0" include("extension_jac.jl")
+        @safetestset "ForwardDiff Jacobians without fast scalar indexing" include(
+            "nonscalar_autodiff.jl"
+        )
+        @safetestset "Jacobian evaluation leaves the residual untouched" include(
+            "jacobian_private_fu.jl"
+        )
         @safetestset "Non-finite objective protective break" include(
             "nonfinite_objective.jl"
         )
