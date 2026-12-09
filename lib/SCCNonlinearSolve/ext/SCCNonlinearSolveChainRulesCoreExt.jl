@@ -11,6 +11,7 @@ function ChainRulesCore.rrule(
         sensealg::Union{Nothing, AbstractSensitivityAlgorithm},
         u0, p, alg::SCCAlg; kwargs...
     )
+    p = p === nothing || p === missing ? prob.p : p
     return _concrete_solve_adjoint(prob, alg, sensealg, u0, p, ChainRulesOriginator(); kwargs...)
 end
 

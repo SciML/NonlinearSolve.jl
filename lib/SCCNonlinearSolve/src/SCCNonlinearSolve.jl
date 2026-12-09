@@ -51,13 +51,17 @@ function CommonSolve.solve(
     return CommonSolve.solve(prob, SCCAlg(; nlalg = alg); sensealg, u0, p, kwargs...)
 end
 
+"""
+    solve(prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg; u0 = nothing, p = nothing, kwargs...)
+
+Solve the SCC blocks in order. Non-default `u0` and `p` overrides are applied
+as in `SciMLBase.remake`: `u0` is split across the blocks, and replacing `p`
+requires aliased parameters.
+"""
 function CommonSolve.solve(
         prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg;
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
     )
-    # Note: SCCNonlinearProblem does not have a u0 field - each subproblem has its own u0.
-    # The u0 parameter here is only used for AD hooks, not for actual solving.
-    p = p !== nothing ? p : prob.p
     return scc_solve_up(prob, sensealg, u0, p, alg; kwargs...)
 end
 
@@ -84,6 +88,7 @@ function CommonSolve.init(
         prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg;
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
     )
+    prob = __scc_apply_overrides(prob, u0, p)
     concrete_prob = __scc_concretize(prob)
     return SCCNonlinearCache(
         prob, concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1
@@ -106,7 +111,14 @@ function scc_solve_up(
         prob::SciMLBase.SCCNonlinearProblem, sensealg, u0, p, alg::SCCAlg;
         kwargs...
     )
+    prob = __scc_apply_overrides(prob, u0, p)
     return _scc_solve(__scc_concretize(prob), alg; kwargs...)
+end
+
+function __scc_apply_overrides(prob, u0, p)
+    u0 = something(u0, missing)
+    p = something(p, missing)
+    return u0 === missing && p === missing ? prob : SciMLBase.remake(prob; u0, p)
 end
 
 function __scc_concretize(prob::SciMLBase.SCCNonlinearProblem)
@@ -281,7 +293,8 @@ end
 """
     SCCNonlinearCache
 
-Cache returned by `init(prob::SCCNonlinearProblem, alg)`. An `SCCNonlinearProblem`
+Cache returned by `init(prob::SCCNonlinearProblem, alg; u0 = nothing, p = nothing)`.
+As with `solve`, overrides are applied using `SciMLBase.remake`. An `SCCNonlinearProblem`
 solves as an ordered sequence of block solves rather than through a single mutable
 nonlinear solver state, so this cache tracks progress through that sequence
 (which blocks are solved, and their solutions so far) instead of wrapping one
