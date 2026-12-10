@@ -48,8 +48,10 @@ end
 
 @testset "Initially converged residual with singular Jacobian" begin
     prob = NonlinearProblem((u, p) -> u .^ 2, zeros(2))
-    sol = solve(prob, NewtonRaphson(; linsolve = LUFactorization());
-        termination_condition = AbsTerminationMode())
+    sol = solve(
+        prob, NewtonRaphson(; linsolve = LUFactorization());
+        termination_condition = AbsTerminationMode()
+    )
     @test sol.retcode == ReturnCode.Success
     @test sol.u == zeros(2)
     @test iszero(sol.resid)
