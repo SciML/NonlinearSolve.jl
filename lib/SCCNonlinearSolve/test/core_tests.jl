@@ -6,3 +6,4 @@
 @safetestset "AutoDespecialize SCC subproblems" include("core_tests__item6.jl")
 @safetestset "Vector{Any} SCC container eltype is preserved" include("core_tests__item7.jl")
 @safetestset "init/step!/solve!/reinit! for SCCNonlinearProblem" include("core_tests__item8.jl")
+@safetestset "Callbacks typed on the concrete solution-history view" include("core_tests__item9.jl")

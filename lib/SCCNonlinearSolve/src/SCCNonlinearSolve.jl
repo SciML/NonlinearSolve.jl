@@ -2,6 +2,7 @@ module SCCNonlinearSolve
 
 import SciMLBase
 import CommonSolve
+import FunctionWrappers
 import NonlinearSolveBase
 import SymbolicIndexingInterface
 import SciMLBase: NonlinearProblem, NonlinearLeastSquaresProblem, LinearProblem
@@ -21,6 +22,25 @@ both nonlinear and linear subproblems.
     `original` field of the returned solution. Default `Val(false)` to keep
     the return type simple (required for Enzyme AD compatibility). Set to
     `Val(true)` for debugging to inspect individual sub-solutions.
+
+### `FunctionWrapper` callbacks
+
+With vector-form blocks, the history passed to `explicitfuns!` does not have a
+concrete element type. An entry that is, or holds in its fields (e.g. as a closure
+capture), a `FunctionWrapper` typed on a view of the concrete block-solution type
+receives a copy of the history with that element type. An entry that also
+holds a wrapper accepting only the non-concrete history keeps that history.
+
+Such a wrapper is not found, and calling it throws a `MethodError`, when the entry
+reaches it through a global or through storage whose declared type does not name it
+(an `Any` field, a reassigned captured variable, a `Vector{Any}`). Capture the
+wrapper itself instead:
+
+```julia
+explicitfun = let w = wrapper
+    (p, sols) -> w(p, sols)
+end
+```
 """
 struct SCCAlg{N, L, S <: Val}
     nlalg::N
@@ -130,10 +150,64 @@ probvec(prob::LinearProblem) = prob.b
 
 iteratively_build_sols(alg, sols; kwargs...) = sols
 
+function __scc_explicitfun!(explicitfun, p, sols)
+    SciMLBase.invoke_with_despecialized_parameters(explicitfun, (p, sols))
+    return nothing
+end
+
+# The history buffer leaves trailing `NonlinearSolution` parameters free, which signatures
+# spelling ten parameters rely on. `SubArray` is invariant in its element type, so a
+# callback declaring a view of the concrete solution type gets a copy with that type.
+function __scc_explicitfun!(
+        explicitfun, p, sols::SubArray{ST}
+    ) where {ST <: SciMLBase.NonlinearSolution}
+    if !isconcretetype(ST)
+        CT = ST{SciMLBase.ReturnCode.T}
+        V = SubArray{CT, 1, Vector{CT}, Tuple{UnitRange{Int}}, true}
+        if __scc_requires_history(explicitfun, V, typeof(sols), 4) &&
+                !__scc_requires_history(explicitfun, typeof(sols), V, 4)
+            history = view(Vector{CT}(sols), 1:length(sols))
+            SciMLBase.invoke_with_despecialized_parameters(explicitfun, (p, history))
+            return nothing
+        end
+    end
+    SciMLBase.invoke_with_despecialized_parameters(explicitfun, (p, sols))
+    return nothing
+end
+
+# Whether `f` is, or holds, a `FunctionWrapper` accepting a history of type `V` but not `D`.
+# Mutable values (`FunctionWrapper` is one) are judged by their declared field and element
+# types alone, since reading an atomic field this way throws.
+function __scc_requires_history(f, ::Type{V}, ::Type{D}, depth) where {V, D}
+    ismutable(f) && return __scc_declares_history(typeof(f), V, D, depth)
+    depth == 0 && return false
+    return any(1:nfields(f)) do i
+        isdefined(f, i) && __scc_requires_history(getfield(f, i), V, D, depth - 1)
+    end
+end
+
+function __scc_declares_history(::Type{T}, ::Type{V}, ::Type{D}, depth) where {T, V, D}
+    (depth == 0 || !isconcretetype(T)) && return false
+    return any(1:fieldcount(T)) do i
+        __scc_declares_history(fieldtype(T, i), V, D, depth - 1)
+    end
+end
+
+function __scc_declares_history(
+        ::Type{T}, ::Type{V}, ::Type{D}, depth
+    ) where {T <: AbstractArray, V, D}
+    # `eltype(Union{})` throws, and `Union{}` dispatches here
+    return depth > 0 && isconcretetype(T) && __scc_declares_history(eltype(T), V, D, depth - 1)
+end
+
+function __scc_declares_history(
+        ::Type{FunctionWrappers.FunctionWrapper{R, Tuple{P, A}}}, ::Type{V}, ::Type{D}, depth
+    ) where {R, P, A, V, D}
+    return V <: A && !(D <: A)
+end
+
 function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
-    SciMLBase.invoke_with_despecialized_parameters(
-        explicitfun, (prob.p, sols)
-    )
+    __scc_explicitfun!(explicitfun, prob.p, sols)
 
     _sol = if prob isa SciMLBase.LinearProblem
         A = prob.A
@@ -287,7 +361,7 @@ nonlinear solver state, so this cache tracks progress through that sequence
 (which blocks are solved, and their solutions so far) instead of wrapping one
 solver's internal iterate. `cache.sols` holds the per-block solutions recorded so
 far, in the *same* container representation `solve` itself builds up internally
-(a growing `Tuple` for tuple-form blocks; a concretely-typed, growing `Vector` for
+(a growing `Tuple` for tuple-form blocks; a growing `Vector` for
 vector-form blocks) — `length(cache.sols)` is the number of blocks solved so far,
 and `cache.sols[i]`/indexing into it works exactly as the `sols` argument that a
 block's own `explicitfuns!` receives.
