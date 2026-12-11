@@ -150,15 +150,9 @@ function _multistart_restoration(prob, u_stalled, alg, args...; kwargs...)
     end
 end
 
-function _multistart_mixed_shapes(prob)
-    fu = try
-        prob.f(prob.u0, prob.p)
-    catch err
-        _multistart_fatal(err) && rethrow()
-        return missing
-    end
-    return (prob.u0 isa Number) != (fu isa Number)
-end
+_multistart_mixed_shapes(::Number, ::Number) = false
+_multistart_mixed_shapes(::AbstractArray, ::AbstractArray) = false
+_multistart_mixed_shapes(_, _) = true
 
 function _multistart_build_solution(prob, alg, sol, stats; retcode = sol.retcode)
     return SciMLBase.build_solution(
@@ -202,32 +196,30 @@ function _solve_multistart(prob, alg, ::Val{bounded_default}, args...; kwargs...
     best_norm = Inf
     first_error = nothing
     warned = false
-    check_mixed_shapes = bounded_default && !SciMLBase.isinplace(prob) &&
+    # The residual's scalar/array category is only known from an evaluation, which has to
+    # follow initialization and may throw at a start like any other residual call.
+    shape_unknown = bounded_default && !SciMLBase.isinplace(prob) &&
         NonlinearSolveBase.get_postcondition(prob, kwargs) === nothing
     mixed_shape_fallback = false
     local_alg = alg.alg
     restoration_alg = alg.restoration_alg
-    start_idx = 1
 
-    while start_idx <= length(starts)
-        x = starts[start_idx]
+    for x in starts
         sub_prob = SciMLBase.remake(prob; u0 = _box_state(prob.u0, x))
         sol = try
+            if shape_unknown
+                fu = Utils.evaluate_f(sub_prob, sub_prob.u0)
+                stats.nf += 1
+                if _multistart_mixed_shapes(sub_prob.u0, fu)
+                    local_alg = restoration_alg = NonlinearSolvePolyAlgorithm((BoundedGaussNewton(),))
+                    mixed_shape_fallback = true
+                end
+                shape_unknown = false
+            end
             SciMLBase.__solve(sub_prob, local_alg, args...; sub_kwargs...)
         catch err
             _multistart_fatal(err) && rethrow()
             first_error === nothing && (first_error = err)
-            if check_mixed_shapes
-                mixed_shapes = _multistart_mixed_shapes(sub_prob)
-                check_mixed_shapes = mixed_shapes === missing
-                if mixed_shapes === true
-                    local_alg = restoration_alg = NonlinearSolvePolyAlgorithm((BoundedGaussNewton(),))
-                    mixed_shape_fallback = true
-                    first_error = nothing
-                    continue
-                end
-            end
-            start_idx += 1
             continue
         end
         sol.stats !== nothing && (stats = Base.merge(stats, sol.stats))
@@ -264,7 +256,6 @@ function _solve_multistart(prob, alg, ::Val{bounded_default}, args...; kwargs...
         if resid_norm < best_norm
             best, best_norm = sol, resid_norm
         end
-        start_idx += 1
     end
 
     if best === nothing
