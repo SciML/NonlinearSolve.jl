@@ -365,6 +365,16 @@ function _run_cache_to_completion!(
         cache::AbstractNonlinearSolveCache, step_observer = nothing
     )
     cache.retcode == ReturnCode.InitialFailure && return cache
+    if get_nsteps(cache) == 0 && not_terminated(cache)
+        tc = get_termination_cache(cache)
+        if tc isa NonlinearTerminationModeCache && residual_only_termination_mode(tc.mode)
+            # init/reinit! already evaluated the residual at the initial iterate. Avoid
+            # taking a Newton step (and possibly factorizing a singular Jacobian at an
+            # exact root) when a history-free residual criterion is already satisfied.
+            u = get_u(cache)
+            check_and_update!(tc, cache, get_fu(cache), u, u, tc.mode)
+        end
+    end
     while not_terminated(cache)
         CommonSolve.step!(cache)
         _observe_nonlinear_step!(step_observer, cache)
