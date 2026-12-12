@@ -2,6 +2,18 @@ using SciMLTesting, NonlinearSolveBase, Test
 using NonlinearSolveBase: AbstractNonlinearProblem, NonlinearProblem, SciMLBase
 import ForwardDiff, SparseArrays
 
+@testset "ForwardDiff interception API" begin
+    @static if VERSION >= v"1.11"
+        for name in (:forwarddiff_solve, :forwarddiff_init)
+            @test Base.ispublic(NonlinearSolveBase.InternalAPI, name)
+        end
+    end
+    run_api_docs(
+        NonlinearSolveBase.InternalAPI;
+        docs_src = joinpath(@__DIR__, "../../../../docs/src"),
+    )
+end
+
 
 run_qa(
     NonlinearSolveBase;
@@ -31,7 +43,8 @@ run_qa(
         # API; the main module reaches Base/Core/LinearAlgebra/FunctionWrappers internals).
         # __init / __solve / has_initialization_data dropped here: now public in SciMLBase.
         #   SciMLBase: ChainRulesOriginator, DAEInitializationAlgorithm, EnzymeOriginator,
-        #     NonNumberEltypeError, OverrideInitData, Void, get_root_indp, has_colorvec,
+        #     NonConcreteEltypeError, NonNumberEltypeError, OverrideInitData, Void,
+        #     get_root_indp, has_colorvec,
         #     isdualtype, set_mooncakeoriginator_if_mooncake, specialization
         #   ForwardDiff: Dual, Partials, Tag, can_dual, derivative, gradient, jacobian,
         #     partials, pickchunksize, value
@@ -47,7 +60,7 @@ run_qa(
         all_qualified_accesses_are_public = (;
             ignore = (
                 :ChainRulesOriginator, :DAEInitializationAlgorithm, :EnzymeOriginator,
-                :NonNumberEltypeError, :OverrideInitData, :Void,
+                :NonConcreteEltypeError, :NonNumberEltypeError, :OverrideInitData, :Void,
                 :get_root_indp, :has_colorvec, :isdualtype,
                 :set_mooncakeoriginator_if_mooncake, :specialization,
                 :Chunk, :Dual, :Partials, :Tag, :can_dual, :derivative, :gradient, :jacobian,
