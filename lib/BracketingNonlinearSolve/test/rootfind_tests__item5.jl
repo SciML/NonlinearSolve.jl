@@ -54,8 +54,10 @@ end
     @test rational_step4(x1, g(x1), x2, g(x2), xl, g(xl), xr, g(xr)) ≈ r rtol = 1.0e-14
     @test rational_step(x1, g(x1), x2, g(x2), xl, g(xl)) ≈ r rtol = 1.0e-14
     # Units: the step depends only on ratios of residuals and of distances
-    @test rational_step4(1.0e-9x1, 1.0e7f(x1), 1.0e-9x2, 1.0e7f(x2), 1.0e-9xl, 1.0e7f(xl),
-        1.0e-9xr, 1.0e7f(xr)) ≈ 1.0e-9r rtol = 1.0e-12
+    @test rational_step4(
+        1.0e-9x1, 1.0e7f(x1), 1.0e-9x2, 1.0e7f(x2), 1.0e-9xl, 1.0e7f(xl),
+        1.0e-9xr, 1.0e7f(xr)
+    ) ≈ 1.0e-9r rtol = 1.0e-12
     # A zero y2 falls back to the secant, with no NaN
     @test rational_step4(x1, -1.0, x2, 0.0, xl, -2.0, xr, 1.0) == x2
 end
