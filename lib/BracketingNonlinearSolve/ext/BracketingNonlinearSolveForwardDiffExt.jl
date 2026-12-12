@@ -5,7 +5,8 @@ using ForwardDiff: ForwardDiff, Dual, Partials
 using NonlinearSolveBase: nonlinearsolve_forwarddiff_solve, nonlinearsolve_dual_solution
 using SciMLBase: SciMLBase, IntervalNonlinearProblem, IntervalNonlinearFunction
 
-using BracketingNonlinearSolve: Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB
+using BracketingNonlinearSolve: Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB,
+    NewtonBisection
 
 const DualIntervalNonlinearProblem{
     T,
@@ -15,7 +16,7 @@ const DualIntervalNonlinearProblem{
     uType, iip, <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
 } where {uType, iip}
 
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
+for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection)
     @eval function CommonSolve.solve(
             prob::DualIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
             kwargs...
@@ -43,7 +44,7 @@ const DualBothIntervalNonlinearProblem{
     <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
 } where {iip}
 
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
+for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection)
     @eval function CommonSolve.solve(
             prob::DualBothIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
             kwargs...
@@ -72,6 +73,7 @@ end
 # We compute this by evaluating f at the root and a nearby offset point, then applying
 # the secant formula in Dual arithmetic. The offset uses sqrt(ε) spacing so the secant
 # slope is well-conditioned (unlike machine-precision brackets where rounding dominates).
+# For NewtonBisection, ∂f/∂t at the root comes from `jac` instead.
 # Using the same Dual tag T as the tspan avoids introducing a foreign tag that would
 # conflict with the caller's type system (e.g. ODE interpolant buffers typed for T).
 
@@ -83,18 +85,19 @@ const DualTspanIntervalNonlinearProblem{
     iip, <:Tuple{Dual{T, V, P}, Dual{T, V, P}},
 } where {iip}
 
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
+for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBisection)
     @eval function CommonSolve.solve(
             prob::DualTspanIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
             kwargs...
         ) where {T, V, P}
-        # Strip Duals from tspan and f returns for the solver
+        # Strip Duals from tspan and f returns (and its derivative) for the solver
         tspan = (ForwardDiff.value(prob.tspan[1]), ForwardDiff.value(prob.tspan[2]))
         f_orig = prob.f
         f_stripped(t, p) = ForwardDiff.value(f_orig(t, p))
-        newprob = IntervalNonlinearProblem{false}(
-            IntervalNonlinearFunction{false}(f_stripped), tspan, prob.p; prob.kwargs...
-        )
+        jac_stripped = SciMLBase.has_jac(f_orig) ?
+            (t, p) -> ForwardDiff.value(f_orig.jac(t, p)) : nothing
+        newf = IntervalNonlinearFunction{false}(f_stripped; jac = jac_stripped)
+        newprob = IntervalNonlinearProblem{false}(newf, tspan, prob.p; prob.kwargs...)
         sol = CommonSolve.solve(newprob, alg, args...; kwargs...)
 
         # Check if f's closure captures Dual-valued state (mixed case).
@@ -102,7 +105,10 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
         # without type conflicts. The Dual return comes from the closure's state.
         f_at_root = f_orig(sol.u, prob.p)
 
-        if f_at_root isa Dual{T, V, P}
+        if f_at_root isa Dual{T, V, P} && alg isa NewtonBisection
+            # Mixed case, with ∂f/∂t from `jac`
+            partials = -ForwardDiff.partials(f_at_root) / ForwardDiff.value(T, f_orig.jac(sol.u, prob.p))
+        elseif f_at_root isa Dual{T, V, P}
             # Mixed case: apply implicit function theorem via Dual secant step.
             # Evaluate f at the root (where f ≈ 0) and a nearby offset point
             # to get an accurate secant slope for df/dt.
