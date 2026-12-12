@@ -168,7 +168,7 @@ function InternalAPI.solve!(
         rmul = transpose(Utils.safe_vec(cache.u_cache))
     else
         denom = cache.internalnorm(cache.dfu)^2
-        rmul = transpose(Utils.safe_vec(cache.dfu))
+        rmul = Utils.safe_vec(cache.dfu)'
     end
     denom = ifelse(iszero(denom), T(1.0e-5), denom)
     @bb @. cache.du_cache = (du - cache.J⁻¹dfu) / denom
@@ -198,7 +198,7 @@ function InternalAPI.solve!(
     else
         denom = cache.internalnorm(cache.dfu)^2
         denom = ifelse(iszero(denom), T(1.0e-5), denom)
-        @bb @. J⁻¹_diag += (du - J⁻¹_diag * cache.dfu) * cache.dfu / denom
+        @bb @. J⁻¹_diag += (du - J⁻¹_diag * cache.dfu) * conj(cache.dfu) / denom
     end
     @bb copyto!(cache.dfu, fu)
     return Diagonal(vec(J⁻¹_diag))

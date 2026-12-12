@@ -20,7 +20,8 @@ run_tests(;
         @safetestset "Native bounded methods" include("native_bounded_tests.jl")
         include("rootfind_tests.jl")
         include("sparsity_tests.jl")
-        return @safetestset "SciMLOperator Jacobians" include("operator_jacobian.jl")
+        @safetestset "SciMLOperator Jacobians" include("operator_jacobian.jl")
+        return @safetestset "JLArray default AD without scalar indexing" include("jlarray_autodiff_tests.jl")
     end,
     groups = Dict("NativeBounds" => (() -> @safetestset "Native bounded methods" include("native_bounded_tests.jl"))),
     all = ["Core"],

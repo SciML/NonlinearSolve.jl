@@ -345,3 +345,25 @@ end
         @test sol.retcode == code
     end
 end
+
+@testset "LevenbergMarquardt first trial uses the current cost" begin
+    function first_trial(u, curvature)
+        residual(x, p) = 1 + x + p * x^2
+        jac(x, p) = 1 + 2p * x
+        return solve(
+            NonlinearLeastSquaresProblem(NonlinearFunction(residual; jac), u, curvature),
+            LevenbergMarquardt(; disable_geodesic = Val(true));
+            maxiters = 1, termination_condition = AbsNormTerminationMode(abs)
+        )
+    end
+    u = 0.0f0
+    compiled = Reactant.@compile first_trial(Reactant.ConcreteRNumber(u), Reactant.ConcreteRNumber(2.0f0))
+    @testset for (curvature, expected) in ((2.0f0, -0.5f0), (3.0f0, 0.0f0))
+        for sol in (first_trial(u, curvature), compiled(Reactant.ConcreteRNumber(u), Reactant.ConcreteRNumber(curvature)))
+            x = Float32(sol.u)
+            @test x == expected
+            @test Float32(sol.resid) == 1 + x + curvature * x^2 == 1.0f0
+            @test sol.retcode == ReturnCode.MaxIters
+        end
+    end
+end
