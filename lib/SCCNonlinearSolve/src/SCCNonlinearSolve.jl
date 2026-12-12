@@ -315,17 +315,18 @@ block's own `explicitfuns!` receives.
     requirement on `p`) before resetting progress on the updated problem.
 
 Zygote and ForwardDiff can differentiate the first `step!` on a fresh or
-reinitialized cache when the block solve supports the backend. The ChainRules
-step rules reject caches with recorded block solutions. ForwardDiff rejects
-dual values when advancing a partly stepped cache. Enzyme rejects AD through
-`step!` for all cache states. Vector-backed caches require an AD backend or
-rule that handles array mutation.
+reinitialized tuple-backed cache when the block solve supports the backend.
+The default ChainRules step rules reject vector-backed caches and caches
+with recorded block solutions. ForwardDiff rejects dual values when advancing
+a vector-backed or partly stepped cache. Enzyme rejects AD through `step!`
+for all cache states.
 
 Differentiate `solve!` on a fresh or reinitialized cache to include every block
 in the derivative. In this state, `ChainRulesCore.rrule(solve!, cache)` returns
 `nothing`, so AD engines trace `solve!` or use a more specific downstream rule.
 Once the cache has recorded block solutions, that `rrule` call throws an
-`ArgumentError`.
+`ArgumentError`. Differentiating `solve!` on a vector-backed cache requires
+an AD backend or rule that handles array mutation.
 
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
@@ -362,7 +363,7 @@ function _scc_step!(
     cache.idx > length(probs) && return cache
     i = cache.idx
     block = probs[i]
-    check_step_duals = check_ad && (i != 1 || !isempty(cache.sols))
+    check_step_duals = check_ad && (probs isa AbstractVector || i != 1 || !isempty(cache.sols))
     if check_step_duals
         _check_step_duals((prob.p, values(cache.kwargs), values(kwargs), block.p, probvec(block)))
     end

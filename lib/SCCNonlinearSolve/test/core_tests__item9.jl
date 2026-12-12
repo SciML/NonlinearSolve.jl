@@ -30,6 +30,23 @@ const step_error = ArgumentError(
     "Differentiating step! on an SCCNonlinearCache is unsupported. Differentiate solve! on a fresh or reinitialized cache instead."
 )
 
+@testset "AD rejects a vector-backed first SCC step before mutation" begin
+    @testset "$differentiate" for differentiate in (ForwardDiff.derivative, Zygote.gradient)
+        p = [1.0]
+        block = NonlinearProblem((u, target) -> u .- first(target), SVector(0.0), p)
+        increment!(p, sols) = (p[1] += 1.0; nothing)
+        prob = SCCNonlinearProblem([block], [increment!])
+        cache = init(prob, SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+        root(x) = only(step!(cache; target = x).sols[1].u)
+
+        @test_throws step_error differentiate(root, 3.0)
+        @test p == [1.0]
+        @test cache.idx == 1
+        @test isempty(cache.sols)
+        @test only(step!(cache).sols[1].u) == 2.0
+    end
+end
+
 @testset "SCC step differentiation ($container)" for container in (Tuple, collect)
     for (steps, reset) in ((0, false), (1, false), (2, false), (2, true))
         cache = init(coupled_problem([2.0], container), SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
@@ -37,7 +54,7 @@ const step_error = ArgumentError(
         reset && reinit!(cache)
         block_count = reset ? 0 : steps
         recorded_sols = cache.sols
-        if iszero(block_count)
+        if iszero(block_count) && container === Tuple
             @test rrule(step!, cache) === nothing
             @test rrule(step!, cache, :ignored; abstol = 1.0e-8) === nothing
             @test frule((NoTangent(), NoTangent()), step!, cache) === nothing
@@ -51,7 +68,7 @@ const step_error = ArgumentError(
         @test cache.idx == block_count + 1
         @test length(cache.sols) == block_count
         @test cache.sols === recorded_sols
-        if iszero(block_count)
+        if iszero(block_count) && container === Tuple
             for advance! in (step!, c -> step!(c, :ignored; abstol = 1.0e-8))
                 result, _ = Zygote.pullback(advance!, cache)
                 @test result === cache
@@ -184,6 +201,21 @@ struct CustomRuleBlockAlgorithm <: SciMLBase.AbstractNonlinearAlgorithm end
 
 function SciMLBase.solve(prob::NonlinearProblem, ::CustomRuleBlockAlgorithm; kwargs...)
     return SciMLBase.solve(prob, AnalyticBlockAlgorithm(); kwargs...)
+end
+
+function ChainRulesCore.rrule(
+        ::typeof(step!), cache::SCCNonlinearCache{<:SCCAlg{CustomRuleBlockAlgorithm}}
+    )
+    return step!(cache), _ -> (NoTangent(), NoTangent())
+end
+
+@testset "Zygote uses a downstream step! rule on a vector-backed cache" begin
+    block = NonlinearProblem((u, p) -> u .- p, SVector(0.0), 2.0)
+    prob = SCCNonlinearProblem([block], [Returns(nothing)])
+    cache = init(prob, SCCAlg(; nlalg = CustomRuleBlockAlgorithm()))
+    result, back = Zygote.pullback(c -> only(step!(c).sols[1].u), cache)
+    @test result == 2.0
+    @test back(1.0) == (nothing,)
 end
 
 function ChainRulesCore.rrule(
