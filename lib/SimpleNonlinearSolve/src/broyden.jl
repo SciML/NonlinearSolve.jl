@@ -39,7 +39,7 @@ function SciMLBase.__solve(
     _alias_u0 = alias === nothing ? alias_u0 : Utils.get_alias_u0(alias, alias_u0)
     x = NLBUtils.maybe_unaliased(prob.u0, _alias_u0)
     fx = NLBUtils.evaluate_f(prob, x)
-    T = promote_type(eltype(fx), eltype(x))
+    T = real(promote_type(eltype(fx), eltype(x)))
 
     iszero(fx) &&
         return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)

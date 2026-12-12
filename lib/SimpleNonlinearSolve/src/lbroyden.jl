@@ -159,13 +159,13 @@ function internal_static_solve(
 
     U, Vᵀ = init_low_rank_jacobian(vec(x), vec(fx), alg.threshold)
 
-    abstol = NonlinearSolveBase.get_tolerance(x, abstol, eltype(x))
+    abstol = NonlinearSolveBase.get_tolerance(x, abstol, real(eltype(x)))
 
     xo, δx, fo, δf = x, -fx, fx, fx
 
     ls_cache = _linesearch_cache(prob, alg.linesearch, fx, x; kwargs...)
 
-    T = promote_type(eltype(x), eltype(fx))
+    T = real(promote_type(eltype(x), eltype(fx)))
     if alg.alpha === nothing
         fx_norm = L2_NORM(fx)
         x_norm = L2_NORM(x)
