@@ -191,14 +191,15 @@ of specifying a trust region radius.
   - `b_uphill`: a factor that determines if a step is accepted or rejected. The standard
     choice in the Levenberg-Marquardt method is to accept all steps that decrease the cost
     and reject all steps that increase the cost. Although this is a natural and safe choice,
-    it is often not the most efficient. Therefore downhill moves are always accepted, but
-    uphill moves are only conditionally accepted. To decide whether an uphill move will be
-    accepted at each iteration ``i``, we compute
+    it is often not the most efficient. Finite downhill moves are always accepted. A finite
+    equal-cost step is accepted if it changes the iterate and the velocity alignment is
+    nonnegative, with no previous velocity or a zero velocity treated as neutral. To decide
+    whether an uphill move will be accepted at each iteration ``i``, we compute
     ``\\beta_i = \\cos(v_{\\text{new}}, v_{\\text{old}})``, which denotes the cosine angle
     between the proposed velocity ``v_{\\text{new}}`` and the velocity of the last accepted
-    step ``v_{\\text{old}}``. The idea is to accept uphill moves if the angle is small. To
-    specify, uphill moves are accepted if
-    ``(1-\\beta_i)^{b_{\\text{uphill}}} C_{i+1} \\le C_i``, where ``C_i`` is the cost at
+    step ``v_{\\text{old}}`` using the Euclidean norm, independent of the residual norm.
+    Finite uphill moves are accepted only if ``\\beta_i > 0``, ``b_{\\text{uphill}} > 0``,
+    and ``(1-\\beta_i)^{b_{\\text{uphill}}} C_{i+1} < C_i``, where ``C_i`` is the cost at
     iteration ``i``. Reasonable choices for `b_uphill` are `1.0` or `2.0`, with
     `b_uphill = 2.0` allowing higher uphill moves than `b_uphill = 1.0`. When
     `b_uphill = 0.0`, no uphill moves will be accepted. Defaults to `1.0`. See Section 4 of
@@ -218,7 +219,7 @@ function InternalAPI.init(
     @bb u_cache = similar(u)
     @bb fu_cache = similar(fu)
     return LevenbergMarquardtTrustRegionCache(
-        f, p, T(Inf), v, T(Inf), internalnorm, T(alg.β_uphill), false,
+        f, p, v, real(zero(T)), internalnorm, real(T(alg.β_uphill)), false,
         u_cache, fu_cache, stats
     )
 end
@@ -227,9 +228,8 @@ end
     AbstractTrustRegionMethodCache
     f
     p
-    loss_old
     v_cache
-    norm_v_old
+    velocity_scale_old
     internalnorm
     β_uphill
     last_step_accepted::Bool
@@ -243,8 +243,7 @@ function InternalAPI.reinit!(
     )
     cache.p = p
     @bb copyto!(cache.v_cache, u0)
-    cache.loss_old = oftype(cache.loss_old, Inf)
-    cache.norm_v_old = oftype(cache.norm_v_old, Inf)
+    cache.velocity_scale_old = zero(cache.velocity_scale_old)
     return cache.last_step_accepted = false
 end
 
@@ -253,21 +252,56 @@ function InternalAPI.solve!(
     )
     # This should be true if Geodesic Acceleration is being used
     v = hasfield(typeof(descent_stats), :v) ? descent_stats.v : δu
-    norm_v = cache.internalnorm(v)
-    β = dot(v, cache.v_cache) / (norm_v * cache.norm_v_old)
+    velocity_scale = if eltype(v) <: Complex
+        maximum(x -> max(abs(real(x)), abs(imag(x))), v; init = real(zero(eltype(v))))
+    else
+        LinearAlgebra.norm(v, Inf)
+    end
 
+    cache.last_step_accepted = false
     @bb @. cache.u_cache = u + δu
+    finite_iterate = cache.u_cache isa Number ? isfinite(cache.u_cache) :
+        all(isfinite, cache.u_cache)
+    if !finite_iterate || !isfinite(velocity_scale)
+        return false, cache.u_cache, fu
+    end
+
     cache.fu_cache = Utils.evaluate_f!!(cache.f, cache.fu_cache, cache.u_cache, cache.p)
     cache.stats.nf += 1
+    finite_residual = cache.fu_cache isa Number ? isfinite(cache.fu_cache) :
+        all(isfinite, cache.fu_cache)
+    finite_residual || return false, cache.u_cache, cache.fu_cache
 
     loss = cache.internalnorm(cache.fu_cache)
+    loss_old = cache.internalnorm(fu)
 
-    if (1 - β)^cache.β_uphill * loss ≤ cache.loss_old  # Accept Step
-        cache.last_step_accepted = true
-        cache.norm_v_old = norm_v
-        @bb copyto!(cache.v_cache, v)
+    cache.last_step_accepted = if !isfinite(loss)
+        false
+    elseif loss < loss_old
+        true
     else
-        cache.last_step_accepted = false
+        velocity_scale_old = cache.velocity_scale_old
+        β = if iszero(velocity_scale_old) || iszero(velocity_scale)
+            zero(velocity_scale)
+        else
+            # Scale first so the Euclidean lengths are representable before normalization.
+            v_unit = v ./ velocity_scale
+            v_old_unit = cache.v_cache ./ velocity_scale_old
+            norm_v = LinearAlgebra.norm(v_unit)
+            norm_v_old = LinearAlgebra.norm(v_old_unit)
+            @bb @. v_unit = v_unit / norm_v
+            @bb @. v_old_unit = v_old_unit / norm_v_old
+            clamp(real(dot(v_unit, v_old_unit)), -1, 1)
+        end
+        if loss == loss_old
+            β ≥ 0 && cache.u_cache != u
+        else
+            β > 0 && cache.β_uphill > 0 && (1 - β)^cache.β_uphill * loss < loss_old
+        end
+    end
+    if cache.last_step_accepted
+        cache.velocity_scale_old = velocity_scale
+        @bb copyto!(cache.v_cache, v)
     end
 
     return cache.last_step_accepted, cache.u_cache, cache.fu_cache

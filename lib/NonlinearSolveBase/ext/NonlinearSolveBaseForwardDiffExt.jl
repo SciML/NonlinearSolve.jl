@@ -17,9 +17,60 @@ using NonlinearSolveBase: NonlinearSolveBase, Utils, InternalAPI,
     NonlinearSolvePolyAlgorithm, NonlinearSolveForwardDiffCache,
     NonlinearSolveTag, is_fw_wrapped
 
-import NonlinearSolveBase: wrapfun_iip, standardize_forwarddiff_tag
+import NonlinearSolveBase: wrapfun_iip, standardize_forwarddiff_tag, jacobian_batch_width,
+    prepare_forwarddiff_batch
 
 const DI = DifferentiationInterface
+
+function jacobian_batch_width(
+        ::Union{AutoForwardDiff{nothing}, AutoPolyesterForwardDiff{nothing}}, n
+    )
+    return jacobian_batch_width(ForwardDiff.Chunk(max(1, n)))
+end
+jacobian_batch_width(::ForwardDiff.Chunk{N}) where {N} = Val(N)
+
+struct ForwardDiffJacobianBatch{F, T, X, Y}
+    f::F
+    tag::Type{T}
+    dual_u::X
+    dual_fu::Y
+end
+
+function prepare_forwarddiff_batch(
+        ::Val{B}, f, fu, autodiff::Union{AutoForwardDiff, AutoPolyesterForwardDiff}, u
+    ) where {B}
+    tag = isnothing(autodiff.tag) ? ForwardDiff.Tag(f, eltype(u)) : autodiff.tag
+    T = typeof(tag)
+    dual_u = similar(u, Dual{T, eltype(u), B})
+    dual_fu = SciMLBase.isinplace(f) ? similar(fu, Dual{T, eltype(fu), B}) : nothing
+    return ForwardDiffJacobianBatch(f, T, dual_u, dual_fu)
+end
+
+function (batch::ForwardDiffJacobianBatch{F, T})(
+        dest, u, columns, directions, p
+    ) where {F, T}
+    (; f, dual_u, dual_fu) = batch
+    if first(columns) == 1
+        dual_u .= eltype(dual_u).(u)
+    end
+    u_vector, dual_vector = vec(u), vec(dual_u)
+    values = view(u_vector, columns .+ (firstindex(u_vector) - 1))
+    active = view(dual_vector, columns .+ (firstindex(dual_vector) - 1))
+    seeds = length(columns) == length(directions) ? directions :
+        map(direction -> view(direction, 1:length(columns)), directions)
+    active .= Dual{T}.(values, seeds...)
+    y = if dual_fu === nothing
+        f(dual_u, p)
+    else
+        f(dual_fu, dual_u, p)
+        dual_fu
+    end
+    partial_at(y, i) = ForwardDiff.partials(T, y, i)
+    dest .= partial_at.(vec(y), transpose(1:size(dest, 2)))
+    # All rows outside the next batch must have zero partials.
+    active .= eltype(dual_u).(values)
+    return dest
+end
 
 _cache_storage_type(
     ::FunctionWrappersWrappers.FunctionWrappersWrapper{FW, P, CS}

@@ -44,3 +44,23 @@ using ForwardDiff
         @test sol.left ≈ sqrt(2.0) atol = 1.0e-3 rtol = 1.0e-3
     end
 end
+
+@testset "Invalid brackets and exact endpoints" for alg in (
+        Alefeld(), Bisection(), Brent(), Falsi(), ITP(), Ridder(), ModAB(), nothing,
+    )
+    for tspan in ((0.5, 2.0), (2.0, 0.5))
+        prob = IntervalNonlinearProblem{false}((u, p) -> u^2 + 1, tspan)
+        sol = @test_logs (:warn,) match_mode = :any solve(prob, alg)
+        @test sol.retcode == ReturnCode.InitialFailure
+        @test (sol.left, sol.right) == tspan
+    end
+
+    for (tspan, retcode) in (
+            (1.0, 2.0) => ReturnCode.ExactSolutionLeft,
+            (0.0, 1.0) => ReturnCode.ExactSolutionRight,
+        )
+        sol = solve(IntervalNonlinearProblem{false}((u, p) -> u - 1, tspan), alg)
+        @test sol.retcode == retcode
+        @test sol.u == 1.0
+    end
+end
