@@ -314,13 +314,18 @@ block's own `explicitfuns!` receives.
     are chunked and distributed across blocks, and the `parameters_alias`
     requirement on `p`) before resetting progress on the updated problem.
 
-Differentiating `step!` raises an `ArgumentError`. Differentiate `solve!` on a
-fresh or reinitialized cache to include every block in the derivative: there,
-`ChainRulesCore.rrule(solve!, cache)` returns `nothing`, so AD engines trace
-`solve!` or use a more specific downstream rule. Once the cache has recorded
-block solutions (after `step!` or a previous `solve!`), that `rrule` call throws
-an `ArgumentError`; call `reinit!(cache)` first. Vector-backed caches require an
-AD backend or rule that handles array mutation.
+Zygote and ForwardDiff can differentiate the first `step!` on a fresh or
+reinitialized cache when the block solve supports the backend. The ChainRules
+step rules reject caches with recorded block solutions. ForwardDiff rejects
+dual values when advancing a partly stepped cache. Enzyme rejects AD through
+`step!` for all cache states. Vector-backed caches require an AD backend or
+rule that handles array mutation.
+
+Differentiate `solve!` on a fresh or reinitialized cache to include every block
+in the derivative. In this state, `ChainRulesCore.rrule(solve!, cache)` returns
+`nothing`, so AD engines trace `solve!` or use a more specific downstream rule.
+Once the cache has recorded block solutions, that `rrule` call throws an
+`ArgumentError`.
 
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
@@ -357,7 +362,8 @@ function _scc_step!(
     cache.idx > length(probs) && return cache
     i = cache.idx
     block = probs[i]
-    if check_ad
+    check_step_duals = check_ad && (i != 1 || !isempty(cache.sols))
+    if check_step_duals
         _check_step_duals((prob.p, values(cache.kwargs), values(kwargs), block.p, probvec(block)))
     end
     sols_so_far = probs isa Tuple ? cache.sols : view(cache.sols, 1:(i - 1))
@@ -365,7 +371,7 @@ function _scc_step!(
         cache.alg, block, prob.explicitfuns![i], sols_so_far;
         cache.kwargs..., kwargs...
     )
-    check_ad && _check_step_duals(_sol.u)
+    check_step_duals && _check_step_duals(_sol.u)
     if probs isa Tuple
         cache.sols = (cache.sols..., _sol)
     else

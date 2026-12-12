@@ -37,14 +37,28 @@ const step_error = ArgumentError(
         reset && reinit!(cache)
         block_count = reset ? 0 : steps
         recorded_sols = cache.sols
-        @test_throws step_error rrule(step!, cache)
-        @test_throws step_error rrule(step!, cache, :ignored; abstol = 1.0e-8)
-        @test_throws step_error frule((NoTangent(), NoTangent()), step!, cache)
-        @test_throws step_error Zygote.pullback(step!, cache)
-        @test_throws step_error Zygote.pullback(c -> step!(c, :ignored; abstol = 1.0e-8), cache)
+        if iszero(block_count)
+            @test rrule(step!, cache) === nothing
+            @test rrule(step!, cache, :ignored; abstol = 1.0e-8) === nothing
+            @test frule((NoTangent(), NoTangent()), step!, cache) === nothing
+        else
+            @test_throws step_error rrule(step!, cache)
+            @test_throws step_error rrule(step!, cache, :ignored; abstol = 1.0e-8)
+            @test_throws step_error frule((NoTangent(), NoTangent()), step!, cache)
+            @test_throws step_error Zygote.pullback(step!, cache)
+            @test_throws step_error Zygote.pullback(c -> step!(c, :ignored; abstol = 1.0e-8), cache)
+        end
         @test cache.idx == block_count + 1
         @test length(cache.sols) == block_count
         @test cache.sols === recorded_sols
+        if iszero(block_count)
+            for advance! in (step!, c -> step!(c, :ignored; abstol = 1.0e-8))
+                result, _ = Zygote.pullback(advance!, cache)
+                @test result === cache
+                @test only(cache.sols[1].u) == 2.0
+                reinit!(cache)
+            end
+        end
     end
 end
 
@@ -96,11 +110,21 @@ end
     keyword_root(p) = only(step!(single_block_cache(0.0); target = p).sols[1].u)
     for root in (step_root, keyword_root)
         @test root(2.0) == 2.0
-        @test_throws step_error Zygote.gradient(root, 2.0)
-        @test_throws step_error ForwardDiff.derivative(root, 2.0)
+        @test Zygote.gradient(root, 2.0) == (1.0,)
+        @test ForwardDiff.derivative(root, 2.0) == 1.0
     end
     p = [2.0]
-    @test_throws step_error Zygote.gradient(() -> keyword_root(p[1]), Zygote.Params([p]))
+    @test Zygote.gradient(() -> keyword_root(p[1]), Zygote.Params([p]))[p] == [1.0]
+end
+
+@testset "ForwardDiff rejects a step on a partly stepped SCC cache" begin
+    cache = init(coupled_problem([2.0]), SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+    step!(cache)
+    recorded_sols = cache.sols
+    next_root(p) = only(step!(cache; target = p).sols[2].u)
+    @test_throws step_error ForwardDiff.derivative(next_root, 2.0)
+    @test cache.idx == 2
+    @test cache.sols === recorded_sols
 end
 
 @testset "step! on a completed cache is a no-op for $(typeof(p))" for p in (2.0, ForwardDiff.Dual(2.0, 1.0))
@@ -136,7 +160,7 @@ end
                 return only(cache.sols[1].u) + only(cache.sols[2].u)
             end
             @test recorded_roots(2.0) == 6.0
-            if (first!, second!) === (solve!, solve!)
+            if second! === solve!
                 @test Zygote.gradient(recorded_roots, 2.0) == (3.0,)
             else
                 @test_throws step_error Zygote.gradient(recorded_roots, 2.0)
