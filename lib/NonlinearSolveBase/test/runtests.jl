@@ -115,6 +115,21 @@ run_tests(;
                 @test cache.retcode == SciMLBase.ReturnCode.Stalled
             end
 
+            @testset "real default tolerance: u0::$(typeof(u0))" for u0 in (
+                    SA[1.0 + 2.0im, 2.0 - 1.0im], SA[1.0f0 + 2.0f0im], 1.0 + 2.0im,
+                )
+                T = eltype(u0)
+                tol = NonlinearSolveBase.get_tolerance(u0, nothing, T)
+                @test tol isa real(T)
+                @test tol == NonlinearSolveBase.get_tolerance(u0, nothing, real(T))
+
+                prob = SciMLBase.NonlinearProblem((u, p) -> u, u0)
+                mode = NonlinearSolveBase.AbsNormTerminationMode(Base.Fix1(maximum, abs))
+                cache = SciMLBase.init(prob, mode, u0, u0)
+                @test cache.abstol === tol
+                @test cache.reltol === tol
+            end
+
             @testset "protective_threshold measures against the initial residual" begin
                 mode = NonlinearSolveBase.AbsNormSafeTerminationMode(
                     Base.Fix1(maximum, abs); protective_threshold = 1.0
