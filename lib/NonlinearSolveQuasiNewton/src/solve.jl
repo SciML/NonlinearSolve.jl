@@ -294,7 +294,10 @@ function SciMLBase.__init(
 
         trace = NonlinearSolveBase.init_nonlinearsolve_trace(
             prob, alg, u, fu, J, du;
-            uses_jacobian_inverse = inverted_jac, kwargs...
+            uses_jac_inverse = Val(
+                NonlinearSolveBase.jacobian_initialized_preinverted(initialization_cache.alg)
+            ),
+            kwargs...
         )
 
         cache = QuasiNewtonCache(

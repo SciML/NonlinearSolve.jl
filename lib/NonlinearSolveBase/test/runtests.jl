@@ -406,6 +406,7 @@ run_tests(;
         @safetestset "Non-finite objective protective break" include(
             "nonfinite_objective.jl"
         )
+        @safetestset "Tracing Jacobian and condition numbers" include("tracing.jl")
 
         return @safetestset "Dense LU refactorization allocations" include(
             "lu_refactorization_allocs.jl"

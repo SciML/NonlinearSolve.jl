@@ -223,6 +223,14 @@ function init_nonlinearsolve_trace(
     )
 end
 
+_materialize_trace_jacobian(J) = J
+function _materialize_trace_jacobian(A::Utils.Pinv)
+    hasmethod(LinearAlgebra.pinv, Tuple{typeof(A.J)}) && return LinearAlgebra.pinv(A.J)
+    @warn lazy"`pinv` not defined for $(typeof(A.J)). Jacobian will not be inverted when \
+           tracing." maxlog = 1
+    return A.J
+end
+
 function init_nonlinearsolve_trace(
         prob::AbstractNonlinearProblem, alg, show_trace::Val,
         trace_level::NonlinearSolveTracing, store_trace::Val, u, fu, J, δu,
@@ -233,8 +241,14 @@ function init_nonlinearsolve_trace(
         str = Utils.clean_sprint_struct(alg, 0)
         Base.printstyled(str, "\n\n"; color = :green, bold = true)
     end
-    J = uses_jac_inverse isa Val{true} ?
-        (trace_level.trace_mode isa Val{:minimal} ? J : LinearAlgebra.pinv(J)) : J
+    J = if uses_jac_inverse isa Val{true} &&
+            !(show_trace isa Val{false} && store_trace isa Val{false}) &&
+            !(trace_level.trace_mode isa Val{:minimal}) &&
+            !isnothing(J)
+        _materialize_trace_jacobian(Utils.Pinv(J))
+    else
+        J
+    end
     history = init_trace_history(prob, show_trace, trace_level, store_trace, u, fu, J, δu)
     return NonlinearSolveTrace(show_trace, store_trace, history, trace_level, prob)
 end
@@ -278,7 +292,7 @@ function update_trace!(
             NonlinearSolveTraceEntry(trace.prob, iter, fu, δu .* α, missing, missing)
         else
             if !isnothing(J)
-                J = convert(AbstractArray, J)
+                J = _materialize_trace_jacobian(J)
             end
             if trace.trace_level.trace_mode isa Val{:condition_number}
                 NonlinearSolveTraceEntry(trace.prob, iter, fu, δu .* α, J, missing)
@@ -297,13 +311,17 @@ function update_trace!(cache, α = true; uses_jac_inverse = Val(false))
     trace === missing && return nothing
 
     J = Utils.safe_getproperty(cache, Val(:J))
+    if J === missing
+        jac_cache = Utils.safe_getproperty(cache, Val(:jac_cache))
+        J = jac_cache === missing ? missing : Utils.safe_getproperty(jac_cache, Val(:J))
+    end
     du = SciMLBase.get_du(cache)
     return if J === missing
         update_trace!(
             trace, cache.nsteps + 1, get_u(cache), get_fu(cache), nothing, du, α
         )
     else
-        J = uses_jac_inverse isa Val{true} ? Utils.Pinv(cache.J) : cache.J
+        J = uses_jac_inverse isa Val{true} ? Utils.Pinv(J) : J
         update_trace!(trace, cache.nsteps + 1, get_u(cache), get_fu(cache), J, du, α)
     end
 end
