@@ -40,3 +40,22 @@ end
         @test abs(sol.u - T(0.3)) ≤ abstol
     end
 end
+
+@testset "4-point rational step is exact for its model" begin
+    using BracketingNonlinearSolve: rational_step, rational_step4
+    # f(x) = (x - r) / (p*x^2 + q*x + s) through the bracket (0, 1) and dropped endpoints on
+    # both sides. The step lands inside the clamp, so it gives the root exactly.
+    r = 0.3
+    f = x -> (x - r) / (x^2 + 0.5x + 1)
+    x1, x2, xl, xr = 0.0, 1.0, -0.5, 1.75
+    @test rational_step4(x1, f(x1), x2, f(x2), xl, f(xl), xr, f(xr)) ≈ r rtol = 1.0e-14
+    # The 3-point model is the special case p = 0
+    g = x -> (x - r) / (0.5x + 1)
+    @test rational_step4(x1, g(x1), x2, g(x2), xl, g(xl), xr, g(xr)) ≈ r rtol = 1.0e-14
+    @test rational_step(x1, g(x1), x2, g(x2), xl, g(xl)) ≈ r rtol = 1.0e-14
+    # Units: the step depends only on ratios of residuals and of distances
+    @test rational_step4(1.0e-9x1, 1.0e7f(x1), 1.0e-9x2, 1.0e7f(x2), 1.0e-9xl, 1.0e7f(xl),
+        1.0e-9xr, 1.0e7f(xr)) ≈ 1.0e-9r rtol = 1.0e-12
+    # A zero y2 falls back to the secant, with no NaN
+    @test rational_step4(x1, -1.0, x2, 0.0, xl, -2.0, xr, 1.0) == x2
+end
