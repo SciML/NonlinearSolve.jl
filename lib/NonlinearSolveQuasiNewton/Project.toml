@@ -1,7 +1,7 @@
 name = "NonlinearSolveQuasiNewton"
 uuid = "9a2c21bd-3a47-402d-9113-8faf9a0ee114"
 authors = ["Avik Pal <avikpal@mit.edu> and contributors"]
-version = "1.16.0"
+version = "1.16.1"
 
 [deps]
 ArrayInterface = "4fba245c-0d91-5ea0-9b3e-6abc04ee57a9"
@@ -43,10 +43,10 @@ LinearAlgebra = "1.10"
 LinearSolve = "5.4"
 MaybeInplace = "0.1.4"
 NonlinearProblemLibrary = "0.1.2"
-NonlinearSolveBase = "2.56"
+NonlinearSolveBase = "2.58"
 PrecompileTools = "1.2"
 Reexport = "1.2.2"
-SciMLBase = "3.37"
+SciMLBase = "3.59"
 SciMLLogging = "2"
 SciMLOperators = "1.24"
 StableRNGs = "1"

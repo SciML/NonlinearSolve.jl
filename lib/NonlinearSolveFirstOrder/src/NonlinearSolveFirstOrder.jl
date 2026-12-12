@@ -54,6 +54,10 @@ using FiniteDiff: FiniteDiff    # Default Finite Difference Method
 using ForwardDiff: ForwardDiff, Dual  # Default Forward Mode AD
 using Sobol: Sobol
 
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
+    nothing
+
 include("jacobian_reuse.jl")
 include("solve.jl")
 include("raphson.jl")
