@@ -10,6 +10,11 @@
 A low-overhead implementation of a trust-region solver. This method is non-allocating on
 scalar and static array problems.
 
+The trust-region model is real-valued, so complex `u0` is not supported and `solve` throws
+an `ArgumentError`. To solve a complex problem, reformulate it in real variables by
+stacking the real and imaginary parts of both the unknowns and the residual, e.g.
+`u = [real(z); imag(z)]` with residual `[real(r); imag(r)]`.
+
 ### Keyword Arguments
 
   - `autodiff`: determines the backend used for the Jacobian. Defaults to `nothing` (i.e.
@@ -69,6 +74,14 @@ function SciMLBase.__solve(
     _alias_u0 = alias === nothing ? alias_u0 : Utils.get_alias_u0(alias, alias_u0)
     x = NLBUtils.maybe_unaliased(prob.u0, _alias_u0)
     T = eltype(x)
+    T <: Complex && throw(
+        ArgumentError(
+            "SimpleTrustRegion does not support complex `u0` because its trust-region \
+            model is real-valued. Reformulate the problem in real variables by stacking \
+            the real and imaginary parts of the unknowns and of the residual, e.g. \
+            `u = [real(z); imag(z)]` with residual `[real(r); imag(r)]`."
+        )
+    )
     # `nothing` defaults become literals of type `T`, so a Float32 solve carries no
     # Float64 values (devices without fp64, e.g. oneAPI/Metal, reject any double).
     Δₘₐₓ = alg.max_trust_radius === nothing ? zero(T) : T(alg.max_trust_radius)

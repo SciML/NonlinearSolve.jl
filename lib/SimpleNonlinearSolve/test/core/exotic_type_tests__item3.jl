@@ -1,0 +1,49 @@
+using SimpleNonlinearSolve, StaticArrays, Test
+
+f(u, p) = u .- p
+f!(du, u, p) = (du .= u .- p)
+jac(u, p) = [1.0 + 0im 0; 0 1]
+
+p = ComplexF64[1 + 2im, 2 - im]
+
+@testset "SimpleTrustRegion complex problems" begin
+    @testset "complex u0 is rejected: $(name)" for (name, prob) in (
+            "scalar" => NonlinearProblem{false}(f, 0.0im, 1.0 + 2.0im),
+            "ComplexF32 scalar" => NonlinearProblem{false}(f, 0.0f0im, 1.0f0 + 2.0f0im),
+            "Vector" => NonlinearProblem{false}(f, zeros(ComplexF64, 2), p),
+            "in-place Vector" => NonlinearProblem{true}(f!, zeros(ComplexF64, 2), p),
+            "SVector" => NonlinearProblem{false}(
+                f, zero(SVector{2, ComplexF64}), SVector{2}(p)
+            ),
+            "analytic jac" => NonlinearProblem(
+                NonlinearFunction{false}(f; jac), zeros(ComplexF64, 2), p
+            ),
+            "least squares" => NonlinearLeastSquaresProblem(
+                NonlinearFunction{false}(f; jac), zeros(ComplexF64, 2), p
+            ),
+            "u0 already a root" => NonlinearProblem{false}(f, copy(p), p),
+        )
+        for alg in (
+                SimpleTrustRegion(),
+                SimpleTrustRegion(; initial_trust_radius = 2.0, max_trust_radius = 4.0),
+                SimpleTrustRegion(; nlsolve_update_rule = Val(true)),
+            )
+            err = try
+                solve(prob, alg)
+                nothing
+            catch e
+                e
+            end
+            @test err isa ArgumentError
+            @test err isa ArgumentError && occursin("real and imaginary parts", err.msg)
+        end
+    end
+
+    @testset "stacked real and imaginary formulation" begin
+        p_stacked = [real(p); imag(p)]
+        prob = NonlinearProblem{false}(f, zeros(4), p_stacked)
+        sol = solve(prob, SimpleTrustRegion())
+        @test SciMLBase.successful_retcode(sol)
+        @test complex.(sol.u[1:2], sol.u[3:4]) ≈ p
+    end
+end
