@@ -164,6 +164,12 @@ NonlinearSolveBase.@internal_caches(
     :jac_cache, :descent_cache, :linesearch_cache, :trustregion_cache, :forcing_cache
 )
 
+function maybe_unwrap_trustregion_prob(prob, alg, vjp_autodiff, jvp_autodiff)
+    return NonlinearSolveBase.maybe_unwrap_prob_for_enzyme(
+        prob, vjp_autodiff, jvp_autodiff
+    )
+end
+
 function SciMLBase.__init(
         prob::AbstractNonlinearProblem, alg::GeneralizedFirstOrderAlgorithm, args...;
         stats = NLStats(0, 0, 0, 0, 0), alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = false), maxiters = 1000,
@@ -210,11 +216,15 @@ function SciMLBase.__init(
         verbose = NonlinearVerbosity(verbose)
     end
 
-    # Enzyme cannot differentiate through FunctionWrappers' llvmcall.
-    # Create unwrapped prob for all AD-related constructions when using Enzyme.
-    _ad_prob = NonlinearSolveBase.maybe_unwrap_prob_for_enzyme(
-        prob, alg.autodiff, alg.jvp_autodiff, alg.vjp_autodiff
-    )
+    # `construct_jacobian_cache` unwraps AutoSpecialize for the backend it consumes, but
+    # it cannot unpack despecialized parameters.
+    _ad_prob = if SciMLBase.specialization(prob.f) === SciMLBase.AutoSpecialize
+        prob
+    else
+        NonlinearSolveBase.maybe_unwrap_prob_for_enzyme(
+            prob, alg.autodiff, alg.jvp_autodiff, alg.vjp_autodiff
+        )
+    end
 
     timer = get_timer_output()
     @static_timeit timer "cache construction" begin
@@ -286,8 +296,11 @@ function SciMLBase.__init(
             _tr_jvp_ad = NonlinearSolveBase.standardize_forwarddiff_tag(
                 alg.jvp_autodiff, _ad_prob
             )
+            _tr_prob = maybe_unwrap_trustregion_prob(
+                _ad_prob, alg.trustregion, _tr_vjp_ad, _tr_jvp_ad
+            )
             trustregion_cache = InternalAPI.init(
-                _ad_prob, alg.trustregion, _ad_prob.f, fu, u, _ad_prob.p;
+                _tr_prob, alg.trustregion, _tr_prob.f, fu, u, _tr_prob.p;
                 vjp_autodiff = _tr_vjp_ad, jvp_autodiff = _tr_jvp_ad,
                 stats, internalnorm, abstol, reltol, kwargs...
             )
@@ -313,19 +326,24 @@ function SciMLBase.__init(
                 alg.jvp_autodiff
             end
             _ls_ad = NonlinearSolveBase.standardize_forwarddiff_tag(ls_ad, _ad_prob)
+            _ls_prob = NonlinearSolveBase.maybe_unwrap_prob_for_enzyme(_ad_prob, _ls_ad)
             linesearch_cache = CommonSolve.init(
-                _ad_prob, alg.linesearch, fu, u; stats, internalnorm,
+                _ls_prob, alg.linesearch, fu, u; stats, internalnorm,
                 autodiff = _ls_ad, kwargs...
             )
             globalization = Val(:LineSearch)
         end
 
         if has_forcing
+            _forcing_ad = ifelse(
+                provided_jvp_autodiff, alg.jvp_autodiff, alg.vjp_autodiff
+            )
+            _forcing_prob = NonlinearSolveBase.maybe_unwrap_prob_for_enzyme(
+                _ad_prob, _forcing_ad
+            )
             forcing_cache = InternalAPI.init(
-                _ad_prob, alg.forcing, _ad_prob.f, fu, u, _ad_prob.p; stats, internalnorm,
-                autodiff = ifelse(
-                    provided_jvp_autodiff, alg.jvp_autodiff, alg.vjp_autodiff
-                ),
+                _forcing_prob, alg.forcing, _forcing_prob.f, fu, u, _forcing_prob.p;
+                stats, internalnorm, autodiff = _forcing_ad,
                 verbose,
                 kwargs...
             )
