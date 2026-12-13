@@ -237,17 +237,26 @@ The `AutoForwardDiff`-specific dispatch is provided by the ForwardDiff extension
 """
 standardize_forwarddiff_tag(ad, prob) = ad
 
-"""
-    prepare_autospecialized_problem(prob, ad, wrap::Bool)
+_can_stamp_autospecialize_backend(::AutoForwardDiff{CS, Nothing}) where {CS} =
+    CS === nothing || CS == 1
+_can_stamp_autospecialize_backend(ad) = false
 
-Prepare an AutoSpecialize problem and its Jacobian backend for a solver. When `wrap`
-is true, concretize the problem and match the backend tag to its residual wrapper.
-Otherwise, restore the original residual if it is wrapped. Returns `(prob, ad)`.
 """
-function prepare_autospecialized_problem(prob, ad, wrap::Bool)
-    if wrap
+    prepare_autospecialized_problem(prob, ad, wrap::Bool; jacobian_uses_ad = true)
+
+Return the prepared problem and Jacobian backend as `(prob, ad)`. When `wrap` is
+true, an untagged `AutoForwardDiff` backend with automatic or single-partial chunk
+size is matched to the residual wrapper. Other backends, including explicitly tagged
+`AutoForwardDiff`, are returned unchanged with the original residual.
+
+Pass `jacobian_uses_ad = false` when the solver uses an analytic Jacobian and the
+residual does not need to accept AD inputs. This allows wrapping without changing
+the backend. When `wrap` is false, the original residual is restored if wrapped.
+"""
+function prepare_autospecialized_problem(prob, ad, wrap::Bool; jacobian_uses_ad = true)
+    if wrap && (!jacobian_uses_ad || _can_stamp_autospecialize_backend(ad))
         prob = get_concrete_problem(prob)
-        return prob, standardize_forwarddiff_tag(ad, prob)
+        return prob, jacobian_uses_ad ? standardize_forwarddiff_tag(ad, prob) : ad
     end
     f = prob.f.f
     is_fw_wrapped(f) || return prob, ad

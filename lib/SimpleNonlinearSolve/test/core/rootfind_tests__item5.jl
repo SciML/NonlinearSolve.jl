@@ -21,24 +21,31 @@ end
 @testset "AutoSpecialize wrapping in SimpleNewtonRaphson" begin
     sq!(du, u, p) = (du .= u .^ 2 .- p; nothing)
     sq2!(du, u, p) = (du .= u .* u .- p; nothing)
+    function prepare(prob)
+        prob = convert(SciMLBase.ImmutableNonlinearProblem, prob)
+        alg = SimpleNonlinearSolve.configure_autodiff(prob, SimpleNewtonRaphson())
+        return first(SimpleNonlinearSolve.maybe_autospecialize(prob, alg))
+    end
 
-    # Distinct residuals share one wrapped function type.
-    sol1 = solve(NonlinearProblem(sq!, [1.0, 1.0], 4.0), SimpleNewtonRaphson())
-    sol2 = solve(NonlinearProblem(sq2!, [1.0, 1.0], 9.0), SimpleNewtonRaphson())
+    prob1 = NonlinearProblem(sq!, [1.0, 1.0], 4.0)
+    prob2 = NonlinearProblem(sq2!, [1.0, 1.0], 9.0)
+    sol1 = solve(prob1, SimpleNewtonRaphson())
+    sol2 = solve(prob2, SimpleNewtonRaphson())
     @test SciMLBase.successful_retcode(sol1) && sol1.u ≈ [2.0, 2.0]
     @test SciMLBase.successful_retcode(sol2) && sol2.u ≈ [3.0, 3.0]
-    @test typeof(sol1.prob.f) === typeof(sol2.prob.f)
+    prepared1 = prepare(prob1)
+    @test typeof(prepared1.f) === typeof(prepare(prob2).f)
 
-    wrapped = solve(NonlinearProblem(sq!, ones(8), 4.0), SimpleNewtonRaphson())
+    wrapped = prepare(NonlinearProblem(sq!, ones(8), 4.0))
     for alg in (
             SimpleNewtonRaphson(; autodiff = AutoForwardDiff(; tag = ForwardDiff.Tag(identity, Float64))),
             SimpleNewtonRaphson(; autodiff = AutoForwardDiff(; chunksize = 4)),
             SimpleTrustRegion(),
         )
-        reused = solve(wrapped.prob, alg)
+        reused = solve(wrapped, alg)
         @test SciMLBase.successful_retcode(reused) && reused.u ≈ fill(2.0, 8)
     end
-    matrix_f = SciMLBase.remake(sol1.prob.f; resid_prototype = zeros(2, 1))
+    matrix_f = SciMLBase.remake(prepared1.f; resid_prototype = zeros(2, 1))
     matrix_prob = NonlinearLeastSquaresProblem(matrix_f, [1.0, 1.0], 4.0)
     matrix_sol = solve(matrix_prob, SimpleNewtonRaphson())
     @test SciMLBase.successful_retcode(matrix_sol) && matrix_sol.u ≈ [2.0, 2.0]
@@ -79,9 +86,36 @@ end
     @test !isempty(npartials) && all(==(4), npartials)
 
     empty!(npartials)
-    wrapped = solve(NonlinearProblem(sq_record!, ones(8), 4.0), SimpleNewtonRaphson())
-    empty!(npartials)
-    reused = solve(wrapped.prob, SimpleNewtonRaphson(; autodiff = AutoForwardDiff(; chunksize = 4)))
+    wrapped = prepare(NonlinearProblem(sq_record!, ones(8), 4.0))
+    reused = solve(wrapped, SimpleNewtonRaphson(; autodiff = AutoForwardDiff(; chunksize = 4)))
     @test SciMLBase.successful_retcode(reused) && reused.u ≈ fill(2.0, 8)
     @test !isempty(npartials) && all(==(4), npartials)
+end
+
+@testset "SimpleNewtonRaphson returns the original residual" begin
+    sq!(du, u, p) = (du .= u .^ 2 .- p; nothing)
+    prob = NonlinearProblem(sq!, ones(2), [1.0, 1.0])
+    p = [4.0, 9.0]
+    sol = solve(prob, SimpleNewtonRaphson(); p)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.prob.p === p
+    @test ForwardDiff.jacobian((r, u) -> sol.prob.f(r, u, sol.prob.p), zeros(2), sol.u) ≈
+        [4.0 0.0; 0.0 6.0]
+
+    remade = SciMLBase.remake(sol.prob; p = Float32[9, 16])
+    resid = zeros(2)
+    remade.f(resid, sol.u, remade.p)
+    @test resid ≈ [-5.0, -7.0]
+end
+
+@testset "SimpleNewtonRaphson returns the original residual after initialization failure" begin
+    sq!(du, u, p) = (du .= u .^ 2 .- p; nothing)
+    aux = NonlinearLeastSquaresProblem((u, p) -> [u[1] - 1, u[1] + 1], [1.0])
+    initdata = SciMLBase.OverrideInitData(aux, nothing, nothing, nothing)
+    f = NonlinearFunction(sq!; initialization_data = initdata)
+    prob = NonlinearProblem(f, ones(2), [4.0, 9.0])
+    sol = solve(prob, SimpleNewtonRaphson(); initializealg = SciMLBase.OverrideInit(; nlsolve = SimpleGaussNewton()))
+    @test sol.retcode === ReturnCode.InitialFailure
+    @test ForwardDiff.jacobian((r, u) -> sol.prob.f(r, u, sol.prob.p), zeros(2), sol.u) ==
+        [2.0 0.0; 0.0 2.0]
 end

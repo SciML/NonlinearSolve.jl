@@ -41,17 +41,12 @@ end
 function maybe_autospecialize(prob, alg::SimpleNewtonRaphson)
     SciMLBase.isinplace(prob) || return prob, alg
     SciMLBase.specialization(prob.f) === SciMLBase.AutoSpecialize || return prob, alg
-    ad = alg.autodiff
-    wrap = SciMLBase.has_jac(prob.f) || restampable_ad(ad)
-    prob, ad = NonlinearSolveBase.prepare_autospecialized_problem(prob, ad, wrap)
+    prob, ad = NonlinearSolveBase.prepare_autospecialized_problem(
+        prob, alg.autodiff, true; jacobian_uses_ad = !SciMLBase.has_jac(prob.f)
+    )
     @set! alg.autodiff = ad
     return prob, alg
 end
-
-# Only an untagged AutoForwardDiff can be restamped to match the wrapper, whose duals
-# carry a single partial; an explicitly requested larger chunk keeps the raw path.
-restampable_ad(::AutoForwardDiff{CS, Nothing}) where {CS} = CS === nothing || CS == 1
-restampable_ad(_) = false
 
 function SciMLBase.__solve(
         prob::Union{ImmutableNonlinearProblem, NonlinearLeastSquaresProblem},

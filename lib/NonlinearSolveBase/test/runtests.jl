@@ -261,6 +261,21 @@ run_tests(;
             @test outp === adp
         end
 
+        @safetestset "AutoSpecialize preparation preserves explicit ForwardDiff tags" begin
+            using ADTypes, DifferentiationInterface, ForwardDiff, NonlinearSolveBase, SciMLBase
+
+            resid!(r, u, p) = (r .= u .^ 2 .- p; nothing)
+            prob = NonlinearProblem(resid!, ones(2), [4.0, 9.0])
+            ad = AutoForwardDiff(; tag = ForwardDiff.Tag(identity, Float64))
+            prepared, prepared_ad = NonlinearSolveBase.prepare_autospecialized_problem(
+                prob, ad, true
+            )
+            @test prepared_ad === ad
+            @test DifferentiationInterface.jacobian(
+                (r, u) -> prepared.f(r, u, prepared.p), zeros(2), prepared_ad, ones(2)
+            ) == [2.0 0.0; 0.0 2.0]
+        end
+
         @safetestset "AutoDePSpecialize opaque-p" include("autodepspecialize.jl")
 
         @safetestset "AutoDespecialize dynamic-p" include("autodespecialize.jl")
