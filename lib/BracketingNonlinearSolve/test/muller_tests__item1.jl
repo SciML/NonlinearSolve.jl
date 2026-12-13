@@ -155,10 +155,12 @@ end
     tspan = (0.0 * DQ.u"m", 2.0 * DQ.u"m")
     si = (x, _) -> 1.0e-6 * (DQ.ustrip(x)^3 - 2) * DQ.u"m"
     km = (x, p) -> DQ.uconvert(DQ.us"km", si(x, p))
+    # DynamicQuantities 1.0 defines `uexpand` for symbolic units only
+    in_si = q -> DQ.dimension(q) isa DQ.AbstractSymbolicDimensions ? DQ.uexpand(q) : q
     sols = map((si, km)) do f
         sol = solve(IntervalNonlinearProblem{false}(f, tspan), Muller(); abstol)
         @test SciMLBase.successful_retcode(sol)
-        @test DQ.uexpand(abs(sol.resid)) ≤ abstol
+        @test in_si(abs(sol.resid)) ≤ abstol
         # |f'| ≈ 4.8e-6 at the root, so a residual below 1e-8 m puts x within ~2e-3 m of it
         @test abs(sol.u - cbrt(2.0) * DQ.u"m") ≤ 3.0e-3 * DQ.u"m"
         sol
