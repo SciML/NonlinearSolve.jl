@@ -69,6 +69,26 @@ end
             @test ForwardDiff.derivative(r -> root(r).u, r) ≈ 1 atol = 1.0e-3
         end
     end
+
+    # `f` stores `x` in a buffer typed for the caller's Dual (as ODE interpolant caches do),
+    # so the sensitivity at the root must be taken with that Dual type, not a nested one
+    gbuf = function (θ)
+        buf = Vector{typeof(θ)}(undef, 1)
+        f = (x, _) -> (buf[1] = x; buf[1]^2 - θ)
+        return solve(IntervalNonlinearProblem(f, (0.0, 2.0)), ModAB(); abstol = 1.0e-12).u
+    end
+    @test ForwardDiff.derivative(gbuf, 2.0) ≈ 1 / (2 * sqrt(2.0)) rtol = 1.0e-10
+
+    # Several partials, and a tag that is not a `ForwardDiff.Tag`
+    gθ = θ -> solve(
+        IntervalNonlinearProblem((x, _) -> x > θ[1] ? θ[2] * (x - θ[1]) : x - θ[1], (0.0, 1.0)),
+        ModAB(); abstol = 1.0e-12
+    ).u
+    @test ForwardDiff.gradient(gθ, [0.3, 40.0]) ≈ [1.0, 0.0] atol = 1.0e-10
+    θd = ForwardDiff.Dual{Nothing}(0.3, 1.0)
+    fd = (x, _) -> x > θd ? 30 * (x - θd) : x - θd
+    sol = solve(IntervalNonlinearProblem(fd, (0.0, 1.0)), ModAB(); abstol = 1.0e-12)
+    @test ForwardDiff.partials(sol.u, 1) ≈ 1 atol = 1.0e-10
 end
 
 @testset "Falsi keeps the bracket when the residual is below abstol" begin

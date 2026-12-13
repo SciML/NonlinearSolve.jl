@@ -22,24 +22,27 @@ end
 # The root `x` of a residual with Duals captured by `f` (e.g. `θ -> solve(...).u` under
 # `ForwardDiff.derivative`). The partials carried through the iterations converge to the
 # sensitivity of the root only where the steps do (on smooth residuals); on a kink at the
-# root they keep a path-dependent error. One evaluation of `f` at the value of `x`, seeded
-# with a new tag, gives both ∂f/∂θ (the partials of the value) and ∂f/∂x (the new partial),
-# taken on the same side of the root, so the implicit function theorem gives
-# dx/dθ = -(∂f/∂θ) / (∂f/∂x). Where ∂f/∂x is zero or not finite, the carried partials are
-# kept. The new tag must order after `T`, which only `ForwardDiff.Tag`s guarantee, so other
-# tags (e.g. `Nothing`) keep the carried partials too.
-function BracketingNonlinearSolve.root_tangent(
-        f::F, x::Dual{T, V, N}
-    ) where {F, T <: ForwardDiff.Tag, V, N}
-    xc = Dual{T}(ForwardDiff.value(x), zero(ForwardDiff.partials(x)))
-    S = typeof(ForwardDiff.Tag(f, typeof(xc)))
-    fd = f(Dual{S}(xc, one(xc)))
-    fd isa Dual{S} || return x
-    fx = ForwardDiff.value(ForwardDiff.partials(fd, 1))
-    fθ = ForwardDiff.value(fd)
-    fθ isa Dual{T} || return x
+# root they keep a path-dependent error. The partials of `f(Dual{T}(v, p))` are
+# ∂f/∂θ + (∂f/∂x) * p, linear in `p` and exact, so two evaluations at the value `v` of `x`,
+# with zero partials and with the first partial set to one, give ∂f/∂θ and ∂f/∂x, taken on
+# the same side of the root, and the implicit function theorem gives
+# dx/dθ = -(∂f/∂θ) / (∂f/∂x). Both evaluations use the type of `x`, which `f` already
+# accepts (no new tag: `f` may store `x` in a buffer typed for `T`). Where ∂f/∂x is zero
+# or not finite, or `f` does not return a Dual with the tag `T`, the carried partials are
+# kept.
+function BracketingNonlinearSolve.root_tangent(f::F, x::Dual{T, V, N}) where {F, T, V, N}
+    N == 0 && return x
+    v = ForwardDiff.value(x)
+    p0 = zero(ForwardDiff.partials(x))
+    f0 = f(Dual{T, V, N}(v, p0))
+    f0 isa Dual{T} || return x
+    p1 = Partials{N, V}(ntuple(i -> i == 1 ? one(V) : zero(V), Val(N)))
+    f1 = f(Dual{T, V, N}(v, p1))
+    f1 isa Dual{T} || return x
+    fθ = ForwardDiff.partials(f0)
+    fx = ForwardDiff.partials(f1, 1) - fθ[1]
     (iszero(fx) || !isfinite(fx)) && return x
-    return convert(typeof(x), Dual{T}(ForwardDiff.value(x), -ForwardDiff.partials(fθ) / fx))
+    return convert(typeof(x), Dual{T}(v, -fθ / fx))
 end
 
 const DualIntervalNonlinearProblem{
