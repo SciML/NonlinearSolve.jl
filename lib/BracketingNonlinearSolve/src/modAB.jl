@@ -155,7 +155,7 @@ Ganchovski, N.; Smith, O.; Rackauckas, C.; Tomov, L.; Traykov, A.
 Improvements to the Modified Anderson–Björck (modAB) Root-Finding Algorithm. Algorithms 2026, 19, 332.
 (https://doi.org/10.3390/a19050332) and additional fixes by L.Tomov
 
-The Anderson-Björck phase adds two changes:
+The Anderson-Björck phase adds three changes:
 1. Rational correction: the A&B secant is corrected for curvature by a 4-point rational model
    through the A&B-corrected bracket and the endpoints last dropped on each side (3 points, with
    the endpoint most recently dropped, while one side has none yet), with the step kept within
@@ -163,6 +163,10 @@ The Anderson-Björck phase adds two changes:
    is used when the curvature changes sign within the bracket.
 2. Closing step: an A&B point is kept at least half the x-tolerance away from the endpoint
    that was just evaluated, so that one-sided convergence still closes the bracket.
+3. Fallback: the phase returns to bisection when the bracket shrinks more slowly than by
+   bisection, unless the residual shrinks fast or the endpoint that keeps moving moves at most
+   half as far as at the step before (one-sided convergence to a flat root). Each return halves
+   the margin of the test that switches from bisection to Anderson-Björck.
 
 If `f` evaluates to `NaN` at an iterate, the solver stops and returns
 `ReturnCode.Failure` with that iterate and the current bracket.
@@ -229,6 +233,8 @@ function SciMLBase.__solve(
     MaxResidualSteps = 3 # Max consecutive AB steps kept by a 4x residual reduction alone
     residualSteps = 0
     last = 0 # Endpoint set by the last evaluation: 1 = x1, -1 = x2, 0 = none
+    # Move of the endpoint set by the previous A&B step, and that endpoint (0 = none)
+    prevStep, prevLast = zero(x2 - x1), 0
     # Last endpoints dropped on the left and on the right, valid once has_l / has_r are set
     xl, fl, xr, fr = x1, f1, x2, f2
     has_l = has_r = false
@@ -307,6 +313,7 @@ function SciMLBase.__solve(
             end
         else # Anderson-Bjork method is used, including the step that switched to it
             yl, yr = f1, f2 # True residuals of the bracket before the update
+            x1old, x2old = x1, x2
             if same_signs(f1, y3)
                 if side == 1  # Apply Anderson-Bjork correction on the right side
                     y2 *= get_ab_factor(y3, y1)
@@ -324,15 +331,20 @@ function SciMLBase.__solve(
                 x3 != x2 && ((xr, fr, has_r) = (x2, f2, true))
                 x2, y2, f2, last = x3, y3, y3, -1
             end
-            # Fallback if AB fails to reduce the bracket width, unless it still shrinks the residual
-            # more than 42 times (2^(1074/200) = 41.4: at this rate the residual underflows within
-            # 200 steps from |y| = 1), or shrinks it more than 4 times for no more than
-            # MaxResidualSteps consecutive steps
+            # A step that moves the same endpoint as the previous one by at most half as far
+            # converges at least as fast as bisection (one-sided convergence to a flat root)
+            step = last == 1 ? x1 - x1old : x2 - x2old
+            halving = last == prevLast && !iszero(step) && 2abs(step) <= abs(prevStep)
+            prevStep, prevLast = step, last
+            # Fallback if AB fails to reduce the bracket width, unless the step halved as above, or
+            # it still shrinks the residual more than 42 times (2^(1074/200) = 41.4: at this rate
+            # the residual underflows within 200 steps from |y| = 1), or shrinks it more than 4
+            # times for no more than MaxResidualSteps consecutive steps
             if x2 - x1 > threshold
                 yMin = min(abs(yl), abs(yr)) # Best true residual of the bracket
                 a3 = abs(y3)
-                if 42a3 < yMin
-                    # Fast residual progress: needs no cap
+                if halving || 42a3 < yMin
+                    # Fast progress in x or in the residual: needs no cap
                 elseif residualSteps < MaxResidualSteps && 4a3 < yMin
                     residualSteps += 1
                 else
@@ -340,6 +352,7 @@ function SciMLBase.__solve(
                     side = 0
                     margin /= 2
                     residualSteps = 0
+                    prevLast = 0
                 end
             else
                 residualSteps = 0
