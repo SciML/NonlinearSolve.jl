@@ -223,6 +223,9 @@ function SciMLBase.__solve(
     # A switching bisection whose midpoint reduces the residual of the replaced endpoint by less
     # than 1 % lies on a plateau; the first A&B step is then not rescaled.
     plateau_ratio = 0.99
+    # Each return from A&B to bisection halves the margin of the switching test, so that
+    # borderline switches are rejected after unsuccessful A&B phases
+    margin = one(abs(y1) / (abs(y1) + abs(y2)))
     MaxResidualSteps = 3 # Max consecutive AB steps kept by a 4x residual reduction alone
     residualSteps = 0
     last = 0 # Endpoint set by the last evaluation: 1 = x1, -1 = x2, 0 = none
@@ -285,9 +288,8 @@ function SciMLBase.__solve(
                 ym = (f1 + f2) / 2 # Ordinate of chord at midpoint
                 r = 1 - abs(residual_ratio(ym, dy)) # Symmetry factor
                 k = r * r # Deviation factor
-                # The test keeps its margin after a failed A&B phase: with a kink at the root,
-                # the midpoint seldom looks linear, and a tighter test bisects all the way down
-                if abs(ym - y3) < k * abs(y3) + k * abs(ym) # Check if the function is close enough to linear
+                # Check if the function is close enough to linear
+                if abs(ym - y3) < (k * abs(y3) + k * abs(ym)) * margin
                     bisecting = false
                     switching = true
                     threshold = C * dx # Initialize the bisection fallback threshold
@@ -336,6 +338,7 @@ function SciMLBase.__solve(
                 else
                     bisecting = true   # reset to bisection
                     side = 0
+                    margin /= 2
                     residualSteps = 0
                 end
             else

@@ -89,6 +89,23 @@ end
     fd = (x, _) -> x > θd ? 30 * (x - θd) : x - θd
     sol = solve(IntervalNonlinearProblem(fd, (0.0, 1.0)), ModAB(); abstol = 1.0e-12)
     @test ForwardDiff.partials(sol.u, 1) ≈ 1 atol = 1.0e-10
+
+    # The root lies exactly on the kink, where ForwardDiff picks the branch by the sign of
+    # the partials, so ∂f/∂x and ∂f/∂θ must come from the same side of the root
+    gk = θ -> solve(
+        IntervalNonlinearProblem(
+            (x, _) -> (z = x - (0.25 + 0.25θ); z > 0 ? 2z : z), (0.0, 1.0)
+        ); abstol = 1.0e-12
+    ).u
+    @test gk(0.0) == 0.25
+    @test ForwardDiff.derivative(gk, 0.0) ≈ 0.25 rtol = 1.0e-10
+    @test ForwardDiff.derivative(gk, 0.2) ≈ 0.25 rtol = 1.0e-10
+    # ∂f/∂θ is 1e16 times ∂f/∂x: no slope from the difference of two such partials
+    ga = θ -> solve(
+        IntervalNonlinearProblem((x, _) -> 1.5 * (x - 0.3) - 1.0e16 * θ, (0.0, 1.0));
+        abstol = 1.0e-12
+    ).u
+    @test ForwardDiff.derivative(ga, 0.0) ≈ 1.0e16 / 1.5 rtol = 1.0e-10
 end
 
 @testset "Falsi keeps the bracket when the residual is below abstol" begin

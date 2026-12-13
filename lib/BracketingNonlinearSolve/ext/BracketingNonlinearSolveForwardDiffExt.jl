@@ -22,27 +22,59 @@ end
 # The root `x` of a residual with Duals captured by `f` (e.g. `θ -> solve(...).u` under
 # `ForwardDiff.derivative`). The partials carried through the iterations converge to the
 # sensitivity of the root only where the steps do (on smooth residuals); on a kink at the
-# root they keep a path-dependent error. The partials of `f(Dual{T}(v, p))` are
-# ∂f/∂θ + (∂f/∂x) * p, linear in `p` and exact, so two evaluations at the value `v` of `x`,
-# with zero partials and with the first partial set to one, give ∂f/∂θ and ∂f/∂x, taken on
-# the same side of the root, and the implicit function theorem gives
-# dx/dθ = -(∂f/∂θ) / (∂f/∂x). Both evaluations use the type of `x`, which `f` already
-# accepts (no new tag: `f` may store `x` in a buffer typed for `T`). Where ∂f/∂x is zero
-# or not finite, or `f` does not return a Dual with the tag `T`, the carried partials are
-# kept.
+# root they keep a path-dependent error, so they are replaced by the tangent of the root.
+#
+# `f` is evaluated at the value `v` of `x` with the type of `x`, which `f` already accepts
+# (no new tag: `f` may store `x` in a buffer typed for `T`), with the first partial set to
+# `p` and the others to zero. Partial i of the result is then the one-sided derivative of
+# `f` along (dx, dθ) = (p, e_i) for i = 1 and (0, e_i) for i > 1:
+#     g_1(p) = ∂f/∂θ_1 + (∂f/∂x) * p,    g_i = ∂f/∂θ_i,
+# with the derivatives of the branch that ForwardDiff selects. Its comparisons break ties
+# in the value by the partials, so at a kink the branch depends on `p` and differs on the
+# two sides of the root p* of g_1, the tangent in slot 1. On one side g_1 is linear in `p`,
+# so a secant through two points with g_1 of the same sign gives p* and ∂f/∂x of that
+# branch, and the other slots follow from the implicit function theorem on the same branch,
+# -(∂f/∂θ_i) / (∂f/∂x). The first trial point is the carried tangent; when it lies on the
+# other side of p*, a point beyond it is taken. A secant through nearly equal g_1 (∂f/∂θ_1
+# much larger than ∂f/∂x * p) is repeated from the new point. Where ∂f/∂x is zero or not
+# finite, or `f` does not return a Dual with the tag `T`, the carried partials are kept.
 function BracketingNonlinearSolve.root_tangent(f::F, x::Dual{T, V, N}) where {F, T, V, N}
     N == 0 && return x
     v = ForwardDiff.value(x)
-    p0 = zero(ForwardDiff.partials(x))
-    f0 = f(Dual{T, V, N}(v, p0))
-    f0 isa Dual{T} || return x
-    p1 = Partials{N, V}(ntuple(i -> i == 1 ? one(V) : zero(V), Val(N)))
-    f1 = f(Dual{T, V, N}(v, p1))
-    f1 isa Dual{T} || return x
-    fθ = ForwardDiff.partials(f0)
-    fx = ForwardDiff.partials(f1, 1) - fθ[1]
-    (iszero(fx) || !isfinite(fx)) && return x
-    return convert(typeof(x), Dual{T}(v, -fθ / fx))
+    function g(p)
+        y = f(Dual{T, V, N}(v, Partials{N, V}(ntuple(i -> i == 1 ? p : zero(V), Val(N)))))
+        return y isa Dual{T} ? ForwardDiff.partials(y) : nothing
+    end
+    # The tangent p in slot 1 and -(∂f/∂θ_i) / fx in the others, from g on one branch
+    function tangent(p, gp, fx)
+        (iszero(primal(fx)) || !isfinite(fx)) && return x
+        dx = Partials{N, V}(ntuple(i -> i == 1 ? p : -gp[i] / fx, Val(N)))
+        return convert(typeof(x), Dual{T}(v, dx))
+    end
+    t = ForwardDiff.partials(x, 1)
+    pa, pb = zero(V), (isfinite(t) && !iszero(primal(t)) ? t : one(V))
+    ga, gb = g(pa), g(pb)
+    for _ in 1:8
+        (ga === nothing || gb === nothing) && return x
+        a, b = primal(ga[1]), primal(gb[1])
+        if iszero(a) || iszero(b) # p* found; the slope from a point on one side of it
+            ps, pc = iszero(a) ? (pa, pb) : (pb, 2pb - pa)
+            gc = iszero(a) ? gb : g(pc)
+            gc === nothing && return x
+            return tangent(ps, gc, gc[1] / (pc - ps))
+        elseif (a < 0) != (b < 0) # p* lies between: take a second point beyond pb
+            pa, ga, pb = pb, gb, 2pb - pa
+            gb = g(pb)
+            continue
+        end
+        fx = (gb[1] - ga[1]) / (pb - pa)
+        (iszero(primal(fx)) || !isfinite(fx)) && return x
+        p = pb - gb[1] / fx
+        abs(b - a) * 16 ≥ max(abs(a), abs(b)) && return tangent(p, gb, fx)
+        pa, ga, pb = pb, gb, p
+        gb = g(pb)
+    end
+    return x
 end
 
 const DualIntervalNonlinearProblem{

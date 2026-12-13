@@ -41,19 +41,23 @@ end
     end
 end
 
-@testset "Kinked residuals converge within a tight budget" begin
-    # The root 0.3 sits on a kink, so no smooth model holds across the bracket. After an A&B
-    # phase falls back to bisection, the switching test must still let A&B take over again,
-    # or bisection alone needs ~40 steps to reach 1e-12.
+@testset "Kinked and flat roots converge within a tight budget" begin
+    # The root sits on a kink or where the slope vanishes, so no smooth model holds across the
+    # bracket and A&B phases fall back to bisection. Each fallback halves the margin of the
+    # switching test, which costs some steps on the kinks (bisection alone needs ~40 steps to
+    # reach 1e-12) and keeps the flat roots from returning to one-sided A&B phases that move
+    # only one end of the bracket (110 evaluations without it).
     sqrt_kink = (x, _) -> x < 0.3 ? 100 * (x - 0.3) : sqrt(x - 0.3)
     linear_kink = (x, _) -> x < 0.3 ? x - 0.3 : 25 * (x - 0.3)
-    @testset "$name" for (name, f, maxiters) in (
-            ("square root", sqrt_kink, 45), ("piecewise linear", linear_kink, 25),
+    flat(r) = (x, _) -> copysign(abs(x - r)^1.4, x - r)
+    @testset "$name" for (name, f, r, maxiters) in (
+            ("square root", sqrt_kink, 0.3, 60), ("piecewise linear", linear_kink, 0.3, 40),
+            ("flat at 0.25", flat(0.25), 0.25, 60), ("flat at 0.3", flat(0.3), 0.3, 60),
         )
         sol = solve(IntervalNonlinearProblem(f, (0.0, 1.0)), ModAB(); abstol = 1.0e-12, maxiters)
         @test SciMLBase.successful_retcode(sol)
-        @test sol.left ≤ 0.3 ≤ sol.right
-        @test abs(sol.u - 0.3) ≤ 1.0e-12
+        @test sol.left ≤ r ≤ sol.right
+        @test abs(sol.u - r) ≤ 1.0e-12
     end
 end
 
