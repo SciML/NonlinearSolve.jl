@@ -354,13 +354,20 @@ end
 function _lm_traced_alignment(v, v_old, velocity_scale, velocity_scale_old, scales_nonzero)
     safe_scale = ifelse(scales_nonzero, velocity_scale, one(velocity_scale))
     safe_scale_old = ifelse(scales_nonzero, velocity_scale_old, one(velocity_scale))
-    v_unit = v ./ safe_scale
-    v_old_unit = v_old ./ safe_scale_old
-    v_unit = v_unit ./ LinearAlgebra.norm(v_unit)
-    v_old_unit = v_old_unit ./ LinearAlgebra.norm(v_old_unit)
+    v_unit = _lm_unit_velocity(v, safe_scale)
+    v_old_unit = _lm_unit_velocity(v_old, safe_scale_old)
     β = clamp(real(dot(v_unit, v_old_unit)), -1, 1)
     return ifelse(scales_nonzero, β, zero(velocity_scale))
 end
+
+function _lm_unit_velocity(v, scale)
+    scaled = _lm_divide_velocity(v, scale)
+    magnitude = LinearAlgebra.norm(scaled)
+    return _lm_divide_velocity(scaled, ifelse(iszero(magnitude), one(magnitude), magnitude))
+end
+
+_lm_divide_velocity(v::Number, scale) = v / scale
+_lm_divide_velocity(v, scale) = v ./ scale
 
 _lm_iterate_moved(u_new::Number, u) = u_new != u
 _lm_iterate_moved(u_new, u) = !all(u_new .== u)

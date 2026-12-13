@@ -1,3 +1,5 @@
+using NonlinearSolveFirstOrder: NonlinearSolveFirstOrder
+
 @testset "Rejected trust-region trial leaves the iterate and residual intact" begin
     f(u, p) = u .^ 2 .- 1
     jac(u, p) = diagm(2 .* u)
@@ -343,5 +345,20 @@ end
         @test Float32(sol.u) == x
         @test Float32(sol.resid) == x - 4
         @test sol.retcode == code
+    end
+end
+
+@testset "Compiled Levenberg–Marquardt scalar velocity alignment" begin
+    function alignment(v, v_old)
+        scale, scale_old = abs(v), abs(v_old)
+        return NonlinearSolveFirstOrder._lm_traced_alignment(
+            v, v_old, scale, scale_old, !iszero(scale) & !iszero(scale_old)
+        )
+    end
+    for (v_old, expected) in ((0.0f0, 0.0f0), (3.0f0, 1.0f0), (-3.0f0, -1.0f0))
+        v_device = Reactant.ConcreteRNumber(2.0f0)
+        v_old_device = Reactant.ConcreteRNumber(v_old)
+        result = Reactant.@jit alignment(v_device, v_old_device)
+        @test Float32(result) == expected
     end
 end
