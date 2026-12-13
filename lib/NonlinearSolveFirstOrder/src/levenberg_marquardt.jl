@@ -303,6 +303,14 @@ function InternalAPI.solve!(
     return cache.last_step_accepted, cache.u_cache, cache.fu_cache
 end
 
+function _lm_velocity_alignment(v::Number, previous_v::Number, scale, previous_scale)
+    v_scaled = v / scale
+    v_old_scaled = previous_v / previous_scale
+    v_unit = v_scaled / abs(v_scaled)
+    v_old_unit = v_old_scaled / abs(v_old_scaled)
+    return clamp(real(conj(v_unit) * v_old_unit), -1, 1)
+end
+
 function _lm_velocity_alignment(v, previous_v, scale, previous_scale)
     # Scale first so the Euclidean lengths are representable before normalization.
     v_unit = v ./ scale

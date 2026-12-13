@@ -270,6 +270,9 @@ end
         @test Float32(sol.u) ≈ Float32(sol_host.u) rtol = 1.0f-5
         if check_backend
             @test sol.alg.autodiff isa DifferentiationInterface.AutoForwardFromPrimitive
+        else
+            u = Float32(sol.u)
+            @test abs(u * u - p_host) < 1.0f-6
         end
     end
 end
