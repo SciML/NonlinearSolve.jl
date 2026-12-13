@@ -150,6 +150,7 @@ function update_initial_values!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
         update_initial_values!(subcache, u0, p)
     end
     cache.prob = SciMLBase.remake(cache.prob; u0, p)
+    cache.deferred_p = cache.prob.p
     return cache
 end
 
@@ -191,13 +192,13 @@ function Base.show(io::IO, ::MIME"text/plain", cache::NonlinearSolvePolyAlgorith
 end
 
 function SciMLBase.reinit!(
-        cache::NonlinearSolvePolyAlgorithmCache; p = cache.prob.p, kwargs...
+        cache::NonlinearSolvePolyAlgorithmCache; p = cache.deferred_p, kwargs...
     )
     p = _prepare_reinit_parameters(p, cache.prob.p)
     return InternalAPI.reinit!(cache; p, kwargs...)
 end
 function SciMLBase.reinit!(
-        cache::NonlinearSolvePolyAlgorithmCache, u0; p = cache.prob.p, kwargs...
+        cache::NonlinearSolvePolyAlgorithmCache, u0; p = cache.deferred_p, kwargs...
     )
     p = _prepare_reinit_parameters(p, cache.prob.p)
     return InternalAPI.reinit!(cache; u0, p, kwargs...)
@@ -212,35 +213,10 @@ end
 # one status-quo-style ladder step per interval.
 const RETAIN_REPROBE_INTERVAL = 8
 
-function polyalg_working_u0(cache::NonlinearSolvePolyAlgorithmCache, u0)
-    return cache.alias_u0 ? copyto!(cache.u0_aliased, u0) : u0
-end
-
-function InternalAPI.reinit!(
-        cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.prob.p, u0 = cache.u0,
-        retain_best::Bool = false, kwargs...
+@inline function _reinit_polyalg_subcaches!(
+        cache::NonlinearSolvePolyAlgorithmCache, u0, p, retain_best::Bool, args...;
+        kwargs...
     )
-    if cache.alias_u0
-        u0 !== cache.u0 && copyto!(cache.u0, u0)
-        u0 = cache.u0
-    end
-    prob = cache.prob
-    @set! prob.u0 = convert(typeof(prob.u0), u0)
-    @set! prob.p = convert(typeof(prob.p), p)
-    cache.prob = prob
-    cache.retain_best = retain_best
-    cache.retain_count = retain_best ? cache.retain_count + 1 : 0
-    retained = retain_best && 1 ≤ cache.best ≤ Utils.unwrap_val(cache.static_length)
-    reprobe = retained && cache.best > cache.alg.start_index &&
-        cache.retain_count % RETAIN_REPROBE_INTERVAL == 0
-    cache.current = (retained && !reprobe) ? cache.best : cache.alg.start_index
-    cache.start_current = cache.current
-    cache.wrapped = false
-    if retain_best
-        cache.deferred_u0 = u0
-        cache.deferred_p = p
-    end
-    u0 = polyalg_working_u0(cache, u0)
     if retain_best && isempty(kwargs)
         # Lazy subcache reinitialization: every subcache `reinit!` evaluates the
         # residual at the new `u0` (`Utils.reinit_common!`), so eagerly
@@ -251,9 +227,43 @@ function InternalAPI.reinit!(
         subcache = cache.caches[cache.current]
         InternalAPI.reinit!(subcache, args...; u = get_u(subcache), p, u0, kwargs...)
     else
-        foreach(cache.caches) do cache
-            InternalAPI.reinit!(cache, args...; u = get_u(cache), p, u0, kwargs...)
+        foreach(cache.caches) do subcache
+            InternalAPI.reinit!(subcache, args...; u = get_u(subcache), p, u0, kwargs...)
         end
+    end
+    return nothing
+end
+
+function InternalAPI.reinit!(
+        cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.deferred_p, u0 = cache.u0,
+        retain_best::Bool = false, kwargs...
+    )
+    cache.deferred_p = p
+    p_reinit = cache.deferred_p
+    cache.retain_best = retain_best
+    cache.retain_count = retain_best ? cache.retain_count + 1 : 0
+    retained = retain_best && 1 ≤ cache.best ≤ Utils.unwrap_val(cache.static_length)
+    reprobe = retained && cache.best > cache.alg.start_index &&
+        cache.retain_count % RETAIN_REPROBE_INTERVAL == 0
+    cache.current = (retained && !reprobe) ? cache.best : cache.alg.start_index
+    cache.start_current = cache.current
+    cache.wrapped = false
+    if cache.alias_u0
+        u0 !== cache.u0 && copyto!(cache.u0, u0)
+        if retain_best
+            cache.deferred_u0 = cache.u0
+        end
+        copyto!(cache.u0_aliased, cache.u0)
+        _reinit_polyalg_subcaches!(
+            cache, cache.u0_aliased, p_reinit, retain_best, args...; kwargs...
+        )
+    else
+        if retain_best
+            cache.deferred_u0 = u0
+        end
+        _reinit_polyalg_subcaches!(
+            cache, u0, p_reinit, retain_best, args...; kwargs...
+        )
     end
     InternalAPI.reinit!(cache.stats)
     cache.nsteps = 0
@@ -266,10 +276,16 @@ end
 # `retain_best = true` `reinit!`, at the moment ladder escalation reaches it.
 # Mirrors the kwargs of the eager loop in `reinit!` above.
 function deferred_subcache_reinit!(cache::NonlinearSolvePolyAlgorithmCache, subcache)
-    u0 = polyalg_working_u0(cache, cache.deferred_u0)
-    InternalAPI.reinit!(
-        subcache; u = get_u(subcache), p = cache.deferred_p, u0
-    )
+    if cache.alias_u0
+        copyto!(cache.u0_aliased, cache.deferred_u0)
+        InternalAPI.reinit!(
+            subcache; u = get_u(subcache), p = cache.deferred_p, u0 = cache.u0_aliased
+        )
+    else
+        InternalAPI.reinit!(
+            subcache; u = get_u(subcache), p = cache.deferred_p, u0 = cache.deferred_u0
+        )
+    end
     return nothing
 end
 

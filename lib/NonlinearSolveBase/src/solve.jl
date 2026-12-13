@@ -495,6 +495,7 @@ end
     result_u(i) = stepping_only ? :($(sol_syms[i]).u::_uType) : :($(sol_syms[i]).u)
     result_resid(i) = stepping_only ? :($(sol_syms[i]).resid::_fuType) : :($(sol_syms[i]).resid)
     result_trace(i) = stepping_only ? :($(sol_syms[i]).trace::_traceType) : :($(sol_syms[i]).trace)
+    result_prob(i) = stepping_only ? :(cache.prob) : :($(sol_syms[i]).prob)
     initial_resid = :($(Utils.evaluate_f)(cache.prob, u))
     stepping_only && (initial_resid = :($(initial_resid)::_fuType))
 
@@ -536,7 +537,7 @@ end
                 $(u_result_syms[i]) = $(result_u(i))
             end
             return build_solution_less_specialize(
-                cache.prob, cache.alg, $(u_result_syms[i]), $(result_resid(i));
+                $(result_prob(i)), cache.alg, $(u_result_syms[i]), $(result_resid(i));
                 retcode = $(sol_syms[i]).retcode::ReturnCode.T, stats,
                 original = $(sol_syms[i]), trace = $(result_trace(i)),
                 store_original = cache.alg.store_original
@@ -611,7 +612,7 @@ end
                         u = $(result_u(i))
                     end
                     return build_solution_less_specialize(
-                        cache.prob, cache.alg, u, $(result_resid(i));
+                        $(result_prob(i)), cache.alg, u, $(result_resid(i));
                         retcode = $(sol_syms[i]).retcode::ReturnCode.T,
                         cache.stats, trace = $(result_trace(i)), cache.alg.store_original
                     )
