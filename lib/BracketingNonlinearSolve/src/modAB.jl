@@ -7,6 +7,13 @@
 # ForwardDiff extension divides a `Dual` `b` by its plain value first.
 @inline residual_ratio(a, b) = a / b
 
+# The root `x` to return. When `f` captures ForwardDiff Duals, `x` is a Dual too, and the
+# partials carried through the iterations depend on the path: for a residual with a kink at
+# the root they do not converge to the sensitivity of the root. The ForwardDiff extension
+# replaces them with the sensitivity from the implicit function theorem at `x`. Other
+# numbers pass through.
+@inline root_tangent(f, x) = x
+
 @inline function safe_secant(x1, y1, x2, y2)
     a, b = abs(y1), abs(y2)
     den = a + b
@@ -159,6 +166,10 @@ The Anderson-Björck phase adds two changes:
 
 If `f` evaluates to `NaN` at an iterate, the solver stops and returns
 `ReturnCode.Failure` with that iterate and the current bracket.
+
+When `f` captures a ForwardDiff `Dual` `θ`, the partials of the returned root are the
+sensitivity given by the implicit function theorem at the root, `-(∂f/∂θ) / (∂f/∂x)`,
+rather than the partials carried through the iterations.
 """
 struct ModAB <: AbstractBracketingAlgorithm
 end
@@ -212,9 +223,6 @@ function SciMLBase.__solve(
     # A switching bisection whose midpoint reduces the residual of the replaced endpoint by less
     # than 1 % lies on a plateau; the first A&B step is then not rescaled.
     plateau_ratio = 0.99
-    # Each return from A&B to bisection halves the margin of the switching test, so that
-    # borderline switches are rejected after unsuccessful A&B phases.
-    margin = one(abs(y1) / (abs(y1) + abs(y2)))
     MaxResidualSteps = 3 # Max consecutive AB steps kept by a 4x residual reduction alone
     residualSteps = 0
     last = 0 # Endpoint set by the last evaluation: 1 = x1, -1 = x2, 0 = none
@@ -263,11 +271,13 @@ function SciMLBase.__solve(
             end
         end
         if iszero(y3)
-            return build_exact_solution(prob, alg, x3, y3, ReturnCode.Success)
+            return build_exact_solution(prob, alg, root_tangent(f, x3), y3, ReturnCode.Success)
         elseif isnan(y3)
             return build_bracketing_solution(prob, alg, x3, y3, x1, x2, ReturnCode.Failure)
         elseif dx < 2ϵ
-            return build_bracketing_solution(prob, alg, x3, y3, x1, x2, ReturnCode.Success)
+            return build_bracketing_solution(
+                prob, alg, root_tangent(f, x3), y3, x1, x2, ReturnCode.Success
+            )
         end
         if bisecting
             dy = f2 - f1
@@ -275,7 +285,9 @@ function SciMLBase.__solve(
                 ym = (f1 + f2) / 2 # Ordinate of chord at midpoint
                 r = 1 - abs(residual_ratio(ym, dy)) # Symmetry factor
                 k = r * r # Deviation factor
-                if abs(ym - y3) < (k * abs(y3) + k * abs(ym)) * margin # Check if the function is close enough to linear
+                # The test keeps its margin after a failed A&B phase: with a kink at the root,
+                # the midpoint seldom looks linear, and a tighter test bisects all the way down
+                if abs(ym - y3) < k * abs(y3) + k * abs(ym) # Check if the function is close enough to linear
                     bisecting = false
                     switching = true
                     threshold = C * dx # Initialize the bisection fallback threshold
@@ -324,7 +336,6 @@ function SciMLBase.__solve(
                 else
                     bisecting = true   # reset to bisection
                     side = 0
-                    margin /= 2
                     residualSteps = 0
                 end
             else
@@ -333,7 +344,9 @@ function SciMLBase.__solve(
             threshold /= 2
         end
         if nextfloat(x1) == x2
-            return build_bracketing_solution(prob, alg, x2, f2, x1, x2, ReturnCode.FloatingPointLimit)
+            return build_bracketing_solution(
+                prob, alg, root_tangent(f, x2), f2, x1, x2, ReturnCode.FloatingPointLimit
+            )
         end
         i += 1
     end

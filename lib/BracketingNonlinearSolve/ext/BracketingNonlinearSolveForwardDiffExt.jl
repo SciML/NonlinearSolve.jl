@@ -19,6 +19,29 @@ primal(x::Dual) = primal(ForwardDiff.value(x))
     return (a / s) / (b / s)
 end
 
+# The root `x` of a residual with Duals captured by `f` (e.g. `θ -> solve(...).u` under
+# `ForwardDiff.derivative`). The partials carried through the iterations converge to the
+# sensitivity of the root only where the steps do (on smooth residuals); on a kink at the
+# root they keep a path-dependent error. One evaluation of `f` at the value of `x`, seeded
+# with a new tag, gives both ∂f/∂θ (the partials of the value) and ∂f/∂x (the new partial),
+# taken on the same side of the root, so the implicit function theorem gives
+# dx/dθ = -(∂f/∂θ) / (∂f/∂x). Where ∂f/∂x is zero or not finite, the carried partials are
+# kept. The new tag must order after `T`, which only `ForwardDiff.Tag`s guarantee, so other
+# tags (e.g. `Nothing`) keep the carried partials too.
+function BracketingNonlinearSolve.root_tangent(
+        f::F, x::Dual{T, V, N}
+    ) where {F, T <: ForwardDiff.Tag, V, N}
+    xc = Dual{T}(ForwardDiff.value(x), zero(ForwardDiff.partials(x)))
+    S = typeof(ForwardDiff.Tag(f, typeof(xc)))
+    fd = f(Dual{S}(xc, one(xc)))
+    fd isa Dual{S} || return x
+    fx = ForwardDiff.value(ForwardDiff.partials(fd, 1))
+    fθ = ForwardDiff.value(fd)
+    fθ isa Dual{T} || return x
+    (iszero(fx) || !isfinite(fx)) && return x
+    return convert(typeof(x), Dual{T}(ForwardDiff.value(x), -ForwardDiff.partials(fθ) / fx))
+end
+
 const DualIntervalNonlinearProblem{
     T,
     V,

@@ -41,6 +41,22 @@ end
     end
 end
 
+@testset "Kinked residuals converge within a tight budget" begin
+    # The root 0.3 sits on a kink, so no smooth model holds across the bracket. After an A&B
+    # phase falls back to bisection, the switching test must still let A&B take over again,
+    # or bisection alone needs ~40 steps to reach 1e-12.
+    sqrt_kink = (x, _) -> x < 0.3 ? 100 * (x - 0.3) : sqrt(x - 0.3)
+    linear_kink = (x, _) -> x < 0.3 ? x - 0.3 : 25 * (x - 0.3)
+    @testset "$name" for (name, f, maxiters) in (
+            ("square root", sqrt_kink, 45), ("piecewise linear", linear_kink, 25),
+        )
+        sol = solve(IntervalNonlinearProblem(f, (0.0, 1.0)), ModAB(); abstol = 1.0e-12, maxiters)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.left ≤ 0.3 ≤ sol.right
+        @test abs(sol.u - 0.3) ≤ 1.0e-12
+    end
+end
+
 @testset "4-point rational step is exact for its model" begin
     using BracketingNonlinearSolve: rational_step, rational_step4
     # f(x) = (x - r) / (p*x^2 + q*x + s) through the bracket (0, 1) and dropped endpoints on

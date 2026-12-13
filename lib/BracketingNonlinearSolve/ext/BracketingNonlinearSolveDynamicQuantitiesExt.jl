@@ -1,25 +1,31 @@
 module BracketingNonlinearSolveDynamicQuantitiesExt
 
 using BracketingNonlinearSolve: BracketingNonlinearSolve
-using DynamicQuantities: UnionAbstractQuantity, dimension, ustrip
+using DynamicQuantities: UnionAbstractQuantity, AbstractSymbolicDimensions, dimension,
+    uconvert, uexpand, ustrip
 
 # The type of a DynamicQuantities value does not carry its dimension, so promotion cannot
-# tell whether a tolerance and a residual compare. The residual tolerance takes the numeric
-# value of `abstol` (stored in SI units, so a commensurate tolerance keeps its physical
-# size) in the dimension of the residual (`oneunit` keeps the dimension and the quantity
-# type of `fx`). The value keeps the precision of `abstol`, which may differ from that of
-# the residual.
+# tell whether a tolerance and a residual compare. `uexpand` gives `abstol` in SI units.
+# When it has the dimension of the residual, it keeps its physical size: a residual in
+# symbolic units (e.g. `us"km"`, whose numeric value is in km) gets the tolerance converted
+# to those units, so 1e-8 m becomes 1e-11 km and not 1e-8 km. Otherwise (e.g. x in m and f
+# in N) the SI value of `abstol` is used in the units of the residual. `oneunit` keeps the
+# dimension and the quantity type of `fx`. The value keeps the precision of `abstol`, which
+# may differ from that of the residual.
 function BracketingNonlinearSolve.Impl.residual_tolerance(
         abstol::UnionAbstractQuantity, fx::UnionAbstractQuantity
     )
-    tol = ustrip(abstol) * oneunit(abs(fx))
-    @assert dimension(tol) == dimension(fx)
-    return tol
+    tol = uexpand(abstol)
+    unit = oneunit(abs(fx))
+    if dimension(unit) isa AbstractSymbolicDimensions && dimension(tol) == dimension(uexpand(unit))
+        return ustrip(uconvert(unit, tol)) * unit
+    end
+    return ustrip(tol) * unit
 end
 
-# A plain residual: the stripped numeric tolerance
+# A plain residual: the SI value of the tolerance
 function BracketingNonlinearSolve.Impl.residual_tolerance(abstol::UnionAbstractQuantity, fx)
-    return ustrip(abstol)
+    return ustrip(uexpand(abstol))
 end
 
 # A plain tolerance with a residual with units: the tolerance in the units of the residual

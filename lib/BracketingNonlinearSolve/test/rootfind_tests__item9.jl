@@ -52,6 +52,25 @@ end
     end
 end
 
+@testset "ForwardDiff through a closure-captured Dual with a kink at the root" begin
+    # The root of `g` is `r`, so its derivative is 1. The slope jumps at the root, where the
+    # partials carried through the iterations keep a path-dependent error; the returned
+    # partials come from the implicit function theorem at the root instead.
+    @testset "r = $r, slope ratio $s" for (r, s) in ((0.32f0, 50.0f0), (0.65f0, 20.0f0))
+        @testset "$(something(alg, "default"))" for alg in (nothing, ModAB())
+            root = function (r)
+                g = (x, _) -> x > r ? (x - r) * s : x - r
+                prob = IntervalNonlinearProblem(g, (0.0f0, 1.0f0))
+                return solve(prob, alg; abstol = 1.0f-6)
+            end
+            sol = root(r)
+            @test SciMLBase.successful_retcode(sol)
+            @test abs(sol.u - r) < 1.0f-6
+            @test ForwardDiff.derivative(r -> root(r).u, r) ≈ 1 atol = 1.0e-3
+        end
+    end
+end
+
 @testset "Falsi keeps the bracket when the residual is below abstol" begin
     # The residual is below `abstol` everywhere in the bracket, so the hand-over to
     # bisection must keep an enclosing bracket rather than the stale endpoint
@@ -100,12 +119,39 @@ end
     tspan = (0.0 * DQ.u"s", 2.0 * DQ.u"s")
     abstol = 1.0e-8 * DQ.u"s"
     root = cbrt(2.0) * DQ.u"s"
-    force = (x, _) -> Float32(DQ.ustrip(x)^3 - 2) * DQ.u"N"
+    # `Float32 * DQ.u"N"` would promote to Float64, so the force is built from its dimension
+    force = (x, _) -> DQ.Quantity(Float32(DQ.ustrip(x)^3 - 2), DQ.dimension(DQ.u"N"))
     plain = (x, _) -> DQ.ustrip(x)^3 - 2
+    @test DQ.ustrip(force(tspan[2], nothing)) isa Float32
     for f in (force, plain)
         sol = solve(IntervalNonlinearProblem(f, tspan), Falsi(); abstol)
         @test SciMLBase.successful_retcode(sol)
         @test abs(sol.u - root) ≤ abstol
         @test sol.left ≤ root ≤ sol.right
+    end
+end
+
+@testset "Falsi hands over on a DynamicQuantities residual in SI and symbolic units" begin
+    # The same residual, 1e-6 (x^3 - 2) m, in SI metres and in symbolic kilometres. With
+    # abstol = 1e-8 m, both hand over to bisection at the same physical residual (1e-11 km
+    # for the latter, not 1e-8 km), so both take the same steps to the same bracket.
+    abstol = 1.0e-8 * DQ.u"m"
+    tspan = (0.0 * DQ.u"m", 2.0 * DQ.u"m")
+    root = cbrt(2.0) * DQ.u"m"
+    si = (x, _) -> 1.0e-6 * (DQ.ustrip(x)^3 - 2) * DQ.u"m"
+    km = (x, p) -> DQ.uconvert(DQ.us"km", si(x, p))
+    runs = map((si, km)) do f
+        evals = Ref(0)
+        counted = (x, p) -> (evals[] += 1; f(x, p))
+        sol = solve(IntervalNonlinearProblem(counted, tspan), Falsi(); abstol)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.left ≤ root ≤ sol.right
+        @test abs(sol.u - root) ≤ abstol
+        (sol, evals[])
+    end
+    (sol_si, n_si), (sol_km, n_km) = runs
+    @test n_si == n_km
+    for k in (:u, :left, :right)
+        @test abs(getproperty(sol_si, k) - getproperty(sol_km, k)) ≤ 2abstol
     end
 end

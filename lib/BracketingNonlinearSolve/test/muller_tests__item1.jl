@@ -136,11 +136,32 @@ end
     # Float64 bracket and tolerance in s; the residual is a Float32 force or a plain Float64
     tspan = (0.0 * DQ.u"s", 2.0 * DQ.u"s")
     abstol = 1.0e-8 * DQ.u"s"
-    force = (x, _) -> Float32(DQ.ustrip(x)^3 - 2) * DQ.u"N"
+    # `Float32 * DQ.u"N"` would promote to Float64, so the force is built from its dimension
+    force = (x, _) -> DQ.Quantity(Float32(DQ.ustrip(x)^3 - 2), DQ.dimension(DQ.u"N"))
     plain = (x, _) -> DQ.ustrip(x)^3 - 2
+    @test DQ.ustrip(force(tspan[2], nothing)) isa Float32
     for (f, tol) in ((force, 1.0e-8 * DQ.u"N"), (plain, 1.0e-8))
         sol = solve(IntervalNonlinearProblem{false}(f, tspan), Muller(); abstol)
         @test SciMLBase.successful_retcode(sol)
         @test abs(sol.resid) ≤ tol
     end
+end
+
+@testset "DynamicQuantities residual tolerance in commensurate units" begin
+    # The same residual, 1e-6 (x^3 - 2) m, in SI metres and in symbolic kilometres. The
+    # numeric value of the latter is in km, so it must be compared with 1e-11 km (1e-8 m),
+    # not with 1e-8 km.
+    abstol = 1.0e-8 * DQ.u"m"
+    tspan = (0.0 * DQ.u"m", 2.0 * DQ.u"m")
+    si = (x, _) -> 1.0e-6 * (DQ.ustrip(x)^3 - 2) * DQ.u"m"
+    km = (x, p) -> DQ.uconvert(DQ.us"km", si(x, p))
+    sols = map((si, km)) do f
+        sol = solve(IntervalNonlinearProblem{false}(f, tspan), Muller(); abstol)
+        @test SciMLBase.successful_retcode(sol)
+        @test DQ.uexpand(abs(sol.resid)) ≤ abstol
+        # |f'| ≈ 4.8e-6 at the root, so a residual below 1e-8 m puts x within ~2e-3 m of it
+        @test abs(sol.u - cbrt(2.0) * DQ.u"m") ≤ 3.0e-3 * DQ.u"m"
+        sol
+    end
+    @test sols[1].u ≈ sols[2].u # The units of the residual do not change the iterates
 end
