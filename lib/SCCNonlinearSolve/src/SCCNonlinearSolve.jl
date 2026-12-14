@@ -349,30 +349,47 @@ function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProble
     return cache
 end
 
-CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve!(cache, cache.prob)
+function CommonSolve.solve!(cache::SCCNonlinearCache)
+    if cache.idx == 1 && isempty(cache.sols)
+        return _scc_solve!(cache, cache.prob)
+    end
+    return _scc_solve_stepped!(cache, cache.prob)
+end
 
 function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
     probs = prob.probs
-    if cache.idx == 1 && isempty(cache.sols)
-        # No stepping has happened yet: build the per-block solutions with the same
-        # driver `solve(prob, alg)` uses (the `@generated` Cartesian unrolling for a
-        # `Tuple` of blocks, in particular, is more specialized than looping `step!`),
-        # so performance and results are identical to a direct `solve`. Retained on
-        # the cache so a *second* `solve!` (or a completion no-op `step!` followed by
-        # `solve!`) recombines the real solutions instead of an empty history.
-        sols = if probs isa Tuple
-            iteratively_build_sols(cache.alg, probs, Tuple(prob.explicitfuns!), Val(length(probs)); cache.kwargs...)
-        else
-            iteratively_build_sols(cache.alg, probs, prob.explicitfuns!; cache.kwargs...)
-        end
-        cache.sols = sols
-        cache.idx = length(probs) + 1
-        return __scc_combine_sols(prob, cache.alg, sols)
+    # No stepping has happened yet: build the per-block solutions with the same
+    # driver `solve(prob, alg)` uses (the `@generated` Cartesian unrolling for a
+    # `Tuple` of blocks, in particular, is more specialized than looping `step!`),
+    # so performance and results are identical to a direct `solve`. Retained on
+    # the cache so a *second* `solve!` (or a completion no-op `step!` followed by
+    # `solve!`) recombines the real solutions instead of an empty history.
+    sols = if probs isa Tuple
+        iteratively_build_sols(cache.alg, probs, Tuple(prob.explicitfuns!), Val(length(probs)); cache.kwargs...)
+    else
+        iteratively_build_sols(cache.alg, probs, prob.explicitfuns!; cache.kwargs...)
     end
+    cache.sols = sols
+    cache.idx = length(probs) + 1
+    return __scc_combine_sols(prob, cache.alg, sols)
+end
+
+Base.@noinline function _scc_solve_stepped!(
+        cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem
+    )
+    probs = prob.probs
     while cache.idx <= length(probs)
         _scc_step!(cache, prob)
     end
     return __scc_combine_sols(prob, cache.alg, cache.sols)
+end
+
+const _SCC_STEPPED_REVERSE_AD_MESSAGE = """
+Reverse-mode differentiation of `solve!(cache::SCCNonlinearCache)` is not supported after stepping has occurred. Cotangents through the mutable block-solution history are not propagated correctly. Use a fresh cache returned by `init` (or reset the cache with `reinit!`), or differentiate `solve(prob, alg)` directly.
+"""
+
+function _scc_stepped_reverse_ad_error()
+    return throw(ArgumentError(_SCC_STEPPED_REVERSE_AD_MESSAGE))
 end
 
 """
