@@ -21,11 +21,36 @@ p = ComplexF64[1 + 2im, 2 - im]
             "least squares" => NonlinearLeastSquaresProblem(
                 NonlinearFunction{false}(f; jac), zeros(ComplexF64, 2), p
             ),
-            "u0 already a root" => NonlinearProblem{false}(f, copy(p), p),
         )
         for alg in (
                 SimpleTrustRegion(),
                 SimpleTrustRegion(; initial_trust_radius = 2.0, max_trust_radius = 4.0),
+                SimpleTrustRegion(; nlsolve_update_rule = Val(true)),
+            )
+            err = try
+                solve(prob, alg)
+                nothing
+            catch e
+                e
+            end
+            @test err isa ArgumentError
+            @test err isa ArgumentError && occursin("real and imaginary parts", err.msg)
+        end
+    end
+
+    @testset "complex warm starts with explicit max_trust_radius" begin
+        alg = SimpleTrustRegion(; initial_trust_radius = 2.0, max_trust_radius = 4.0)
+        for u0 in (copy(p), p .+ 1.0e-8im)
+            prob = NonlinearProblem{false}(f, u0, p)
+            sol = solve(prob, alg; abstol = 1.0e-6)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.u == u0
+            @test sol.resid ≈ u0 .- p
+        end
+
+        prob = NonlinearProblem{false}(f, copy(p), p)
+        for alg in (
+                SimpleTrustRegion(),
                 SimpleTrustRegion(; nlsolve_update_rule = Val(true)),
             )
             err = try

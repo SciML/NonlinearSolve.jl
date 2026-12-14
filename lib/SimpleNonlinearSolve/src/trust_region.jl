@@ -11,9 +11,12 @@ A low-overhead implementation of a trust-region solver. This method is non-alloc
 scalar and static array problems.
 
 The trust-region model is real-valued, so complex `u0` is not supported and `solve` throws
-an `ArgumentError`. To solve a complex problem, reformulate it in real variables by
-stacking the real and imaginary parts of both the unknowns and the residual, e.g.
-`u = [real(z); imag(z)]` with residual `[real(r); imag(r)]`.
+an `ArgumentError` when iteration is needed. As an exception, a complex `u0` that already
+satisfies the initial termination criterion is returned unchanged when
+`max_trust_radius` is explicitly set to a nonzero value, since that bypasses the
+default-radius estimation. To solve a complex problem requiring iteration, reformulate
+it in real variables by stacking the real and imaginary parts of both the unknowns and
+the residual, e.g. `u = [real(z); imag(z)]` with residual `[real(r); imag(r)]`.
 
 ### Keyword Arguments
 
@@ -74,14 +77,30 @@ function SciMLBase.__solve(
     _alias_u0 = alias === nothing ? alias_u0 : Utils.get_alias_u0(alias, alias_u0)
     x = NLBUtils.maybe_unaliased(prob.u0, _alias_u0)
     T = eltype(x)
-    T <: Complex && throw(
-        ArgumentError(
-            "SimpleTrustRegion does not support complex `u0` because its trust-region \
-            model is real-valued. Reformulate the problem in real variables by stacking \
-            the real and imaginary parts of the unknowns and of the residual, e.g. \
-            `u = [real(z); imag(z)]` with residual `[real(r); imag(r)]`."
+    if T <: Complex
+        # An explicit nonzero `max_trust_radius` bypasses the default-radius estimation
+        # (which orders complex values), so a warm start that already satisfies the
+        # initial termination criterion can be returned before any dogleg step.
+        if alg.max_trust_radius !== nothing && !iszero(alg.max_trust_radius)
+            fx = NLBUtils.evaluate_f(prob, x)
+            _, _, tc_cache = NonlinearSolveBase.init_termination_cache(
+                prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
+            )
+            @bb xo = copy(x)
+            solved, retcode, fx_sol, x_sol = Utils.check_termination(
+                tc_cache, fx, x, xo, prob
+            )
+            solved && return SciMLBase.build_solution(prob, alg, x_sol, fx_sol; retcode)
+        end
+        throw(
+            ArgumentError(
+                "SimpleTrustRegion does not support complex `u0` because its trust-region \
+                model is real-valued. Reformulate the problem in real variables by stacking \
+                the real and imaginary parts of the unknowns and of the residual, e.g. \
+                `u = [real(z); imag(z)]` with residual `[real(r); imag(r)]`."
+            )
         )
-    )
+    end
     # `nothing` defaults become literals of type `T`, so a Float32 solve carries no
     # Float64 values (devices without fp64, e.g. oneAPI/Metal, reject any double).
     Δₘₐₓ = alg.max_trust_radius === nothing ? zero(T) : T(alg.max_trust_radius)
