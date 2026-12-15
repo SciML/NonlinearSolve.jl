@@ -41,6 +41,7 @@ include("itp.jl")
 include("muller.jl")
 include("ridder.jl")
 include("modAB.jl")
+include("newton_bisection.jl")
 
 # A verbosity preset becomes a `NonlinearVerbosity`; any other `verbose` passes through unchanged.
 nonlinear_verbosity(verbose::NonlinearVerbosity) = verbose
@@ -95,6 +96,6 @@ end
 
 @reexport using SciMLBase, NonlinearSolveBase
 
-export Alefeld, Bisection, Brent, Falsi, ITP, Muller, Ridder, ModAB
+export Alefeld, Bisection, Brent, Falsi, ITP, Muller, Ridder, ModAB, NewtonBisection
 
 end
