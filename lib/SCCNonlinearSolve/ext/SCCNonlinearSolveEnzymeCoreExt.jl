@@ -1,7 +1,14 @@
 module SCCNonlinearSolveEnzymeCoreExt
 
+using EnzymeCore: within_autodiff
 import EnzymeCore
 import SCCNonlinearSolve
+import SCCNonlinearSolve: SCCNonlinearCache
+
+function SCCNonlinearSolve._check_step_ad(::SCCNonlinearCache)
+    within_autodiff() && SCCNonlinearSolve._step_ad_error()
+    return nothing
+end
 
 function EnzymeCore.EnzymeRules.augmented_primal(
         config, func::EnzymeCore.Const{typeof(SCCNonlinearSolve._scc_solve_stepped!)},
