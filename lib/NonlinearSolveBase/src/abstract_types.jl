@@ -54,12 +54,13 @@ module InternalAPI
     """
         forwarddiff_solve(prob, args...; kwargs...) -> Union{NonlinearSolution, Nothing}
 
-    Intercept hook invoked from `solve_call` before `__solve` dispatch. AD extensions
-    specialize this to handle problems carrying their number type (e.g.
-    `ForwardDiff.Dual`) in `u0`, `p`, or `tspan` when the type-based
-    `DualAbstractNonlinearProblem` dispatch does not apply — for example duals nested
-    inside a structured parameter object. Returns `nothing` to fall through to the
-    standard solve path.
+    Hook that `solve` calls with the problem and any `u0`/`p` overrides before concretizing
+    it. AD extensions specialize it for problems carrying their number type (e.g.
+    `ForwardDiff.Dual`) in `u0`, `p`, or `tspan`, solve the primal problem and return a
+    solution with implicitly differentiated sensitivities. `nothing` selects the standard
+    solve path.
+
+    `primal` is the function that solves the problem once no Duals are left in it.
 
     The ForwardDiff extension strips Duals from numbers, arrays, tuples, named tuples,
     dictionaries and `SciMLStructures` portions. A problem with a Dual anywhere else, such

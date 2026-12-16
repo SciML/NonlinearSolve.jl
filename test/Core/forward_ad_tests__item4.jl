@@ -198,7 +198,7 @@ end
     @test extract(sol) ≈ E2[:, 1] rtol = PARTIAL_TOL
 end
 
-@testset "reinit! to a Dual-free p returns the primal solution ($name)" for (name, p_of) in (
+@testset "reinit! to a Dual-free p gives zero partials ($name)" for (name, p_of) in (
         ("NamedTuple", θ -> (; tunable = [θ])), ("Vector", θ -> [θ]),
     )
     f(u, p) = u .^ 3 .+ u .- (p isa NamedTuple ? p.tunable : p)
@@ -210,12 +210,13 @@ end
     SciMLBase.reinit!(cache, [1.0]; p = p_of(4.0))
     sol = SciMLBase.solve!(cache)
     @test sol.retcode == ReturnCode.Success
-    @test eltype(sol.u) == Float64
-    @test sol.u[1] ≈ u4
+    # The solution type of a Dual cache does not depend on the values passed to `reinit!`.
+    @test ForwardDiff.value(sol.u[1]) ≈ u4
+    @test iszero(ForwardDiff.partials(sol.u[1])[1])
     SciMLBase.reinit!(cache, [2.0])
     sol = SciMLBase.solve!(cache)
-    @test eltype(sol.u) == Float64
-    @test sol.u[1] ≈ u4
+    @test ForwardDiff.value(sol.u[1]) ≈ u4
+    @test iszero(ForwardDiff.partials(sol.u[1])[1])
     SciMLBase.reinit!(cache, [1.0]; p = p_of(ForwardDiff.Dual{:testtag}(4.0, 1.0)))
     sol = SciMLBase.solve!(cache)
     @test ForwardDiff.value(sol.u[1]) ≈ u4

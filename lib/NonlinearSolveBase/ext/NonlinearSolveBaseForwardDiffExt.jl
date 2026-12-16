@@ -203,375 +203,193 @@ Utils.value(x::Dual) = ForwardDiff.value(x)
 Utils.value(x::AbstractArray{<:Dual}) = Utils.value.(x)
 
 # --------------------------------------------------------------------------
-# Structured-parameter Dual handling
+# Structured Dual handling
 #
-# `DualAbstractNonlinearProblem` can only see problems whose `p` field is literally
-# a `Dual` or an `AbstractArray{<:Dual}`. Duals also arrive nested inside `p` —
-# a `NamedTuple`, `Tuple`, non-concretely-typed array, or a `SciMLStructures`
-# parameter container (`MTKParameters`, `DespecializedParameters`, …) — or inside
-# `u0`/`tspan` alone. Those problems miss the type-based dispatch above and would
-# run the solver's internal state in Dual arithmetic, where e.g. quasi-Newton
-# updates divide by denominators that vanish in value but not in partials, while
-# termination checks inspect values only.
-#
-# `_dual_view(x)` flattens every `Dual` leaf of `x` into
-# `(; values, rebuild, duals)`: `values` is the flat primal vector,
-# `rebuild(θ)` splices a flat vector (of any number type) back into `x`'s
-# structure, and `duals` is the flat vector of original `Dual` leaves used for
-# partial extraction. Returns `nothing` when `x` contains no Duals.
-
-_dual_view(::Nothing) = nothing
-_dual_view(::Number) = nothing
-_dual_view(x::Dual) = (; values = [ForwardDiff.value(x)], rebuild = first, duals = [x])
-
-function _dual_view(x::AbstractArray{<:Dual})
-    return (;
-        values = vec(map(ForwardDiff.value, x)),
-        rebuild = θ -> Utils.restructure(x, θ),
-        duals = vec(x),
-    )
-end
-
-# Combine per-item views of a container into a view of the whole. `assemble` maps a
-# vector of rebuilt items back to the container type.
-function _join_dual_views(items::Vector, subs::Vector, assemble)
-    all(isnothing, subs) && return nothing
-    ranges = Vector{UnitRange{Int}}(undef, length(subs))
-    dual_parts = Any[]
-    off = 0
-    for i in eachindex(subs)
-        s = subs[i]
-        if s === nothing
-            ranges[i] = 1:0
-        else
-            ranges[i] = (off + 1):(off + length(s.values))
-            off = last(ranges[i])
-            push!(dual_parts, s.duals)
-        end
-    end
-    isempty(dual_parts) && return nothing
-    rebuild = let subs = subs, items = items, ranges = ranges, assemble = assemble
-        θ -> assemble(
-            Any[
-                subs[i] === nothing ? items[i] : subs[i].rebuild(θ[ranges[i]])
-                    for i in eachindex(subs)
-            ]
-        )
-    end
-    return (; values = _concat_values(dual_parts), rebuild, duals = _concat_duals(dual_parts))
-end
-
-function _dual_view(x::AbstractArray)
-    concrete = isconcretetype(eltype(x))
-    concrete && !_has_duals(eltype(x)) && return nothing
-    items = vec(collect(x))
-    subs = Any[_dual_view(v) for v in items]
-    # A concrete Dual-carrying eltype cannot hold the rebuilt items, so narrow.
-    assemble = if concrete
-        v -> Utils.restructure(x, map(identity, v))
-    else
-        v -> Utils.restructure(x, v)
-    end
-    return _join_dual_views(items, subs, assemble)
-end
-
-function _dual_view(x::Tuple)
-    subs = Any[_dual_view(v) for v in x]
-    return _join_dual_views(collect(x), subs, Tuple)
-end
-
-function _dual_view(x::NamedTuple)
-    subs = Any[_dual_view(v) for v in values(x)]
-    return _join_dual_views(
-        collect(values(x)), subs, v -> NamedTuple{keys(x)}(Tuple(v))
-    )
-end
-
-function _dual_view(x::AbstractDict)
-    items = collect(values(x))
-    subs = Any[_dual_view(v) for v in items]
-    all(isnothing, subs) && return nothing
-    ks = collect(keys(x))
-    # `convert(::Type{<:Dual}, ::Real)` exists, so a same-type probe like
-    # `Dict{Symbol, Dual}(:a => 3.0)` succeeds while re-wrapping the primal as a
-    # Dual — only keep the same-type constructor when the probed container is
-    # actually Dual-free.
-    vals = Any[
-        subs[i] === nothing ? items[i] : subs[i].rebuild(subs[i].values)
-            for i in eachindex(subs)
-    ]
-    probe = try
-        typeof(x)(zip(ks, vals))
-    catch
-        nothing
-    end
-    assemble = if probe !== nothing && !_has_duals(probe)
-        v -> typeof(x)(zip(ks, v))
-    else
-        v -> Dict(zip(ks, v))
-    end
-    return _join_dual_views(items, subs, assemble)
-end
-
-# SciMLStructures portions that may carry solver-relevant Dual values. `Initials`
-# only exists in newer SciMLStructures versions.
-const _FD_PORTIONS = Tuple(
-    Iterators.filter(
-        !isnothing,
-        Any[
-            SciMLStructures.Tunable(),
-            isdefined(SciMLStructures, :Initials) ? SciMLStructures.Initials() : nothing,
-            SciMLStructures.Discrete(),
-            SciMLStructures.Constants(),
-            SciMLStructures.Caches(),
-            SciMLStructures.Input(),
-        ],
-    )
-)
-
-function _dual_view(x)
-    SciMLStructures.isscimlstructure(x) || return nothing
-    replacers = Function[]
-    ranges = UnitRange{Int}[]
-    dual_parts = Any[]
-    off = 0
-    for S in _FD_PORTIONS
-        # `hasportion` is not reliably implemented (e.g. `MTKParameters` omits it
-        # and `DespecializedParameters` forwards it generically), so probe
-        # `canonicalize` directly: a `MethodError` — including one raised inside a
-        # forwarding wrapper — means the portion is unsupported.
-        buf = try
-            SciMLStructures.canonicalize(S, x)[1]
-        catch err
-            err isa MethodError || rethrow()
-            continue
-        end
-        buf === nothing && continue
-        if buf isa Dual || (buf isa AbstractArray && eltype(buf) <: Dual)
-            flat = buf isa Dual ? [buf] : vec(buf)
-            n = length(flat)
-            push!(ranges, (off + 1):(off + n))
-            push!(
-                replacers,
-                @closure((q, slice) -> SciMLStructures.replace(S, q, collect(slice)))
-            )
-            push!(dual_parts, flat)
-            off += n
-        elseif buf isa AbstractArray && !isconcretetype(eltype(buf))
-            sub = _dual_view(vec(collect(buf)))
-            sub === nothing && continue
-            n = length(sub.values)
-            push!(ranges, (off + 1):(off + n))
-            push!(
-                replacers,
-                @closure(
-                    (q, slice) -> SciMLStructures.replace(S, q, sub.rebuild(slice))
-                )
-            )
-            push!(dual_parts, sub.duals)
-            off += n
-        end
-    end
-    isempty(dual_parts) && return nothing
-    rebuild = @closure θ -> begin
-        q = x
-        for i in eachindex(replacers)
-            q = replacers[i](q, θ[ranges[i]])
-        end
-        return q
-    end
-    return (; values = _concat_values(dual_parts), rebuild, duals = _concat_duals(dual_parts))
-end
-
-function _concat_duals(parts)
-    isempty(parts) && return nothing
-    D = mapreduce(eltype, promote_type, parts)
-    out = Vector{D}(undef, sum(length, parts))
-    i = 1
-    for part in parts
-        for d in part
-            out[i] = d
-            i += 1
-        end
-    end
-    return out
-end
-
-_concat_values(parts) = ForwardDiff.value.(_concat_duals(parts))
-
-# Strip Dual leaves wherever they appear; non-dual inputs pass through unchanged.
-_strip_duals(x) = (v = _dual_view(x)) === nothing ? x : v.rebuild(v.values)
-
-function NonlinearSolveBase.nodual_value(x)
-    return _strip_duals(x)
-end
-
-_type_has_dual(::Type{<:Dual}) = true
-_type_has_dual(::Type{T}) where {T} = any(_type_has_dual, fieldtypes(T))
+# Duals reach a problem as a `Dual` or `AbstractArray{<:Dual}` `p`, nested inside a
+# structured `p`, or only in `u0`/`tspan`. Each case solves the primal problem and then
+# applies the implicit function theorem. Evaluating `f(u, p)` at the primal root with the
+# Dual `p` yields the directional derivatives `∂f/∂p * ṗ` directly, so the only operation
+# needed on `p` is a leafwise map that keeps its structure, which inference can follow.
 
 # An isbits value's type determines whether it holds Duals. Deciding that in a
 # generator keeps SciMLBase's Dual search, which only folds through concrete
 # evaluation, out of GPU kernels compiled with an overlay method table.
+_type_has_dual(::Type{<:Dual}) = true
+_type_has_dual(::Type{T}) where {T} = any(_type_has_dual, fieldtypes(T))
 @generated _isbits_dual_free(x) = isbitstype(x) && !_type_has_dual(x)
 
-# `promote_u0` searches only the tunable portion of a SciMLStructure `p`, so the
-# 1-tuple makes it search all of `x`.
-function _has_duals(x)
-    return !_isbits_dual_free(x) && SciMLBase.promote_u0(false, (x,), nothing) isa Dual
+# Zero of the promoted type of every Dual in `x`, or `false` if there is none.
+# `promote_u0` searches only the tunable portion of a SciMLStructure, so the 1-tuple
+# makes it search all of `x`.
+_dual_zero(x) = _isbits_dual_free(x) ? false : SciMLBase.promote_u0(false, (x,), nothing)
+
+# SciMLBase picks one of several Dual types. Adding the zeros nests differently tagged
+# Duals in tag order instead.
+_dual_zero(x::Union{Tuple, NamedTuple}) = foldl(_add_zeros, map(_dual_zero, values(x)); init = false)
+_add_zeros(a::Dual, b::Dual) = a + b
+_add_zeros(a::Dual, _) = a
+_add_zeros(_, b) = b
+
+_has_duals(x) = _dual_zero(x) isa Dual
+
+# Leaf maps. Converting to the promoted Dual type `D` first keeps differently tagged
+# leaves apart.
+struct StripDual{D} end
+(::StripDual{D})(x::Dual) where {D} = ForwardDiff.value(convert(D, x))
+
+struct RetagDual{T, D} end
+function (::RetagDual{T, D})(x::Dual) where {T, D}
+    d = convert(D, x)
+    return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
 
-# Cheap gate so that the flattening machinery only runs when Duals are present.
-function _problem_has_duals(prob)
-    hasproperty(prob, :p) && _has_duals(prob.p) && return true
-    hasproperty(prob, :u0) && _has_duals(prob.u0) && return true
-    hasproperty(prob, :tspan) && _has_duals(prob.tspan) && return true
-    return false
+_map_duals(g::G, x::Dual) where {G} = g(x)
+_map_duals(::G, x::Number) where {G} = x
+_map_duals(g::G, x::AbstractArray{<:Dual}) where {G} = map(g, x)
+
+function _map_duals(g::G, x::AbstractArray) where {G}
+    _has_duals(x) || return x
+    # A container whose eltype admits any `Real` can hold the mapped leaves itself.
+    Real <: eltype(x) && return map!(Base.Fix1(_map_duals, g), similar(x), x)
+    return map(Base.Fix1(_map_duals, g), x)
 end
 
-_primal(x) = x
-_primal(x::Dual) = _primal(ForwardDiff.value(x))
+_map_duals(g::G, x::Union{Tuple, NamedTuple}) where {G} = map(Base.Fix1(_map_duals, g), x)
 
-# Whether every Dual in `x`, at any nesting depth, is a leaf that can be rebuilt.
-function _can_strip(x)
-    _has_duals(x) || return true
-    view = _dual_view(x)
-    view === nothing && return false
-    return !_has_duals(view.rebuild(map(_primal, view.values)))
-end
-
-function _use_implicit_sensitivity(prob)
-    _problem_has_duals(prob) || return false
-    hasproperty(prob, :p) && !_can_strip(prob.p) && return false
-    return !hasproperty(prob, :u0) || _can_strip(prob.u0)
-end
-
-# If the flat primals are Dual-free but the rebuilt object still carries Duals,
-# the container's repack re-wraps values as Duals (e.g. a concrete Dual-typed
-# buffer written via `setindex!`-style `replace`) — no strip progress, so
-# recursing would loop forever. Exempt nested Duals (`values` still Dual): those
-# legitimately strip one level per recursive dispatch.
-function _check_stripped(view, stripped, name)
-    view === nothing && return
-    _has_duals(view.values) && return
-    _has_duals(stripped) || return
-    throw(
-        ArgumentError(
-            "failed to strip ForwardDiff Duals from problem $name; the " *
-                "$(typeof(stripped)) container re-wraps primal values as Duals",
-        ),
-    )
-end
-
-function _forwarddiff_rebuild_prob(prob)
-    pview = _dual_view(prob.p)
-    p = pview === nothing ? prob.p : pview.rebuild(pview.values)
-    _check_stripped(pview, p, "parameters")
-    newprob = if prob isa IntervalNonlinearProblem
-        tspan = map(_strip_duals, prob.tspan)
-        IntervalNonlinearProblem(prob.f, tspan, p; prob.kwargs...)
-    else
-        u0view = _dual_view(prob.u0)
-        u0 = u0view === nothing ? prob.u0 : u0view.rebuild(u0view.values)
-        _check_stripped(u0view, u0, "u0")
-        remake(prob; p, u0)
+function _map_duals(g::G, x::AbstractDict) where {G}
+    _has_duals(x) || return x
+    vals = _map_duals(g, collect(values(x)))
+    out = empty(x, keytype(x), eltype(vals))
+    for (k, v) in zip(keys(x), vals)
+        out[k] = v
     end
-    # `remake` reuses `prob.f.f`. If `get_concrete_problem` had wrapped the outer
-    # prob under a Dual u0 eltype (via `promote_u0`), the stored
-    # `FunctionWrappersWrapper` signatures are keyed off that Dual eltype and would
-    # miss the inner value-typed solve's `f(du, u, p)` dispatch. Unwrap here so the
-    # inner solve's `maybe_wrap_f` rebuilds a wrapper aligned with the value-typed
-    # `u0`/`p`.
-    if is_fw_wrapped(newprob.f.f)
-        newprob = @set newprob.f.f = NonlinearSolveBase.get_raw_f(newprob.f.f)
-    end
-    return newprob, pview
+    return out
 end
 
-function _forwarddiff_∂f_∂p(prob, f::F, u, pview) where {F}
-    rebuild = pview.rebuild
-    if SciMLBase.isinplace(prob)
-        f2 = @closure θ -> begin
-            du = Utils.safe_similar(u, promote_type(eltype(u), eltype(θ)))
-            f(du, u, rebuild(θ))
-            return du
-        end
-    else
-        f2 = @closure θ -> f(u, rebuild(θ))
-    end
-    if u isa Number
-        return Utils.safe_reshape(ForwardDiff.gradient(f2, pview.values), 1, :)
-    else
-        return ForwardDiff.jacobian(f2, pview.values)
-    end
+function _map_duals(g::G, x::SciMLBase.DespecializedParameters) where {G}
+    return SciMLBase.DespecializedParameters(_map_duals(g, SciMLBase.unwrap_parameters(x)))
 end
 
-function _forwarddiff_combine_partials(z, duals, uu)
-    pvec = ForwardDiff.partials.(duals)
-    uu isa Number && return sum(zᵢ * pᵢ for (zᵢ, pᵢ) in zip(vec(z), pvec))
-    return z * pvec
+# `Initials` only exists in newer SciMLStructures versions.
+const FD_PORTIONS = (
+    SciMLStructures.Tunable(),
+    (isdefined(SciMLStructures, :Initials) ? (SciMLStructures.Initials(),) : ())...,
+    SciMLStructures.Discrete(), SciMLStructures.Constants(),
+    SciMLStructures.Caches(), SciMLStructures.Input(),
+)
+
+function _map_duals(g::G, x) where {G}
+    SciMLStructures.isscimlstructure(x) && _has_duals(x) || return x
+    return _map_portions(g, x, FD_PORTIONS)
 end
 
-# A converged root does not depend on the initial guess: Duals in `u0`/`tspan`
-# contribute structurally zero partials, attached under the Dual tag they carried.
-function _zero_partials(uu, duals)
-    z = zero(ForwardDiff.partials(duals[1]))
-    uu isa Number && return z
-    return fill(z, length(uu))
+_map_portions(::G, x, ::Tuple{}) where {G} = x
+function _map_portions(g::G, x, portions::Tuple) where {G}
+    return _map_portions(g, _map_portion(g, x, first(portions)), Base.tail(portions))
 end
 
-function _forwarddiff_solve_impl(prob, args...; kwargs...)
-    newprob, pview = _forwarddiff_rebuild_prob(prob)
-    # `pview === nothing` while `prob.p` still carries Duals means the parameter
-    # structure cannot be rebuilt — error loudly rather than run the solve in
-    # Dual arithmetic. Duals remaining after a successful strip (nested Duals)
-    # are handled by recursive dispatch into the inner solve.
-    if pview === nothing && hasproperty(prob, :p) && _has_duals(prob.p)
-        throw(
-            ArgumentError(
-                "failed to strip ForwardDiff Duals from problem parameters; the " *
-                    "parameter object $(typeof(prob.p)) contains Duals in a structure " *
-                    "NonlinearSolve cannot rebuild",
-            ),
-        )
-    end
+# `hasportion` is optional in practice (`MTKParameters` omits it), so support for a
+# portion is read off `canonicalize`.
+function _map_portion(g::G, x, portion::S) where {G, S}
+    hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(x)}) || return x
+    buf = SciMLStructures.canonicalize(portion, x)[1]
+    _has_duals(buf) || return x
+    return SciMLStructures.replace(portion, x, _map_duals(g, buf))
+end
 
-    sol = solve(newprob, args...; kwargs...)
-    uu = sol.u
+# Remove the outermost Dual level of `x`.
+function _strip_duals(x)
+    d = _dual_zero(x)
+    d isa Dual || return x
+    return _map_duals(StripDual{typeof(d)}(), x)
+end
 
-    # Unwrap AutoSpecializeCallable for the AD-over-solve Jacobian computations.
-    # These use ForwardDiff with closure-based tags that don't match the wrapper signatures.
+NonlinearSolveBase.nodual_value(x) = _strip_duals(x)
+
+# Whether `stripped` lost the outermost Dual level of `x`. Duals in an object that cannot
+# be rebuilt, such as a field of a user-defined struct, survive stripping.
+function _is_stripped(x, stripped)
+    rest = _dual_zero(stripped)
+    return !(rest isa Dual) || rest isa typeof(ForwardDiff.value(_dual_zero(x)))
+end
+
+_initial_guess(prob) = prob.u0
+_initial_guess(prob::IntervalNonlinearProblem) = prob.tspan
+
+# The root does not depend on the initial guess, so Duals there only set the Dual type of
+# the solution when `p` has none.
+function _solution_dual(prob)
+    d = _dual_zero(prob.p)
+    return d isa Dual ? d : _dual_zero(_initial_guess(prob))
+end
+
+function _with_primal(prob, guess, p)
+    newprob = remake(prob; u0 = guess, p)
+    # The wrapper signatures in `prob.f.f` may be keyed off a Dual `u0` and would miss the
+    # primal calls. The inner solve wraps the raw function again.
+    is_fw_wrapped(newprob.f.f) || return newprob
+    return @set newprob.f.f = NonlinearSolveBase.get_raw_f(newprob.f.f)
+end
+function _with_primal(prob::IntervalNonlinearProblem, guess, p)
+    return IntervalNonlinearProblem(prob.f, guess, p; prob.kwargs...)
+end
+
+# Partials of the root `sol.u` with respect to the Duals in `p`, whose primal is `values_p`.
+function _root_partials(prob, sol, p, values_p)
+    # ForwardDiff tags created here do not match the wrapper signatures.
     ad_prob = if is_fw_wrapped(prob.f.f)
         @set prob.f.f = NonlinearSolveBase.get_raw_f(prob.f.f)
     else
         prob
     end
-
+    u = sol.u
     fn = ad_prob isa NonlinearLeastSquaresProblem ?
-        NonlinearSolveBase.nlls_generate_vjp_function(ad_prob, sol, uu) : ad_prob.f
-
-    if pview === nothing
-        # Only `u0`/`tspan` carried Duals: the root's sensitivity to the guess is
-        # structurally zero; attach zero partials under the incoming tag.
-        duals = if hasproperty(prob, :u0)
-            _dual_view(prob.u0)
-        else
-            nothing
-        end
-        duals === nothing && hasproperty(prob, :tspan) &&
-            (duals = _dual_view(prob.tspan))
-        duals === nothing && return nothing
-        partials = _zero_partials(uu, duals.duals)
-        dualsrc = duals.duals
+        NonlinearSolveBase.nlls_generate_vjp_function(ad_prob, sol, u) : ad_prob.f
+    # A fresh tag orders after any tag that `fn` nests inside.
+    d = _dual_zero(p)
+    tag = ForwardDiff.Tag(fn, typeof(ForwardDiff.value(d)))
+    dual_p = _map_duals(RetagDual{typeof(tag), typeof(d)}(), p)
+    resid = if SciMLBase.isinplace(ad_prob)
+        dual = RetagDual{typeof(tag), typeof(d)}()(d)
+        du = Utils.safe_similar(u, promote_type(eltype(u), typeof(dual)))
+        fn(du, u, dual_p)
+        du
     else
-        p = pview.rebuild(pview.values)
-        Jₚ = _forwarddiff_∂f_∂p(ad_prob, fn, uu, pview)
-        Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(ad_prob, fn, uu, p)
-        z = -_forwarddiff_implicit_solve(Jᵤ, Jₚ)
-        partials = _forwarddiff_combine_partials(z, pview.duals, uu)
-        dualsrc = pview.duals
+        fn(u, dual_p)
     end
+    Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(ad_prob, fn, u, values_p)
+    return _implicit_partials(Jᵤ, resid, u, ForwardDiff.partials(d))
+end
 
-    return sol, partials, dualsrc
+function _implicit_partials(Jᵤ, resid, ::Number, ::ForwardDiff.Partials{N}) where {N}
+    return ForwardDiff.Partials(ntuple(j -> -(Jᵤ \ ForwardDiff.partials(resid, j)), Val(N)))
+end
+
+function _implicit_partials(Jᵤ, resid, u, ::ForwardDiff.Partials{N}) where {N}
+    Jₚ = hcat(ntuple(j -> vec(map(r -> ForwardDiff.partials(r, j), resid)), Val(N))...)
+    z = NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jₚ)
+    columns = ntuple(j -> _column(z, j), Val(N))
+    return map((zs...) -> -ForwardDiff.Partials(zs), columns...)
+end
+
+_column(z, j) = ArrayInterface.can_setindex(z) ? view(z, :, j) : z[:, j]
+
+_zero_partials(::Number, d) = zero(ForwardDiff.partials(d))
+_zero_partials(u, d) = map(_ -> zero(ForwardDiff.partials(d)), vec(u))
+
+# Nested Duals leave Duals in the stripped problem, which needs the full entry point again.
+function _run_primal(primal::F, full::G, prob, args...; sensealg = nothing, kwargs...) where {F, G}
+    if _has_duals(prob.p) || _has_duals(_initial_guess(prob))
+        return full(prob, args...; sensealg, kwargs...)
+    end
+    return primal(prob, args...; kwargs...)
+end
+
+function _forwarddiff_solve(primal::F, prob, guess, p, args...; kwargs...) where {F}
+    sol = _run_primal(primal, solve, _with_primal(prob, guess, p), args...; kwargs...)
+    partials = _has_duals(prob.p) ? _root_partials(prob, sol, prob.p, p) :
+        _zero_partials(sol.u, _solution_dual(prob))
+    return sol, partials
 end
 
 function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
@@ -581,8 +399,10 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
         },
         alg, args...; kwargs...
     )
-    sol, partials, _ = _forwarddiff_solve_impl(prob, alg, args...; kwargs...)
-    return sol, partials
+    return _forwarddiff_solve(
+        solve, prob, _strip_duals(_initial_guess(prob)), _strip_duals(prob.p), alg, args...;
+        kwargs...
+    )
 end
 
 function NonlinearSolveBase.nonlinearsolve_∂f_∂p(prob, f::F, u, p) where {F}
@@ -614,8 +434,6 @@ function NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob, f::F, u, p) where {F}
     return ForwardDiff.jacobian(Base.Fix2(f, p), u)
 end
 
-_forwarddiff_implicit_solve(A, B) = NonlinearSolveBase.implicit_sensitivity_solve(A, B)
-
 function NonlinearSolveBase.nonlinearsolve_dual_solution(
         u::Number, partials,
         ::Union{<:AbstractArray{<:Dual{T, V, P}}, Dual{T, V, P}}
@@ -627,17 +445,7 @@ function NonlinearSolveBase.nonlinearsolve_dual_solution(
         u::AbstractArray, partials,
         ::Union{<:AbstractArray{<:Dual{T, V, P}}, Dual{T, V, P}}
     ) where {T, V, P}
-    return map(((uᵢ, pᵢ),) -> Dual{T, V, P}(uᵢ, pᵢ), zip(u, Utils.restructure(u, partials)))
-end
-
-# Structured-parameter flattening may yield an abstractly-typed leaf vector (e.g.
-# `Vector{Any}`); recover the Dual tag from the first leaf.
-function NonlinearSolveBase.nonlinearsolve_dual_solution(
-        u, partials, p::AbstractArray
-    )
-    return NonlinearSolveBase.nonlinearsolve_dual_solution(
-        u, partials, p[firstindex(p)]
-    )
+    return map((uᵢ, pᵢ) -> Dual{T, V, P}(uᵢ, pᵢ), u, Utils.restructure(u, partials))
 end
 
 for algType in GENERAL_SOLVER_TYPES
@@ -659,25 +467,14 @@ function InternalAPI.reinit!(
         cache::NonlinearSolveForwardDiffCache, args...;
         p = cache.p, u0 = NonlinearSolveBase.get_u(cache.cache), kwargs...
     )
-    pview = _dual_view(p)
-    u0view = _dual_view(u0)
-    stripped_p = pview === nothing ? p : pview.rebuild(pview.values)
-    stripped_u0 = u0view === nothing ? u0 : u0view.rebuild(u0view.values)
-    _check_stripped(pview, stripped_p, "parameters")
-    _check_stripped(u0view, stripped_u0, "u0")
-    p_has_duals = p === cache.p ? cache.p_has_duals : pview !== nothing
-    InternalAPI.reinit!(
-        cache.cache; p = stripped_p, u0 = stripped_u0, kwargs...
+    values_p = _strip_duals(p)
+    _is_stripped(p, values_p) || throw(
+        ArgumentError("cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
     )
+    InternalAPI.reinit!(cache.cache; p = values_p, u0 = _strip_duals(u0), kwargs...)
+    # A Dual-free `p` converts to the Dual container type with zero partials.
     cache.p = p
-    cache.values_p = stripped_p
-    cache.p_has_duals = p_has_duals
-    partials_p = pview === nothing ? nothing : ForwardDiff.partials.(pview.duals)
-    # `partials_p` is concretely typed by the constructor under `@concrete`;
-    # it is never read, so keep the stale value rather than throw when a
-    # reinit changes whether `p` carries duals.
-    partials_p isa typeof(cache.partials_p) && (cache.partials_p = partials_p)
-    cache.u0duals = u0view === nothing ? similar(cache.u0duals, 0) : u0view.duals
+    cache.values_p = values_p
     return cache
 end
 
@@ -687,7 +484,7 @@ for algType in GENERAL_SOLVER_TYPES
         )
         p = NonlinearSolveBase.nodual_value(prob.p)
         newprob = SciMLBase.remake(prob; u0 = NonlinearSolveBase.nodual_value(prob.u0), p)
-        # See comment in `nonlinearsolve_forwarddiff_solve`: the outer FWW's
+        # See comment in `_with_primal`: the outer FWW's
         # signatures were built under a Dual u0 eltype and would miss the
         # inner value-typed solve. Unwrap and let the inner init rebuild.
         if is_fw_wrapped(newprob.f.f)
@@ -703,103 +500,93 @@ end
 function CommonSolve.solve!(cache::NonlinearSolveForwardDiffCache)
     sol = solve!(cache.cache)
     prob = cache.prob
-    uu = sol.u
-
-    # Unwrap AutoSpecializeCallable for the AD-over-solve Jacobian computations.
-    ad_prob = if is_fw_wrapped(prob.f.f)
-        @set prob.f.f = NonlinearSolveBase.get_raw_f(prob.f.f)
-    else
-        prob
-    end
-
-    fn = ad_prob isa NonlinearLeastSquaresProblem ?
-        NonlinearSolveBase.nlls_generate_vjp_function(ad_prob, sol, uu) : ad_prob.f
-
-    pview = cache.p_has_duals ? _dual_view(cache.p) : nothing
-    if pview === nothing
-        # Duals only in `u0`: sensitivity to the guess is structurally zero.
-        # `reinit!` with fully primal inputs leaves no Dual source at all —
-        # the primal solution is then the answer.
-        isempty(cache.u0duals) && return sol
-        dualsrc = cache.u0duals
-        partials = _zero_partials(uu, dualsrc)
-    else
-        Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(ad_prob, fn, uu, cache.values_p)
-        Jₚ = _forwarddiff_∂f_∂p(ad_prob, fn, uu, pview)
-        z_arr = -_forwarddiff_implicit_solve(Jᵤ, Jₚ)
-        partials = _forwarddiff_combine_partials(z_arr, pview.duals, uu)
-        dualsrc = pview.duals
-    end
-
-    dual_soln = NonlinearSolveBase.nonlinearsolve_dual_solution(sol.u, partials, dualsrc)
+    partials = _has_duals(cache.p) ? _root_partials(prob, sol, cache.p, cache.values_p) :
+        _zero_partials(sol.u, cache.dual)
+    dual_soln = NonlinearSolveBase.nonlinearsolve_dual_solution(sol.u, partials, cache.dual)
     return SciMLBase.build_solution(
         prob, cache.alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original
     )
 end
 
-# Interception hooks called from `solve_call`/`init_call` for problems the
-# `DualAbstractNonlinearProblem` dispatch cannot match — Duals nested inside a
-# structured `p`, or Duals only in `u0`/`tspan`. The nominal dispatch stays the
-# fast path; these run first and return `nothing` for non-Dual problems.
-const _FD_HOOK_PROBLEMS = Union{
-    IntervalNonlinearProblem, NonlinearProblem,
-    ImmutableNonlinearProblem, NonlinearLeastSquaresProblem,
-}
+# Interception hooks called with the problem as the user passed it, along with any `u0`/`p`
+# overrides. They return `nothing` for problems without Duals, and for Duals in objects
+# that cannot be rebuilt. `primal` solves or initializes the problem once it is Dual-free.
+function InternalAPI.forwarddiff_solve(
+        prob::Union{
+            NonlinearProblem, ImmutableNonlinearProblem, NonlinearLeastSquaresProblem,
+        }, args...; primal::F = solve, u0 = prob.u0, p = prob.p,
+        initializealg = NonlinearSolveBase.NonlinearSolveDefaultInit(), kwargs...
+    ) where {F}
+    (u0 === nothing || !(_has_duals(p) || _has_duals(u0))) && return nothing
+    dual_prob, success = _initialized_problem(prob, u0, p, initializealg)
+    success || return nothing
+    return _dual_solve(primal, dual_prob, args...; kwargs...)
+end
 
-function InternalAPI.forwarddiff_solve(prob::AbstractNonlinearProblem, args...; kwargs...)
-    prob isa DualAbstractNonlinearProblem && return nothing
-    prob isa _FD_HOOK_PROBLEMS || return nothing
-    _use_implicit_sensitivity(prob) || return nothing
-    res = _forwarddiff_solve_impl(prob, args...; kwargs...)
-    res === nothing && return nothing
-    sol, partials, dualsrc = res
-    dual_soln = NonlinearSolveBase.nonlinearsolve_dual_solution(sol.u, partials, dualsrc)
-    alg = length(args) > 0 ? args[1] :
-        (hasproperty(sol, :alg) ? sol.alg : nothing)
-    # Bracketing solutions carry `left`/`right` endpoints — both approximate the
-    # root within tolerance, so they take the same implicit partials.
-    extra = if hasproperty(sol, :left) && sol.left !== nothing
-        (;
-            left = NonlinearSolveBase.nonlinearsolve_dual_solution(
-                sol.left, partials, dualsrc
-            ),
-            right = NonlinearSolveBase.nonlinearsolve_dual_solution(
-                sol.right, partials, dualsrc
-            ),
-        )
-    else
-        (;)
-    end
-    return SciMLBase.build_solution(
-        prob, alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original, extra...
+function InternalAPI.forwarddiff_solve(
+        prob::IntervalNonlinearProblem, args...; primal::F = solve, kwargs...
+    ) where {F}
+    _has_duals(prob.p) || _has_duals(prob.tspan) || return nothing
+    return _dual_solve(primal, prob, args...; kwargs...)
+end
+
+# `initialization_data` can compute `u0` and `p` from the Dual `p`, so it runs before the
+# Duals are stripped and is then dropped from the problem.
+function _initialized_problem(prob, u0, p, initializealg)
+    u0 === prob.u0 && p === prob.p || (prob = remake(prob; u0, p))
+    SciMLBase.has_initialization_data(prob.f) || return prob, true
+    prob, success = NonlinearSolveBase.run_initialization!(prob, initializealg, prob)
+    return _without_initialization(prob), success
+end
+
+# `remake` would restore the data from the original problem.
+_without_initialization(prob) = @set prob.f.initialization_data = nothing
+function _without_initialization(prob::ImmutableNonlinearProblem)
+    f = prob.f
+    return ImmutableNonlinearProblem{SciMLBase.isinplace(prob)}(
+        (@set f.initialization_data = nothing), prob.u0, prob.p, prob.problem_type;
+        prob.kwargs...
     )
 end
 
-function InternalAPI.forwarddiff_init(prob::AbstractNonlinearProblem, args...; kwargs...)
-    prob isa DualAbstractNonlinearProblem && return nothing
-    # `init` requires a `u0`-carrying problem; IntervalNonlinearProblem only
-    # supports `solve`.
-    prob isa Union{
-        NonlinearProblem, ImmutableNonlinearProblem, NonlinearLeastSquaresProblem,
-    } || return nothing
-    _use_implicit_sensitivity(prob) || return nothing
-    newprob, pview = _forwarddiff_rebuild_prob(prob)
-    cache = init(newprob, args...; kwargs...)
-    alg = length(args) > 0 ? args[1] :
-        (hasproperty(cache, :alg) ? cache.alg : nothing)
-    if pview === nothing
-        dualsrc = hasproperty(prob, :u0) ? _dual_view(prob.u0) : nothing
-        dualsrc === nothing && hasproperty(prob, :tspan) &&
-            (dualsrc = _dual_view(prob.tspan))
-        dualsrc === nothing && return nothing
-        u0duals = dualsrc.duals
-        partials_p = nothing
-    else
-        u0duals = similar(pview.duals, 0)
-        partials_p = ForwardDiff.partials.(pview.duals)
-    end
+function _dual_solve(primal::F, prob, args...; kwargs...) where {F}
+    guess, p = _strip_duals(_initial_guess(prob)), _strip_duals(prob.p)
+    _is_stripped(_initial_guess(prob), guess) && _is_stripped(prob.p, p) || return nothing
+    sol, partials = _forwarddiff_solve(primal, prob, guess, p, args...; kwargs...)
+    d = _solution_dual(prob)
+    dual_soln = NonlinearSolveBase.nonlinearsolve_dual_solution(sol.u, partials, d)
+    alg = length(args) > 0 ? args[1] : sol.alg
+    return SciMLBase.build_solution(
+        prob, alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original,
+        left = _dual_endpoint(sol.left, partials, d),
+        right = _dual_endpoint(sol.right, partials, d)
+    )
+end
+
+# Bracketing endpoints approximate the root, so they share its partials.
+_dual_endpoint(::Nothing, partials, d) = nothing
+function _dual_endpoint(x, partials, d)
+    return NonlinearSolveBase.nonlinearsolve_dual_solution(x, partials, d)
+end
+
+# `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`.
+function InternalAPI.forwarddiff_init(
+        prob::Union{
+            NonlinearProblem, ImmutableNonlinearProblem, NonlinearLeastSquaresProblem,
+        }, args...; primal::F = init, u0 = prob.u0, p = prob.p,
+        initializealg = NonlinearSolveBase.NonlinearSolveDefaultInit(), kwargs...
+    ) where {F}
+    (u0 === nothing || !(_has_duals(p) || _has_duals(u0))) && return nothing
+    dual_prob, success = _initialized_problem(prob, u0, p, initializealg)
+    success || return nothing
+    values_u0, values_p = _strip_duals(dual_prob.u0), _strip_duals(dual_prob.p)
+    _is_stripped(dual_prob.u0, values_u0) && _is_stripped(dual_prob.p, values_p) ||
+        return nothing
+    newprob = _with_primal(dual_prob, values_u0, values_p)
+    cache = _run_primal(primal, init, newprob, args...; kwargs...)
+    alg = length(args) > 0 ? args[1] : cache.alg
     return NonlinearSolveForwardDiffCache(
-        cache, newprob, alg, prob.p, newprob.p, partials_p, u0duals, pview !== nothing
+        cache, newprob, alg, dual_prob.p, values_p, nothing, _solution_dual(dual_prob)
     )
 end
 

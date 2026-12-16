@@ -129,7 +129,6 @@ Aqua.test_deps_compat(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
     targetmods = (NonlinearSolveBase, FDExt)
     jet_f!(du, u, p) = (du .= u .^ 3 .+ u .- p.tunable)
     fn = NonlinearFunction(jet_f!)
-    DualT = typeof(ForwardDiff.Dual{:jettest}(3.0, 1.0))
     prob = NonlinearProblem(fn, [1.0], (; tunable = [3.0]))
     prob_dualp = NonlinearProblem(
         fn, [1.0], (; tunable = [ForwardDiff.Dual{:jettest}(3.0, 1.0)])
@@ -164,28 +163,15 @@ Aqua.test_deps_compat(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
         ); target_modules = targetmods
     )
 
-    # The strip/rebuild leaf helpers are fully inferred on concrete leaves.
-    JET.test_opt(FDExt._dual_view, Tuple{DualT})
-    JET.test_opt(FDExt._dual_view, Tuple{Vector{DualT}})
-    JET.test_opt(FDExt._zero_partials, Tuple{Vector{Float64}, Vector{DualT}})
-    JET.test_opt(
-        FDExt._forwarddiff_combine_partials,
-        Tuple{Matrix{Float64}, Vector{DualT}, Vector{Float64}},
-    )
-    JET.test_opt(
-        NonlinearSolveBase.nonlinearsolve_dual_solution,
-        Tuple{Vector{Float64}, Vector{ForwardDiff.Partials{1, Float64}}, Vector{DualT}},
-    )
+    # Dual solves add no dynamic dispatch of their own.
+    for prob in (prob_dualp, prob_dualu0, prob_flatp), run in (solve, init)
+        JET.test_opt(run, Tuple{typeof(prob), typeof(Broyden())}; target_modules = targetmods)
+    end
+    jet_f(u, p) = u^3 + u - p.a
+    prob_scalar = NonlinearProblem{false}(jet_f, 1.0, (; a = ForwardDiff.Dual{:jettest}(3.0, 1.0)))
+    JET.test_opt(solve, Tuple{typeof(prob_scalar), typeof(SimpleNewtonRaphson())})
 
-    # Every ForwardDiff cache field stays concrete through init and reinit!.
-    cache = init(prob_dualp, Broyden())
-    @test all(isconcretetype, fieldtypes(typeof(cache)))
-    cache_u0 = init(prob_dualu0, Broyden())
-    @test all(isconcretetype, fieldtypes(typeof(cache_u0)))
-    @test cache_u0.u0duals isa Vector{DualT} && !isempty(cache_u0.u0duals)
-    SciMLBase.reinit!(cache, [1.0]; p = (; tunable = [4.0]))
-    @test all(isconcretetype, fieldtypes(typeof(cache)))
-    @test isempty(cache.u0duals)
-    @test !cache.p_has_duals
-    @test eltype(solve!(cache).u) == Float64
+    for prob in (prob_dualp, prob_dualu0)
+        @test all(isconcretetype, fieldtypes(typeof(init(prob, Broyden()))))
+    end
 end

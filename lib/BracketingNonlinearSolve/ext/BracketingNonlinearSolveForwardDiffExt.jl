@@ -91,9 +91,11 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
         # Strip Duals from tspan and f returns for the solver
         tspan = (ForwardDiff.value(prob.tspan[1]), ForwardDiff.value(prob.tspan[2]))
         f_orig = prob.f
-        f_stripped(t, p) = ForwardDiff.value(f_orig(t, p))
+        # `p` may hold Duals, so it is captured: passed as a parameter, it would make the
+        # inner solve differentiate the root a second time.
+        f_stripped(t, _) = ForwardDiff.value(f_orig(t, prob.p))
         newprob = IntervalNonlinearProblem{false}(
-            IntervalNonlinearFunction{false}(f_stripped), tspan, prob.p; prob.kwargs...
+            IntervalNonlinearFunction{false}(f_stripped), tspan; prob.kwargs...
         )
         sol = CommonSolve.solve(newprob, alg, args...; kwargs...)
 

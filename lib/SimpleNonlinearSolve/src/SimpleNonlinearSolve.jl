@@ -123,6 +123,20 @@ function CommonSolve.solve(
     if prob.u0 === nothing
         return NonlinearSolveBase.build_null_solution(prob, args...; kwargs...)
     end
+    dual_sol = NonlinearSolveBase.InternalAPI.forwarddiff_solve(
+        prob, alg, args...; primal = simplenonlinearsolve_solve, sensealg, initializealg,
+        u0 = u0 === nothing ? prob.u0 : u0, p = p === nothing ? prob.p : p, kwargs...
+    )
+    dual_sol === nothing || return dual_sol
+    return simplenonlinearsolve_solve(
+        prob, alg, args...; sensealg, u0, p, initializealg, kwargs...
+    )
+end
+
+function simplenonlinearsolve_solve(
+        prob, alg, args...; sensealg = nothing, u0 = nothing, p = nothing,
+        initializealg = SciMLBase.NoInit(), kwargs...
+    )
     if NonlinearSolveBase.needs_conditioning(prob, kwargs)
         prob = NonlinearSolveBase.transform_conditioned_problem(prob, alg, kwargs)
     end
@@ -154,8 +168,6 @@ function simplenonlinearsolve_solve_up(
         u0_changed, p, p_changed, alg, args...; kwargs...
     )
     (u0_changed || p_changed) && (prob = remake(prob; u0, p))
-    sol = NonlinearSolveBase.InternalAPI.forwarddiff_solve(prob, alg, args...; kwargs...)
-    sol === nothing || return sol
     return SciMLBase.__solve(prob, alg, args...; kwargs...)
 end
 

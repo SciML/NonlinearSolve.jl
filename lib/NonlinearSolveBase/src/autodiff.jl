@@ -327,6 +327,7 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
 end
 
 implicit_sensitivity_solve(A::Number, B) = A \ B
+implicit_sensitivity_solve(A::StaticArray, B::StaticArray) = A \ B
 
 function implicit_sensitivity_solve(A, B)
     Utils.is_extension_loaded(Val(:LinearSolve)) || return A \ B

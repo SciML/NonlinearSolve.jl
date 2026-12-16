@@ -148,6 +148,16 @@ function solve_up(
         args...; originator = SciMLBase.ChainRulesOriginator(),
         kwargs...
     )
+    dual_sol = InternalAPI.forwarddiff_solve(
+        prob, args...; primal = solve_concrete, sensealg, u0, p, kwargs...
+    )
+    dual_sol === nothing || return dual_sol
+    return solve_concrete(prob, args...; u0, p, kwargs...)
+end
+
+# The ForwardDiff hook calls this for the primal problem. Keeping it apart from `solve_up`
+# means a Dual solve has no method on the stack twice, which inference would widen.
+function solve_concrete(prob, args...; u0 = prob.u0, p = prob.p, kwargs...)
     alg = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     return if isnothing(alg) || !(alg isa AbstractNonlinearSolveAlgorithm) # Default algorithm handling
         _prob = get_concrete_problem(prob; u0, p, kwargs...)
@@ -205,9 +215,6 @@ function solve_call(
             return build_null_solution(_prob, args...; kwargs...)
         end
     end
-
-    sol = InternalAPI.forwarddiff_solve(_prob, args...; kwargs...)
-    sol === nothing || return sol
 
     sol = if hasfield(typeof(_prob), :f) && hasfield(typeof(_prob.f), :f) &&
             _prob.f.f isa EvalFunc
@@ -279,6 +286,14 @@ function init_up(
         prob::AbstractNonlinearProblem,
         sensealg, u0, p, args...; kwargs...
     )
+    dual_cache = InternalAPI.forwarddiff_init(
+        prob, args...; primal = init_concrete, sensealg, u0, p, kwargs...
+    )
+    dual_cache === nothing || return dual_cache
+    return init_concrete(prob, args...; u0, p, kwargs...)
+end
+
+function init_concrete(prob, args...; u0 = prob.u0, p = prob.p, kwargs...)
     alg = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     return if isnothing(alg) || !(alg isa AbstractNonlinearAlgorithm) # Default algorithm handling
         _prob = get_concrete_problem(prob; u0, p, kwargs...)
@@ -331,9 +346,6 @@ function init_call(
     if needs_bounds_transform(_prob, alg)
         _prob = transform_bounded_problem(_prob, alg)
     end
-
-    cache = InternalAPI.forwarddiff_init(_prob, args...; kwargs...)
-    cache === nothing || return cache
 
     return if hasfield(typeof(_prob), :f) && hasfield(typeof(_prob.f), :f) &&
             _prob.f.f isa EvalFunc
