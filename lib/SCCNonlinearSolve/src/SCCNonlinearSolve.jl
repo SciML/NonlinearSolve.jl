@@ -322,6 +322,10 @@ block solutions (after `step!` or a previous `solve!`), that `rrule` call throws
 an `ArgumentError`; call `reinit!(cache)` first. Vector-backed caches require an
 AD backend or rule that handles array mutation.
 
+Enzyme reverse mode can reuse solutions recorded by `solve!` on the same tape
+and can call `solve!` on a constant progressed cache. Resuming an active cache
+with both recorded solutions and unfinished blocks raises an `ArgumentError`.
+
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
 block-sequential structure and the same limitation).
@@ -379,7 +383,19 @@ function CommonSolve.solve!(cache::SCCNonlinearCache)
     if cache.idx == 1 && isempty(cache.sols)
         return _scc_solve!(cache, cache.prob)
     end
-    return _scc_solve_stepped!(cache, cache.prob)
+    prob = cache.prob
+    probs = prob.probs
+    cache.idx <= length(probs) && _check_scc_resume_ad(cache)
+    while cache.idx <= length(probs)
+        _scc_step!(cache, prob)
+    end
+    return __scc_combine_sols(prob, cache.alg, cache.sols)
+end
+
+Base.@noinline function _check_scc_resume_ad(::SCCNonlinearCache)
+    # Keep the no-op call visible until Enzyme applies the rule.
+    Base.inferencebarrier(Returns(nothing))()
+    return nothing
 end
 
 function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
@@ -398,24 +414,6 @@ function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProbl
     cache.sols = sols
     cache.idx = length(probs) + 1
     return __scc_combine_sols(prob, cache.alg, sols)
-end
-
-Base.@noinline function _scc_solve_stepped!(
-        cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem
-    )
-    probs = prob.probs
-    while cache.idx <= length(probs)
-        _scc_step!(cache, prob)
-    end
-    return __scc_combine_sols(prob, cache.alg, cache.sols)
-end
-
-const _SCC_STEPPED_REVERSE_AD_MESSAGE = """
-Reverse-mode differentiation of `solve!(cache::SCCNonlinearCache)` is not supported after stepping has occurred. Cotangents through the mutable block-solution history are not propagated correctly. Use a fresh cache returned by `init` (or reset the cache with `reinit!`), or differentiate `solve(prob, alg)` directly.
-"""
-
-function _scc_stepped_reverse_ad_error()
-    return throw(ArgumentError(_SCC_STEPPED_REVERSE_AD_MESSAGE))
 end
 
 """

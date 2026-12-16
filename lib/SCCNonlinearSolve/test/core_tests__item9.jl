@@ -211,3 +211,26 @@ end
     @test cache.sols[2].u[1] == 6.0
     @test only(shadow.prob.probs[1].p) == 3.0
 end
+
+@testset "Enzyme differentiates a repeated SCC solve on the same tape" begin
+    twice(cache) = (solve!(cache); whole_root(cache))
+    cache = init(coupled_problem([2.0]), alg)
+    shadow = make_zero(cache)
+    autodiff(reverse_mode, twice, Active, Duplicated(cache, shadow))
+    @test only(shadow.prob.probs[1].p) == 3.0
+end
+
+@testset "Enzyme differentiates through a constant SCC cache with $steps steps" for steps in 1:2
+    weighted(x, cache) = x * whole_root(cache)
+    cache = init(coupled_problem([2.0]), alg)
+    foreach(_ -> step!(cache), 1:steps)
+    @test autodiff(reverse_mode, weighted, Active, Active(2.0), Const(cache)) == ((6.0, nothing),)
+end
+
+@testset "Enzyme rejects resuming an active SCC cache with prior steps" begin
+    cache = init(coupled_problem([2.0]), alg)
+    step!(cache)
+    @test_throws ArgumentError("Enzyme reverse-mode differentiation of solve! on an active SCCNonlinearCache with unfinished blocks and recorded solutions is unsupported. Call reinit!(cache) first.") autodiff(
+        reverse_mode, whole_root, Active, Duplicated(cache, make_zero(cache))
+    )
+end

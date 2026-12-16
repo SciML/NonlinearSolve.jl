@@ -1,9 +1,9 @@
 module SCCNonlinearSolveEnzymeCoreExt
 
-using EnzymeCore: within_autodiff
+using EnzymeCore: Annotation, Const, within_autodiff
+using EnzymeCore.EnzymeRules: AugmentedReturn, RevConfig, runtime_activity
 import EnzymeCore
-import SCCNonlinearSolve
-import SCCNonlinearSolve: SCCNonlinearCache
+import SCCNonlinearSolve: SCCNonlinearSolve, SCCNonlinearCache
 
 function SCCNonlinearSolve._check_step_ad(::SCCNonlinearCache)
     within_autodiff() && SCCNonlinearSolve._step_ad_error()
@@ -11,28 +11,24 @@ function SCCNonlinearSolve._check_step_ad(::SCCNonlinearCache)
 end
 
 function EnzymeCore.EnzymeRules.augmented_primal(
-        config, func::EnzymeCore.Const{typeof(SCCNonlinearSolve._scc_solve_stepped!)},
-        ::Type{RT}, cache, prob
-    ) where {RT}
-    res = func.val(cache.val, prob.val)
-    primal = EnzymeCore.EnzymeRules.needs_primal(config) ? res : nothing
-    shadow = if EnzymeCore.EnzymeRules.needs_shadow(config)
-        if EnzymeCore.EnzymeRules.width(config) == 1
-            EnzymeCore.make_zero(res)
-        else
-            ntuple(_ -> EnzymeCore.make_zero(res), EnzymeCore.EnzymeRules.width(config))
-        end
-    else
-        nothing
+        config::RevConfig, ::Const{typeof(SCCNonlinearSolve._check_scc_resume_ad)},
+        ::Type{<:Const}, cache::Annotation{<:SCCNonlinearCache}
+    )
+    if !(cache isa Const)
+        shadow = cache.dval
+        # A dynamically inactive cache uses its primal as the shadow in every lane.
+        inactive = runtime_activity(config) &&
+            (shadow isa Tuple ? all(s -> s === cache.val, shadow) : shadow === cache.val)
+        inactive || throw(ArgumentError("Enzyme reverse-mode differentiation of solve! on an active SCCNonlinearCache with unfinished blocks and recorded solutions is unsupported. Call reinit!(cache) first."))
     end
-    return EnzymeCore.EnzymeRules.AugmentedReturn(primal, shadow, nothing)
+    return AugmentedReturn(nothing, nothing, nothing)
 end
 
 function EnzymeCore.EnzymeRules.reverse(
-        config, func::EnzymeCore.Const{typeof(SCCNonlinearSolve._scc_solve_stepped!)},
-        ::Type{RT}, tape, cache, prob
-    ) where {RT}
-    return SCCNonlinearSolve._scc_stepped_reverse_ad_error()
+        ::RevConfig, ::Const{typeof(SCCNonlinearSolve._check_scc_resume_ad)},
+        ::Type{<:Const}, ::Nothing, ::Annotation{<:SCCNonlinearCache}
+    )
+    return (nothing,)
 end
 
 end
