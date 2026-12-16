@@ -30,4 +30,12 @@ include("setup_rootfindtestsnippet.jl")
         probN = NonlinearProblem(quadratic_f, u0, 2.0)
         @test all(solve(probN, alg; termination_condition).u .≈ sqrt(2.0))
     end
+
+    @testset "verbose = $verbose, Termination Condition: $(nameof(typeof(termination_condition)))" for verbose in
+            (true, false),
+            termination_condition in TERMINATION_CONDITIONS
+
+        probN = NonlinearProblem(quadratic_f, @SVector[1.0, 1.0], 2.0)
+        @test all(solve(probN, alg; termination_condition, verbose).u .≈ sqrt(2.0))
+    end
 end
