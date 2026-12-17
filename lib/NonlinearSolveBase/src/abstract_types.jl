@@ -65,7 +65,7 @@ module InternalAPI
     The ForwardDiff extension strips Duals from numbers, arrays, tuples, named tuples,
     dictionaries and `SciMLStructures` portions. A problem with a Dual anywhere else, such
     as a field of a user-defined struct, takes the standard path in Dual arithmetic.
-    That path also handles a detected Dual capture in the residual when `p` is primal.
+    So does one whose residual captures Duals, which is checked by evaluating it once.
     Bounds are treated as fixed when computing sensitivities.
     """
     forwarddiff_solve(args...; kwargs...) = nothing

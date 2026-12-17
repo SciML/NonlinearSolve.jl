@@ -211,12 +211,20 @@ Utils.value(x::AbstractArray{<:Dual}) = Utils.value.(x)
 # Dual `p` yields the directional derivatives `∂f/∂p * ṗ` directly, so the only operation
 # needed on `p` is a leafwise map that keeps its structure, which inference can follow.
 
-# An isbits value's type determines whether it holds Duals. Deciding that in a
-# generator keeps SciMLBase's Dual search, which only folds through concrete
+# Whether values of type `T` hold Duals, or `nothing` if untyped storage hides the answer.
+function _holds_duals(::Type{T}, seen = Base.IdSet{Any}()) where {T}
+    T <: Dual && return true
+    T in seen && return false
+    push!(seen, T)
+    isconcretetype(T) || return nothing
+    answers = map(S -> _holds_duals(S, seen), T <: AbstractArray ? (eltype(T),) : fieldtypes(T))
+    return true in filter(!isnothing, answers) ? true : nothing in answers ? nothing : false
+end
+
+# Answering in a generator keeps SciMLBase's Dual search, which only folds through concrete
 # evaluation, out of GPU kernels compiled with an overlay method table.
-_type_has_dual(::Type{<:Dual}) = true
-_type_has_dual(::Type{T}) where {T} = any(_type_has_dual, fieldtypes(T))
-@generated _isbits_dual_free(x) = isbitstype(x) && !_type_has_dual(x)
+@generated _typed_duals(x) = _holds_duals(x)
+@generated _isbits_dual_free(x) = isbitstype(x) && _holds_duals(x) === false
 
 # Zero of the promoted type of every Dual in `x`, or `false` if there is none.
 # `promote_u0` searches only the tunable portion of a SciMLStructure, so the 1-tuple
@@ -318,9 +326,9 @@ _initial_guess(prob::IntervalNonlinearProblem) = prob.tspan
 
 # The root does not depend on the initial guess, so Duals there only set the Dual type of
 # the solution when `p` has none.
-function _solution_dual(prob)
-    d = _dual_zero(prob.p)
-    return d isa Dual ? d : _dual_zero(_initial_guess(prob))
+function _solution_dual(guess, p)
+    d = _dual_zero(p)
+    return d isa Dual ? d : _dual_zero(guess)
 end
 
 # `prob` without its outermost Dual level, or `nothing` if that level cannot be removed.
@@ -344,7 +352,20 @@ function _unwrap_f(prob)
     return @set prob.f.f = NonlinearSolveBase.get_raw_f(prob.f.f)
 end
 
-_residual_has_duals(prob) = _has_duals(_unwrap_f(prob).f.f)
+# Whether the residual at `u` and `p`, which do not have the Dual level of `d`, still has it
+# because the function captures such Duals. Evaluating the residual settles what its type
+# leaves open. The type comes first because an in-place residual only shows its Duals at run
+# time, which would leave the result of the solve uninferred.
+function _captures_duals(prob, u, p, d)
+    f = _unwrap_f(prob).f
+    captured = _typed_duals(f.f)
+    captured === nothing || return captured
+    SciMLBase.isinplace(prob) || return !_is_stripped(d, f(u, p))
+    prototype = f.resid_prototype === nothing ? u : f.resid_prototype
+    resid = fill!(Utils.safe_similar(prototype, typeof(d)), zero(d))
+    f(resid, u, p)
+    return !all(iszero ∘ ForwardDiff.partials, resid)
+end
 
 # Partials of the root `sol.u` with respect to the Duals in `p`, whose primal is `values_p`.
 function _root_partials(prob, sol, p, values_p)
@@ -407,7 +428,8 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
         },
         alg, args...; kwargs...
     )
-    return _partials_solve(solve, prob, _primal_problem(prob), _solution_dual(prob), alg, args...; kwargs...)
+    d = _solution_dual(_initial_guess(prob), prob.p)
+    return _partials_solve(solve, prob, _primal_problem(prob), d, alg, args...; kwargs...)
 end
 
 function NonlinearSolveBase.nonlinearsolve_∂f_∂p(prob, f::F, u, p) where {F}
@@ -513,73 +535,79 @@ const InterceptedProblem = Union{
     NonlinearProblem, ImmutableNonlinearProblem, NonlinearLeastSquaresProblem,
 }
 
+# A cache built from a Dual `u0` iterates in Dual arithmetic, but its converged root does
+# not depend on the guess.
 function InternalAPI.finalize_solution_u(
         prob::InterceptedProblem, u::Union{Dual, AbstractArray{<:Dual}}, retcode
     )
-    if SciMLBase.successful_retcode(retcode) && _has_duals(prob.u0) &&
-            !_has_duals(prob.p) && !_residual_has_duals(prob)
-        # A converged root is independent of the guess, even when its iterates are not.
-        return _zero_outer_partials.(u)
-    end
-    return u
+    SciMLBase.successful_retcode(retcode) && !_has_duals(prob.p) || return u
+    d, values_u = _dual_zero(u), _strip_duals(u)
+    _captures_duals(prob, values_u, prob.p, d) && return u
+    values_u = InternalAPI.finalize_solution_u(prob, values_u, retcode)
+    return NonlinearSolveBase.nonlinearsolve_dual_solution(values_u, _zero_partials(u, d), d)
 end
 
-function _zero_outer_partials(u::Dual{T}) where {T}
-    return Dual{T}(ForwardDiff.value(u), zero(ForwardDiff.partials(u)))
-end
+_initializealg(prob) = get(
+    prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()
+)
 
 function InternalAPI.forwarddiff_solve(
         prob::InterceptedProblem, args...; primal::F = solve, u0 = prob.u0, p = prob.p,
-        initializealg = get(prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()),
-        kwargs...
+        initializealg = _initializealg(prob), kwargs...
     ) where {F}
-    u0 === nothing && return nothing
-    p_dual = _dual_zero(p)
-    d = p_dual isa Dual ? p_dual : _dual_zero(u0)
-    d isa Dual || return nothing
-    if !(p_dual isa Dual) && _residual_has_duals(prob)
-        return nothing
-    end
-    dual_prob = _dual_problem(prob, u0, p, initializealg, kwargs)
-    dual_prob === nothing && return nothing
-    return _dual_solve(primal, dual_prob, d, args...; initializealg = SciMLBase.NoInit(), kwargs...)
+    d = _solution_dual(u0, p)
+    probs = _split_duals(prob, u0, p, d, initializealg, kwargs)
+    probs === nothing && return nothing
+    return _dual_solve(primal, probs..., d, args...; initializealg = SciMLBase.NoInit(), kwargs...)
 end
 
 function InternalAPI.forwarddiff_solve(
         prob::IntervalNonlinearProblem, args...; primal::F = solve, kwargs...
     ) where {F}
-    _has_duals(prob.p) || _has_duals(prob.tspan) || return nothing
-    return _dual_solve(primal, prob, _solution_dual(prob), args...; kwargs...)
+    d = _solution_dual(prob.tspan, prob.p)
+    d isa Dual || return nothing
+    newprob = _primal_problem(prob)
+    newprob === nothing && return nothing
+    return _dual_solve(primal, prob, newprob, d, args...; kwargs...)
 end
 
-# `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`.
+# `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`. Duals only in
+# `u0` keep the native cache, whose iterates `step!` exposes.
 function InternalAPI.forwarddiff_init(
         prob::InterceptedProblem, args...; primal::F = init, u0 = prob.u0, p = prob.p,
-        initializealg = get(prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()),
-        kwargs...
+        initializealg = _initializealg(prob), kwargs...
     ) where {F}
-    u0 === nothing && return nothing
     d = _dual_zero(p)
-    d isa Dual || return nothing
-    dual_prob = _dual_problem(prob, u0, p, initializealg, kwargs)
-    dual_prob === nothing && return nothing
-    newprob = _primal_problem(dual_prob)
-    newprob === nothing && return nothing
-    cache = _run_primal(primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
+    probs = _split_duals(prob, u0, p, d, initializealg, kwargs)
+    probs === nothing && return nothing
+    dual_prob, newprob = probs
+    cache = _run_primal(
+        primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...
+    )
     alg = length(args) > 0 ? args[1] : cache.alg
+    ad_prob = NonlinearSolveBase.transform_conditioned_problem(newprob, kwargs)
     return NonlinearSolveForwardDiffCache(
-        cache, newprob, alg, dual_prob.p, newprob.p, nothing, d
+        cache, ad_prob, alg, dual_prob.p, newprob.p, nothing, d
     )
 end
 
-function _dual_problem(prob, u0, p, initializealg, kwargs)
+# The problem that is solved, with its Duals and without them, or `nothing` if the Duals of
+# `d` cannot be separated. `initialization_data` can compute `u0` and `p` from the Dual `p`,
+# so it runs first and is then dropped. Only the first problem has the conditioned residual,
+# which the partials need. The solver conditions the second one itself.
+function _split_duals(prob, u0, p, d, initializealg, kwargs)
+    u0 !== nothing && d isa Dual || return nothing
     u0 === prob.u0 && p === prob.p || (prob = remake(prob; u0, p))
     if SciMLBase.has_initialization_data(prob.f)
         prob, success = NonlinearSolveBase.run_initialization!(prob, initializealg, prob)
         success || return nothing
         prob = _without_initialization(prob)
     end
-    return NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
+    newprob = _primal_problem(prob)
+    newprob === nothing && return nothing
+    prob = NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
+    _captures_duals(prob, newprob.u0, newprob.p, d) && return nothing
+    return prob, newprob
 end
 
 # `remake` would restore the data from the original problem.
@@ -592,9 +620,7 @@ function _without_initialization(prob::ImmutableNonlinearProblem)
     )
 end
 
-function _dual_solve(primal::F, prob, d, args...; kwargs...) where {F}
-    newprob = _primal_problem(prob)
-    newprob === nothing && return nothing
+function _dual_solve(primal::F, prob, newprob, d, args...; kwargs...) where {F}
     sol, partials = _partials_solve(primal, prob, newprob, d, args...; kwargs...)
     to_dual(u) = NonlinearSolveBase.nonlinearsolve_dual_solution(u, partials, d)
     to_dual(::Nothing) = nothing

@@ -156,17 +156,22 @@ end
     end
 end
 
-@testset "Residual capturing a Dual with a Dual initial guess: $(typeof(alg))" for alg in (
-        SimpleNewtonRaphson(), NewtonRaphson(),
-    )
-    function root(x)
-        prob = NonlinearProblem((u, _) -> u - x, one(x))
-        sol = solve(prob, alg)
-        @test SciMLBase.successful_retcode(sol)
-        @test ForwardDiff.value(sol.u) ≈ 3.0
-        return sol.u
+@testset "Residual capturing a Dual: $(nameof(typeof(alg))), $name" for alg in (
+            SimpleNewtonRaphson(), NewtonRaphson(), Broyden(),
+        ), (name, capture) in (
+            ("scalar", identity), ("Vector{Any}", x -> Any[x]), ("Dict", x -> Dict{Symbol, Any}(:x => [x])),
+        )
+    captured(c) = c
+    captured(c::Vector) = only(c)
+    captured(c::Dict) = only(c[:x])
+    solve_cache(prob, alg) = solve!(init(prob, alg))
+    runs = alg isa SimpleNewtonRaphson ? (solve,) : (solve, solve_cache)
+    for run in runs
+        guess_only(x) = (c = capture(x); run(NonlinearProblem((u, _) -> u - captured(c), one(x)), alg).u)
+        @test ForwardDiff.derivative(guess_only, 3.0) ≈ 1
+        structured(x) = (c = capture(x); run(NonlinearProblem((u, p) -> u - p.a - captured(c), 1.0, (; a = x)), alg).u)
+        @test ForwardDiff.derivative(structured, 3.0) ≈ 2
     end
-    @test ForwardDiff.derivative(root, 3.0) ≈ 1.0
 end
 
 @testset "Newton stepping with a Dual initial guess" begin
@@ -183,14 +188,30 @@ end
     @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.0 atol = 1.0e-8
 end
 
-@testset "ForwardDiff of a preconditioned least-squares fit" begin
+@testset "Duals only in u0 of a quasi-Newton cache" begin
+    rosen(u, p) = [p[1] * (1 - u[1]), 10 * (u[2] - u[1]^2)]
+    prob = NonlinearProblem(rosen, ForwardDiff.Dual{:guess}.([-1.2, 1.0], 1.0), [1.0])
+    sol = solve!(init(prob, Broyden(); maxiters = 2000))
+    @test SciMLBase.successful_retcode(sol)
+    @test all(iszero, ForwardDiff.partials.(sol.u, 1))
+end
+
+@testset "ForwardDiff of a preconditioned least-squares fit: $name" for (name, f, weight, other) in (
+        (
+            "out of place", (u, p) -> [u[1] - p[1], u[1]],
+            (r, u, p) -> [2 * r[1], r[2]], (r, u, p) -> [r[1], 2 * r[2]],
+        ),
+        (
+            "in place", (r, u, p) -> (r[1] = u[1] - p[1]; r[2] = u[1]; nothing),
+            (r, u, p) -> (r[1] *= 2; nothing), (r, u, p) -> (r[2] *= 2; nothing),
+        ),
+    )
     p = [ForwardDiff.Dual{:weighted}(3.0, 1.0)]
-    f(u, p) = [u[1] - p[1], u[1]]
-    weight(r, u, p) = [2 * r[1], r[2]]
+    fn = NonlinearFunction(f; resid_prototype = zeros(2))
     alg = LevenbergMarquardt()
-    for kwargs in ((;), (; precondition = weight))
-        stored = isempty(kwargs) ? weight : (r, u, p) -> [r[1], 2 * r[2]]
-        prob = NonlinearLeastSquaresProblem(f, [1.0], p; precondition = stored)
+    # An option given to `solve` replaces the one stored in the problem.
+    for (stored, kwargs) in ((weight, (;)), (other, (; precondition = weight)))
+        prob = NonlinearLeastSquaresProblem(fn, [1.0], p; precondition = stored)
         for sol in (solve(prob, alg; kwargs...), solve!(init(prob, alg; kwargs...)))
             @test SciMLBase.successful_retcode(sol)
             @test ForwardDiff.value(only(sol.u)) ≈ 2.4
