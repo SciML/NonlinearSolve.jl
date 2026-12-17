@@ -78,9 +78,8 @@ function InternalAPI.init(
         @assert pre_inverted isa Val{false} "Precomputed Inverse for Non-Square Jacobian doesn't make sense."
 
     @bb δu = zero(u)
-    δus = Utils.unwrap_val(shared) ≤ 1 ? nothing : map(2:Utils.unwrap_val(shared)) do i
-            @bb δu_ = zero(u)
-    end
+    δus = Utils.unwrap_val(shared) ≤ 1 ? nothing :
+        collect(ntuple(_ -> zero(u), Utils.unwrap_val(shared) - 1))
 
     normal_form_damping = returns_norm_form_damping(alg.damping_fn)
     normal_form_linsolve = needs_square_A(alg.linsolve, u)
@@ -243,6 +242,7 @@ function InternalAPI.solve!(
     δu = SciMLBase.get_du(cache, idx)
     skip_solve && return DescentResult(; δu)
 
+    linsolve_success = true
     recompute_A = idx === Val(1)
 
     @static_timeit cache.timer "dampen" begin
@@ -283,7 +283,7 @@ function InternalAPI.solve!(
                     copyto!(@view(cache.J[1:size(J, 1), :]), J)
                     cache.J[(size(J, 1) + 1):end, :] .= sqrt.(D)
                 else
-                    cache.J = Utils.faster_vcat(J, sqrt.(D))
+                    cache.J = Utils.faster_vcat(J, sqrt_damping(D))
                 end
             end
             A = cache.J
@@ -338,16 +338,27 @@ function InternalAPI.solve!(
             @bb δu = transpose(J) × vec(z)
         end
         δu = Utils.restructure(SciMLBase.get_du(cache, idx), min_norm ? δu : linres.u)
-        if !linres.success
+        if ReactantCore.within_compile()
+            linsolve_success = linres.success
+            δu = select(linsolve_success, δu, zero(δu))
+        elseif !linres.success
             set_du!(cache, δu, idx)
             return DescentResult(; δu, success = false, linsolve_success = false)
         end
     end
 
-    @bb @. δu *= -1
+    if u isa Number
+        δu = -δu
+    else
+        @bb @. δu *= -1
+    end
     set_du!(cache, δu, idx)
-    return DescentResult(; δu)
+    return DescentResult(; δu, linsolve_success)
 end
+
+sqrt_damping(D::Number) = sqrt(D)
+sqrt_damping(D::Diagonal) = Diagonal(sqrt.(D.diag))
+sqrt_damping(D) = sqrt.(D)
 
 dampen_jacobian!!(::Any, J::Union{AbstractSciMLOperator, Number}, D) = J + D
 

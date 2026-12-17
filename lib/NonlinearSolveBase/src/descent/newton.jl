@@ -25,6 +25,7 @@ end
 
 @internal_caches NewtonDescentCache :lincache
 
+
 function InternalAPI.init(
         prob::AbstractNonlinearProblem, alg::NewtonDescent, J, fu, u; stats,
         shared = Val(1), pre_inverted::Val = Val(false), linsolve_kwargs = (;),
@@ -100,6 +101,7 @@ function InternalAPI.solve!(
     )
     δu = SciMLBase.get_du(cache, idx)
     skip_solve && return DescentResult(; δu)
+    linsolve_success = true
     if preinverted_jacobian(cache) && !normal_form(cache)
         @assert J !== nothing "`J` must be provided when `preinverted_jacobian = Val(true)`."
         @bb δu = J × vec(fu)
@@ -128,14 +130,21 @@ function InternalAPI.solve!(
         end
         @static_timeit cache.timer "linear solve" begin
             δu = Utils.restructure(SciMLBase.get_du(cache, idx), linres.u)
-            if !linres.success
+            if ReactantCore.within_compile()
+                linsolve_success = linres.success
+                δu = select(linsolve_success, δu, zero(δu))
+            elseif !linres.success
                 set_du!(cache, δu, idx)
                 return DescentResult(; δu, success = false, linsolve_success = false)
             end
         end
     end
 
-    @bb @. δu *= -1
+    if u isa Number
+        δu = -δu
+    else
+        @bb @. δu *= -1
+    end
     set_du!(cache, δu, idx)
-    return DescentResult(; δu)
+    return DescentResult(; δu, linsolve_success)
 end

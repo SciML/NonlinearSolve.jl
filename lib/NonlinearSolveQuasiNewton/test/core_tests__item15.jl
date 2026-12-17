@@ -93,3 +93,24 @@ end
         end
     end
 end
+
+@testset "LimitedMemoryBroyden CPU reinit keeps the low-rank history" begin
+    u = zeros(4)
+    fu = fill(0.5, 4)
+    cache = init(
+        NonlinearProblem(halfshift, u, zero(u)),
+        LimitedMemoryBroyden(; threshold = Val(4))
+    )
+    J = cache.J
+    # `idx == 0` makes the stored columns unreachable on the host, so a reinit does
+    # not have to clear them (that clear is only needed for traced factors).
+    for _ in 1:3
+        J.U .= 1
+        J.Vᵀ .= 1
+        InternalAPI.solve!(cache.initialization_cache, fu, u, Val(true))
+        @test J.idx == 0
+        @test all(isone, J.U)
+        @test all(isone, J.Vᵀ)
+        @test J * ones(4) ≈ J.alpha .* ones(4)
+    end
+end
