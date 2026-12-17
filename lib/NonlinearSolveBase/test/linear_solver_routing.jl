@@ -78,3 +78,62 @@ dr_kw = NonlinearSolveBase.DescentResult(;
     linsolve_retcode = ReturnCode.Infeasible
 )
 @test dr_kw.linsolve_retcode === ReturnCode.Infeasible
+
+struct PresetLinearRetcode <: LinearSolve.SciMLLinearSolveAlgorithm
+    retcode::ReturnCode.T
+end
+LinearSolve.needs_concrete_A(::PresetLinearRetcode) = true
+function SciMLBase.solve!(cache::LinearSolve.LinearCache, alg::PresetLinearRetcode; kwargs...)
+    return SciMLBase.build_linear_solution(alg, cache.u, nothing, nothing; alg.retcode)
+end
+
+struct ConstantDescentDamping <: NonlinearSolveBase.AbstractDampingFunction end
+struct ConstantDescentDampingCache <: NonlinearSolveBase.AbstractDampingFunctionCache
+    damping::Float64
+end
+NonlinearSolveBase.requires_normal_form_jacobian(::ConstantDescentDamping) = false
+NonlinearSolveBase.requires_normal_form_rhs(::ConstantDescentDamping) = false
+function NonlinearSolveBase.InternalAPI.init(
+        ::NonlinearProblem, ::ConstantDescentDamping, damping, J, fu, u, ::Val;
+        kwargs...
+    )
+    return ConstantDescentDampingCache(damping)
+end
+(cache::ConstantDescentDampingCache)(::Nothing) = cache.damping
+function NonlinearSolveBase.InternalAPI.solve!(cache::ConstantDescentDampingCache, J, fu, ::Val)
+    return cache.damping
+end
+
+@testset "Descent results preserve unsuccessful linear return codes" begin
+    prob = NonlinearProblem((u, p) -> u, [1.0, 2.0])
+    J = [2.0 0.0; 0.0 3.0]
+    solver_failures = (ReturnCode.Failure, ReturnCode.Infeasible, ReturnCode.APosterioriSafetyFailure)
+    @static if isdefined(ReturnCode, :Singular)
+        solver_failures = (solver_failures..., ReturnCode.Singular)
+    end
+
+    for code in solver_failures
+        linsolve = PresetLinearRetcode(code)
+        for (alg, pre_inverted) in (
+                (NonlinearSolveBase.NewtonDescent(; linsolve), Val(false)),
+                (NonlinearSolveBase.SteepestDescent(; linsolve), Val(true)),
+                (
+                    NonlinearSolveBase.DampedNewtonDescent(;
+                        linsolve, initial_damping = 1.0, damping_fn = ConstantDescentDamping()
+                    ), Val(false),
+                ),
+            )
+            jacobian = copy(J)
+            u = copy(prob.u0)
+            fu = copy(u)
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+            cache = NonlinearSolveBase.InternalAPI.init(
+                prob, alg, jacobian, fu, u; stats, pre_inverted, abstol = 1.0e-8, reltol = 1.0e-8
+            )
+            result = NonlinearSolveBase.InternalAPI.solve!(cache, jacobian, fu, u)
+            @test !result.success
+            @test !result.linsolve_success
+            @test result.linsolve_retcode === code
+        end
+    end
+end
