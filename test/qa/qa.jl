@@ -138,30 +138,23 @@ Aqua.test_deps_compat(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
     )
     prob_flatp = NonlinearProblem(fn, [1.0], [ForwardDiff.Dual{:jettest}(3.0, 1.0)])
 
-    # The ForwardDiff interception hooks must not add dispatch overhead on the
-    # non-dual fast path.
-    JET.test_opt(
-        NonlinearSolveBase.InternalAPI.forwarddiff_solve,
-        Tuple{typeof(prob), typeof(Broyden())},
-    )
-    JET.test_opt(
-        NonlinearSolveBase.InternalAPI.forwarddiff_init,
-        Tuple{typeof(prob), typeof(Broyden())},
-    )
+    # The hooks add no dispatch to a solve without Duals.
+    for hook in (:forwarddiff_solve, :forwarddiff_init)
+        JET.test_opt(
+            getfield(NonlinearSolveBase.InternalAPI, hook), Tuple{typeof(prob), typeof(Broyden())}
+        )
+    end
 
-    # No possible-errors in our frames along the dual entry points.
-    JET.test_call(() -> solve(prob_dualp, Broyden()); target_modules = targetmods)
-    JET.test_call(() -> solve(prob_dualu0, Broyden()); target_modules = targetmods)
-    JET.test_call(() -> solve(prob_flatp, Broyden()); target_modules = targetmods)
-    JET.test_call(() -> init(prob_dualp, Broyden()); target_modules = targetmods)
-    JET.test_call(
-        () -> solve!(init(prob_dualp, Broyden())); target_modules = targetmods
-    )
-    JET.test_call(
-        () -> SciMLBase.reinit!(
-            init(prob_dualp, Broyden()), [1.0]; p = (; tunable = [4.0])
-        ); target_modules = targetmods
-    )
+    reinit_cache(prob, alg) = SciMLBase.reinit!(init(prob, alg), [1.0]; p = (; tunable = [4.0]))
+    solve_cache(prob, alg) = solve!(init(prob, alg))
+    for (run, dual_prob) in (
+            (solve, prob_dualp), (solve, prob_dualu0), (solve, prob_flatp),
+            (init, prob_dualp), (solve_cache, prob_dualp), (reinit_cache, prob_dualp),
+        )
+        JET.test_call(
+            run, Tuple{typeof(dual_prob), typeof(Broyden())}; target_modules = targetmods
+        )
+    end
 
     # Dual solves add no dynamic dispatch of their own.
     for prob in (prob_dualp, prob_dualu0, prob_flatp), run in (solve, init)

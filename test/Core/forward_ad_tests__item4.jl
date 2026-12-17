@@ -2,19 +2,14 @@ using NonlinearSolve, SciMLBase, SciMLStructures
 using ForwardDiff, LinearAlgebra, StaticArrays
 using Test
 
-# ForwardDiff Duals nested inside a structured `p` (NamedTuple, Tuple, or a
-# SciMLStructures parameter container) — or Duals present only in `u0` — bypassed
-# the `DualAbstractNonlinearProblem` dispatch, which only matches when `p` is
-# literally a `Dual` or an `AbstractArray{<:Dual}`. The generic path then ran the
-# solver's internal state (e.g. quasi-Newton rank-one updates) in Dual
-# arithmetic: update denominators vanish in value while their partials stay
-# O(1), so partials diverge while value-only convergence checks report success.
+# Duals nested inside a structured `p`, or present only in `u0`, must be differentiated
+# implicitly. Iterating in Dual arithmetic corrupts the partials of quasi-Newton solves,
+# whose update denominators vanish in value while their partials do not.
 # SciML/NonlinearSolve.jl#1283, SciML/ModelingToolkit.jl#5125.
 
 const NCHAIN = 4
 
-# u_i^3 + u_i + u_{i-1} = p_i — the coupled chain that produced ~1e74 partials
-# on the unprotected path.
+# u_i^3 + u_i + u_{i-1} = p_i
 function chain_f!(du, u, p)
     du[1] = u[1]^3 + u[1] - p[1]
     for i in 2:NCHAIN
@@ -114,10 +109,8 @@ SciMLStructures.replace(::SciMLStructures.Constants, p::StructuredParams, vals) 
 end
 
 @testset "Quasi-Newton partial corruption" begin
-    # Rosenbrock valley: the root (1, 1) is independent of p[1] (it only scales
-    # the first residual), so all partials are structurally zero. The raw-Dual
-    # solve reports Success but leaves O(1e-5) partial error — update
-    # denominators vanish in value while their partials do not.
+    # The root (1, 1) is independent of p[1], so all partials are zero. Iterating in Dual
+    # arithmetic leaves errors of order 1e-5 in them.
     function rosen!(du, u, p)
         du[1] = p[1] * (1 - u[1])
         du[2] = 10 * (u[2] - u[1]^2)
@@ -144,8 +137,7 @@ end
 end
 
 @testset "Duals only in u0" begin
-    # A converged root does not depend on the initial guess: partials must be
-    # exactly zero under the incoming Dual tag, not accumulated solver history.
+    # A converged root does not depend on the initial guess.
     for alg in (Broyden(), NewtonRaphson())
         prob = NonlinearProblem(
             NonlinearFunction(chain_f!),
@@ -259,8 +251,6 @@ end
     prob = IntervalNonlinearProblem(
         (u, p) -> u^3 + u - p.tunable[1], (0.0, 4.0), p
     )
-    # `solve(prob)` goes through the NonlinearSolveBase funnel; explicit
-    # bracketing algorithms dispatch through `bracketingnonlinear_solve_up`.
     for alg in (nothing, Bisection(), ModAB())
         sol = alg === nothing ? solve(prob) : solve(prob, alg; abstol = 1.0e-10)
         # FloatingPointLimit is a converged bracketing termination: the interval
@@ -272,8 +262,7 @@ end
 end
 
 @testset "Simple solvers with structured p" begin
-    # SimpleNonlinearSolve dispatches through `simplenonlinearsolve_solve_up`,
-    # bypassing the NonlinearSolveBase `solve_call`/`init_call` funnels.
+    # SimpleNonlinearSolve has its own `solve`, which calls the hook separately.
     f(u, p) = u^3 + u - p.tunable[1]
     for alg in (SimpleNewtonRaphson(), SimpleBroyden())
         prob = NonlinearProblem{false}(
@@ -305,9 +294,7 @@ end
 end
 
 @testset "Dict parameters" begin
-    # Concretely-typed `Dict{Symbol, Dual}` cannot hold stripped primal values
-    # (`convert` re-wraps them), so the view must fall back to a plain `Dict`
-    # rather than recurse forever.
+    # A `Dict{Symbol, Dual}` cannot hold primal values, so its value type has to change.
     d = ForwardDiff.Dual{:testtag}(3.0, 1.0)
     for (name, p) in (
             ("Dict{Symbol, Any}", Dict{Symbol, Any}(:a => d)),
