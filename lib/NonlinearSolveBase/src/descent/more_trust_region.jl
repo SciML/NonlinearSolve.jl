@@ -912,7 +912,10 @@ function InternalAPI.init(
                                      `$(alg.linsolve)` requires a concrete system."))
         end
     end
-    jac_convert = isop && needs_concrete_A(alg.linsolve)
+    jac_convert = isop && (
+        needs_concrete_A(alg.linsolve) ||
+            (alg.linsolve === nothing && J isa AbstractSciMLOperator && has_concretization(J))
+    )
 
     J_ = Utils.unwrap_val(pre_inverted) ? inv(J) : J
     jac_convert && (J_ = convert(AbstractMatrix, J_); isop = false)
@@ -927,7 +930,7 @@ function InternalAPI.init(
     # while the small square `JᵀJ` is cheap to form. Operator Jacobians take the
     # normal-form path when `linsolve` needs a square system: `JᵀJ + λI` is then
     # applied as an operator.
-    # Operator Jacobians with the default `linsolve` take the normal-form operator:
+    # Matrix-free Jacobians with the default `linsolve` take the normal-form operator:
     # `x ↦ (JᵀJ + λI) x` is square and symmetric positive definite, so the default
     # Krylov selection works on it — the non-square `[J; √λI]` operator hits broken
     # `DefaultLinearSolver`/least-squares-Krylov dispatches on older LinearSolve
