@@ -442,7 +442,8 @@ function _solution_from_cache(cache::AbstractNonlinearSolveCache; transform_boun
         @set! sol.prob = remake(sol.prob; bw.f, bw.lb, bw.ub, u0)
     end
 
-    return sol
+    u = InternalAPI.finalize_solution_u(sol.prob, sol.u, sol.retcode)
+    return u === sol.u ? sol : (@set sol.u = u)
 end
 
 function _solve_without_solution!(cache::AbstractNonlinearSolveCache)

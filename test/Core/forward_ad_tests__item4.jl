@@ -1,4 +1,4 @@
-using NonlinearSolve, SciMLBase, SciMLStructures
+using NonlinearSolve, NonlinearSolveBase, SciMLBase, SciMLStructures
 using ForwardDiff, LinearAlgebra, StaticArrays
 using Test
 
@@ -152,6 +152,49 @@ end
         ).u
         for uᵢ in sol.u
             @test all(iszero, ForwardDiff.partials(uᵢ))
+        end
+    end
+end
+
+@testset "Residual capturing a Dual with a Dual initial guess: $(typeof(alg))" for alg in (
+        SimpleNewtonRaphson(), NewtonRaphson(),
+    )
+    function root(x)
+        prob = NonlinearProblem((u, _) -> u - x, one(x))
+        sol = solve(prob, alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test ForwardDiff.value(sol.u) ≈ 3.0
+        return sol.u
+    end
+    @test ForwardDiff.derivative(root, 3.0) ≈ 1.0
+end
+
+@testset "Newton stepping with a Dual initial guess" begin
+    u0 = [ForwardDiff.Dual{:guess}(1.0, 1.0)]
+    prob = NonlinearProblem((u, p) -> u .^ 2 .- p, u0, [4.0])
+    cache = init(prob, NewtonRaphson())
+    SciMLBase.step!(cache)
+    u = only(NonlinearSolveBase.get_u(cache))
+    @test ForwardDiff.value(u) ≈ 2.5
+    @test ForwardDiff.partials(u, 1) ≈ -1.5
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(only(sol.u)) ≈ 2.0
+    @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.0 atol = 1.0e-8
+end
+
+@testset "ForwardDiff of a preconditioned least-squares fit" begin
+    p = [ForwardDiff.Dual{:weighted}(3.0, 1.0)]
+    f(u, p) = [u[1] - p[1], u[1]]
+    weight(r, u, p) = [2 * r[1], r[2]]
+    alg = LevenbergMarquardt()
+    for kwargs in ((;), (; precondition = weight))
+        stored = isempty(kwargs) ? weight : (r, u, p) -> [r[1], 2 * r[2]]
+        prob = NonlinearLeastSquaresProblem(f, [1.0], p; precondition = stored)
+        for sol in (solve(prob, alg; kwargs...), solve!(init(prob, alg; kwargs...)))
+            @test SciMLBase.successful_retcode(sol)
+            @test ForwardDiff.value(only(sol.u)) ≈ 2.4
+            @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.8
         end
     end
 end

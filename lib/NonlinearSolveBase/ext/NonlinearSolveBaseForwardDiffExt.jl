@@ -344,6 +344,8 @@ function _unwrap_f(prob)
     return @set prob.f.f = NonlinearSolveBase.get_raw_f(prob.f.f)
 end
 
+_residual_has_duals(prob) = _has_duals(_unwrap_f(prob).f.f)
+
 # Partials of the root `sol.u` with respect to the Duals in `p`, whose primal is `values_p`.
 function _root_partials(prob, sol, p, values_p)
     # ForwardDiff tags created here do not match the wrapper signatures.
@@ -391,10 +393,10 @@ function _run_primal(primal::F, full::G, prob, args...; sensealg = nothing, kwar
     return primal(prob, args...; kwargs...)
 end
 
-function _partials_solve(primal::F, prob, newprob, args...; kwargs...) where {F}
+function _partials_solve(primal::F, prob, newprob, d, args...; kwargs...) where {F}
     sol = _run_primal(primal, solve, newprob, args...; kwargs...)
     partials = _has_duals(prob.p) ? _root_partials(prob, sol, prob.p, newprob.p) :
-        _zero_partials(sol.u, _solution_dual(prob))
+        _zero_partials(sol.u, d)
     return sol, partials
 end
 
@@ -405,7 +407,7 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
         },
         alg, args...; kwargs...
     )
-    return _partials_solve(solve, prob, _primal_problem(prob), alg, args...; kwargs...)
+    return _partials_solve(solve, prob, _primal_problem(prob), _solution_dual(prob), alg, args...; kwargs...)
 end
 
 function NonlinearSolveBase.nonlinearsolve_∂f_∂p(prob, f::F, u, p) where {F}
@@ -511,47 +513,73 @@ const InterceptedProblem = Union{
     NonlinearProblem, ImmutableNonlinearProblem, NonlinearLeastSquaresProblem,
 }
 
+function InternalAPI.finalize_solution_u(
+        prob::InterceptedProblem, u::Union{Dual, AbstractArray{<:Dual}}, retcode
+    )
+    if SciMLBase.successful_retcode(retcode) && _has_duals(prob.u0) &&
+            !_has_duals(prob.p) && !_residual_has_duals(prob)
+        # A converged root is independent of the guess, even when its iterates are not.
+        return _zero_outer_partials.(u)
+    end
+    return u
+end
+
+function _zero_outer_partials(u::Dual{T}) where {T}
+    return Dual{T}(ForwardDiff.value(u), zero(ForwardDiff.partials(u)))
+end
+
 function InternalAPI.forwarddiff_solve(
         prob::InterceptedProblem, args...; primal::F = solve, u0 = prob.u0, p = prob.p,
-        initializealg = NonlinearSolveBase.NonlinearSolveDefaultInit(), kwargs...
+        initializealg = get(prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()),
+        kwargs...
     ) where {F}
-    dual_prob = _dual_problem(prob, u0, p, initializealg)
+    u0 === nothing && return nothing
+    p_dual = _dual_zero(p)
+    d = p_dual isa Dual ? p_dual : _dual_zero(u0)
+    d isa Dual || return nothing
+    if !(p_dual isa Dual) && _residual_has_duals(prob)
+        return nothing
+    end
+    dual_prob = _dual_problem(prob, u0, p, initializealg, kwargs)
     dual_prob === nothing && return nothing
-    return _dual_solve(primal, dual_prob, args...; kwargs...)
+    return _dual_solve(primal, dual_prob, d, args...; initializealg = SciMLBase.NoInit(), kwargs...)
 end
 
 function InternalAPI.forwarddiff_solve(
         prob::IntervalNonlinearProblem, args...; primal::F = solve, kwargs...
     ) where {F}
     _has_duals(prob.p) || _has_duals(prob.tspan) || return nothing
-    return _dual_solve(primal, prob, args...; kwargs...)
+    return _dual_solve(primal, prob, _solution_dual(prob), args...; kwargs...)
 end
 
 # `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`.
 function InternalAPI.forwarddiff_init(
         prob::InterceptedProblem, args...; primal::F = init, u0 = prob.u0, p = prob.p,
-        initializealg = NonlinearSolveBase.NonlinearSolveDefaultInit(), kwargs...
+        initializealg = get(prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()),
+        kwargs...
     ) where {F}
-    dual_prob = _dual_problem(prob, u0, p, initializealg)
+    u0 === nothing && return nothing
+    d = _dual_zero(p)
+    d isa Dual || return nothing
+    dual_prob = _dual_problem(prob, u0, p, initializealg, kwargs)
     dual_prob === nothing && return nothing
     newprob = _primal_problem(dual_prob)
     newprob === nothing && return nothing
-    cache = _run_primal(primal, init, newprob, args...; kwargs...)
+    cache = _run_primal(primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
     alg = length(args) > 0 ? args[1] : cache.alg
     return NonlinearSolveForwardDiffCache(
-        cache, newprob, alg, dual_prob.p, newprob.p, nothing, _solution_dual(dual_prob)
+        cache, newprob, alg, dual_prob.p, newprob.p, nothing, d
     )
 end
 
-# The initialized problem with the overrides applied, or `nothing` if it has no Duals or
-# its initialization fails. `initialization_data` can compute `u0` and `p` from the Dual
-# `p`, so it runs before the Duals are stripped and is then dropped from the problem.
-function _dual_problem(prob, u0, p, initializealg)
-    (u0 === nothing || !(_has_duals(p) || _has_duals(u0))) && return nothing
+function _dual_problem(prob, u0, p, initializealg, kwargs)
     u0 === prob.u0 && p === prob.p || (prob = remake(prob; u0, p))
-    SciMLBase.has_initialization_data(prob.f) || return prob
-    prob, success = NonlinearSolveBase.run_initialization!(prob, initializealg, prob)
-    return success ? _without_initialization(prob) : nothing
+    if SciMLBase.has_initialization_data(prob.f)
+        prob, success = NonlinearSolveBase.run_initialization!(prob, initializealg, prob)
+        success || return nothing
+        prob = _without_initialization(prob)
+    end
+    return NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
 end
 
 # `remake` would restore the data from the original problem.
@@ -564,11 +592,10 @@ function _without_initialization(prob::ImmutableNonlinearProblem)
     )
 end
 
-function _dual_solve(primal::F, prob, args...; kwargs...) where {F}
+function _dual_solve(primal::F, prob, d, args...; kwargs...) where {F}
     newprob = _primal_problem(prob)
     newprob === nothing && return nothing
-    sol, partials = _partials_solve(primal, prob, newprob, args...; kwargs...)
-    d = _solution_dual(prob)
+    sol, partials = _partials_solve(primal, prob, newprob, d, args...; kwargs...)
     to_dual(u) = NonlinearSolveBase.nonlinearsolve_dual_solution(u, partials, d)
     to_dual(::Nothing) = nothing
     alg = length(args) > 0 ? args[1] : sol.alg

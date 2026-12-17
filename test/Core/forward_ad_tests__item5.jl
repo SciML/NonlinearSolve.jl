@@ -120,3 +120,24 @@ end
         @test ForwardDiff.derivative(a -> only(run(rootprob(a), alg).u), 3.0) ≈ DUDP / (2 * sqrt(q))
     end
 end
+
+@testset "ForwardDiff honors initialization options: $name" for (name, alg, run) in (
+        ("Newton solve", NewtonRaphson(), solve),
+        ("Newton cache", NewtonRaphson(), (prob, alg; kwargs...) -> solve!(init(prob, alg; kwargs...))),
+        ("simple solve", SimpleNewtonRaphson(), solve),
+    )
+    initprob = NonlinearProblem((u, _) -> u - 0.75, 0.0)
+    data = SciMLBase.OverrideInitData(initprob, nothing, nothing, (prob, sol) -> sol.u)
+    f = NonlinearFunction((u, p) -> u - p; initialization_data = data)
+    prob = NonlinearProblem(f, 0.0, dual(0.25); initializealg = SciMLBase.NoInit())
+    sol = run(prob, alg)
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(sol.u) ≈ 0.25
+    @test ForwardDiff.partials(sol.u, 1) ≈ 1.0
+
+    initialized = run(prob, alg; initializealg = SciMLBase.OverrideInit())
+    @test SciMLBase.successful_retcode(initialized)
+    @test initialized.u isa D
+    @test ForwardDiff.value(initialized.u) ≈ 0.75
+    @test iszero(ForwardDiff.partials(initialized.u, 1))
+end

@@ -25,7 +25,7 @@ module InternalAPI
     using Compat: @compat
     using SciMLBase: NLStats
 
-    @compat(public, (forwarddiff_solve, forwarddiff_init))
+    @compat(public, (forwarddiff_solve, forwarddiff_init, finalize_solution_u))
 
     function init end
     function solve! end
@@ -65,17 +65,29 @@ module InternalAPI
     The ForwardDiff extension strips Duals from numbers, arrays, tuples, named tuples,
     dictionaries and `SciMLStructures` portions. A problem with a Dual anywhere else, such
     as a field of a user-defined struct, takes the standard path in Dual arithmetic.
+    That path also handles a detected Dual capture in the residual when `p` is primal.
+    Bounds are treated as fixed when computing sensitivities.
     """
     forwarddiff_solve(args...; kwargs...) = nothing
 
     """
         forwarddiff_init(prob, args...; kwargs...) -> Union{AbstractNonlinearSolveCache, Nothing}
 
-    `init`-path counterpart of [`forwarddiff_solve`](@ref). Extensions return a stepping
-    cache wrapping the primal solve (e.g. `NonlinearSolveForwardDiffCache`), or `nothing`
-    to fall through to standard dispatch.
+    `init`-path counterpart of [`forwarddiff_solve`](@ref). Extensions return a cache for
+    `solve!` (e.g. `NonlinearSolveForwardDiffCache`), or `nothing` to fall through to standard
+    dispatch. With ForwardDiff Duals only in `u0`, standard dispatch preserves Dual-valued
+    iterates for `step!`.
     """
     forwarddiff_init(args...; kwargs...) = nothing
+
+    """
+        finalize_solution_u(prob, u, retcode)
+
+    Return the state to report in a solution built from a native solver cache. Extensions
+    can adjust derivative information here while preserving the cache's iterates. The
+    default returns `u` directly.
+    """
+    finalize_solution_u(prob, u, retcode) = u
 
 end
 

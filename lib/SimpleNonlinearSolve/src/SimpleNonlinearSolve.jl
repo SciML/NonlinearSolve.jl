@@ -82,7 +82,7 @@ function CommonSolve.solve(
         prob::Union{ImmutableNonlinearProblem, NonlinearLeastSquaresProblem},
         alg::AbstractSimpleNonlinearSolveAlgorithm,
         args...; sensealg = nothing, u0 = nothing, p = nothing,
-        initializealg = SciMLBase.NoInit(), kwargs...
+        initializealg = get(prob.kwargs, :initializealg, SciMLBase.NoInit()), kwargs...
     )
     if prob.u0 === nothing
         return NonlinearSolveBase.build_null_solution(prob, args...; kwargs...)

@@ -19,6 +19,7 @@ dispatching to an algorithm implementation.
 ```@docs
 NonlinearSolveBase.InternalAPI.forwarddiff_solve
 NonlinearSolveBase.InternalAPI.forwarddiff_init
+NonlinearSolveBase.InternalAPI.finalize_solution_u
 ```
 
 ## Problem Concretization
