@@ -143,6 +143,9 @@ function SciMLBase.__solve(
     for _ in 1:maxiters
         # Solve the trust region subproblem.
         δ = dogleg_method!!(dogleg_cache, J, fx, g, Δ)
+        δ === nothing && return SciMLBase.build_solution(
+            prob, alg, x, fx; retcode = ReturnCode.InternalLinearSolveFailed
+        )
         @bb @. x = xo + δ
 
         fx = NLBUtils.evaluate_f!!(prob, fx, x)
@@ -204,7 +207,18 @@ function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
     (; δsd, δN_δsd, δN) = cache
 
     # Compute the Newton step
-    @bb δN .= NLBUtils.restructure(δN, J \ NLBUtils.safe_vec(f))
+    step = dogleg_newton_step(J, NLBUtils.safe_vec(f))
+    if step === nothing || !all(isfinite, step)
+        norm_g = L2_NORM(g)
+        iszero(norm_g) && return nothing
+        norm_Jg = L2_NORM(J * NLBUtils.safe_vec(g))
+        α = Δ / norm_g
+        iszero(norm_Jg) || (α = min(α, (norm_g / norm_Jg)^2))
+        @bb δsd .= g
+        @bb δsd .*= -α
+        return δsd
+    end
+    @bb δN .= NLBUtils.restructure(δN, step)
     @bb δN .*= -1
     # Test if the full step is within the trust region
     (L2_NORM(δN) ≤ Δ) && return δN
@@ -228,4 +242,22 @@ function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
     tau = (-dot_δsd_δN_δsd + sqrt(fact)) / dot_δN_δsd
     @bb @. δsd += tau * δN_δsd
     return δsd
+end
+
+dogleg_newton_step(J::Number, rhs) = J \ rhs
+
+function dogleg_newton_step(J, rhs)
+    try
+        return J \ rhs
+    catch err
+        err isa LinearAlgebra.SingularException || rethrow()
+        return nothing
+    end
+end
+
+function dogleg_newton_step(J::StaticArray{Tuple{N, N}}, rhs::StaticArray) where {N}
+    N ≤ 3 && return J \ rhs
+    N > 14 && return invoke(dogleg_newton_step, Tuple{Any, Any}, J, rhs)
+    F = LinearAlgebra.lu(J; check = false)
+    return LinearAlgebra.issuccess(F) ? F \ rhs : nothing
 end
