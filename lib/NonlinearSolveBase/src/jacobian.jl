@@ -189,7 +189,7 @@ jacobian_destination(J, autodiff) = J
     autodiff
     di_extras
     computed_at_construction::Bool
-    construction_parameters
+    construction_parameters::Union{Nothing, Some}
 end
 
 function InternalAPI.reinit!(cache::JacobianCache; p = cache.p, kwargs...)
@@ -241,7 +241,9 @@ that is not from [`construct_jacobian_cache`](@ref). It describes construction o
 
 The two-argument form also requires `p` to match a parameter value snapshot taken at
 construction. It returns `false` when the parameter representation does not support
-such a snapshot. The caller must still check the state and cache lifecycle.
+such a snapshot, and for array parameters that are too large to snapshot affordably, so
+the first Jacobian is recomputed instead of reused. The caller must still check the
+state and cache lifecycle.
 """
 jacobian_computed_at_construction(cache) = false
 jacobian_computed_at_construction(cache::JacobianCache) = cache.computed_at_construction
@@ -251,11 +253,16 @@ function jacobian_computed_at_construction(cache::JacobianCache, p)
     return construction_parameters_match(p, cache.construction_parameters)
 end
 
+# A snapshot is only worth keeping when it is small: copying a large parameter
+# table at construction costs more than the first-step Jacobian reuse saves.
+const MAX_SNAPSHOT_BYTES = 1024
+
 function snapshot_construction_parameters(p)
     return is_parameter_value_type(typeof(p)) ? Some(p) : nothing
 end
 function snapshot_construction_parameters(p::Array)
-    return is_parameter_value_type(eltype(p)) ? Some(copy(p)) : nothing
+    return is_parameter_value_type(eltype(p)) && sizeof(p) <= MAX_SNAPSHOT_BYTES ?
+        Some(copy(p)) : nothing
 end
 
 function is_parameter_value_type(::Type{T}) where {T}

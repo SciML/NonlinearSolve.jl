@@ -172,3 +172,21 @@ end
         @test cache.stats.njacs == njacs
     end
 end
+
+@testset "a large parameter table is not copied at init" begin
+    table = fill(9.0, 1_000_000)
+    table[1], table[2] = 1.0, 5.0
+    residual(u, p) = [p[1] + (p[2] - p[1]) * u[1] - 3.0]
+    prob = NonlinearProblem(residual, [0.25], table)
+    alg = NewtonRaphson()
+    CommonSolve.init(prob, alg)
+    @test (@allocated CommonSolve.init(prob, alg)) < 1_000_000
+
+    scaled(u, p) = p[1] .* u .- 3.0
+    cache = CommonSolve.init(NonlinearProblem(scaled, zeros(1), table), alg)
+    njacs = cache.stats.njacs
+    table[1] = 2.0
+    CommonSolve.step!(cache)
+    @test cache.u == [1.5]
+    @test cache.stats.njacs - njacs == 1
+end
