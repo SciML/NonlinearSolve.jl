@@ -1,112 +1,95 @@
-using NonlinearSolveQuasiNewton, ForwardDiff, SciMLBase, StaticArrays, Test
-import CommonSolve
+using NonlinearSolveQuasiNewton
+using NonlinearSolveBase: NonlinearSolveBase
+using SciMLBase: SciMLBase, NonlinearProblem, init, solve
+using LinearAlgebra: Diagonal, I, diag
+using StaticArrays: SVector, SMatrix
+using Test
 
-# `ad_calls[]` counts evaluations of `f` on dual numbers, i.e. the work of AD Jacobians.
-const ad_calls = Ref(0)
-function f!(du, u, p)
-    eltype(u) <: ForwardDiff.Dual && (ad_calls[] += 1)
-    du .= u .^ 3 .+ 2 .* u .- p
-    return nothing
+const InternalAPI = NonlinearSolveBase.InternalAPI
+
+halfshift(u, p) = u ./ 2 .- p  # the root is 2p
+halfshift!(du, u, p) = (du .= u ./ 2 .- p)
+
+# Textbook Broyden updates of the inverse Jacobian H, with ' the conjugate transpose.
+good_update(H, du, dfu) = H + (du - H * dfu) * (du' * H) / (du' * H * dfu)
+bad_update(H, du, dfu) = H + (du - H * dfu) * dfu' / (dfu' * dfu)
+
+# Apply one update of the solver's rule to H, taking the previous residual to be zero.
+function solver_update(alg, H, du, dfu)
+    u = zero(du)
+    cache = init(NonlinearProblem(halfshift, u, zero(u)), alg)
+    rule = cache.update_rule_cache
+    NonlinearSolveBase.reset_update_rule_state!(rule, zero(dfu))
+    return InternalAPI.solve!(rule, H, dfu, u, du)
 end
 
-function f(u, p)
-    eltype(u) <: ForwardDiff.Dual && (ad_calls[] += 1)
-    return u .^ 3 .+ 2 .* u .- p
-end
+const H0 = ComplexF64[2 1im 0; 0.5 1 - 1im 0.25; -1im 0 3]
+const du0 = ComplexF64[2im, 1 - 1im, 0.5 + 2im]
+const dfu0 = ComplexF64[1im, 2, -1 + 1im]
 
-u0, p = collect(range(0.5, 1.5; length = 8)), 3.0
-probs = (
-    NonlinearProblem(NonlinearFunction{true}(f!), u0, p),
-    NonlinearProblem(NonlinearFunction{false}(f), u0, p),
-    NonlinearProblem(NonlinearFunction{false}(f), SVector{8}(u0), p),
-)
-algs = (
-    Broyden(; init_jacobian = Val(:true_jacobian)),
-    Klement(; init_jacobian = Val(:true_jacobian)),
-    Klement(; init_jacobian = Val(:true_jacobian_diagonal)),
-)
-
-@testset "first step reuses the true Jacobian from init: $(alg.name)" for alg in algs
-    for prob in probs
-        cache = CommonSolve.init(prob, alg)
-        calls, njacs = ad_calls[], cache.stats.njacs
-        CommonSolve.step!(cache)
-        @test ad_calls[] == calls
-        @test cache.stats.njacs == njacs
-        @test SciMLBase.successful_retcode(CommonSolve.solve!(cache))
+@testset "dense secant equation: $(rule)" for (rule, reference) in (
+        (:good_broyden, good_update), (:bad_broyden, bad_update),
+    )
+    alg = Broyden(; update_rule = Val(rule))
+    @testset "$(typeof(du))" for (H, du, dfu) in (
+            (copy(H0), copy(du0), copy(dfu0)),
+            (SMatrix{3, 3}(H0), SVector{3}(du0), SVector{3}(dfu0)),
+        )
+        Hnew = solver_update(alg, copy(H), du, dfu)
+        @test Hnew * dfu ≈ du
+        @test Hnew ≈ reference(H, du, dfu)
     end
-
-    for prob in probs, recompute in (true, false)
-        cache = CommonSolve.init(prob, alg)
-        calls, njacs = ad_calls[], cache.stats.njacs
-        CommonSolve.step!(cache; recompute_jacobian = recompute)
-        @test (ad_calls[] > calls) == recompute
-        @test cache.stats.njacs - njacs == recompute
-    end
-
-    cache = CommonSolve.init(probs[1], alg)
-    cache.u .= 2 .* u0
-    calls = ad_calls[]
-    CommonSolve.step!(cache)
-    @test ad_calls[] > calls
-
-    for (u0_new, p_new) in ((2 .* u0, p), (u0, 5.0), (2 .* u0, 5.0))
-        fresh = solve(remake(probs[1]; u0 = u0_new, p = p_new), alg)
-        cache = CommonSolve.init(probs[1], alg)
-        CommonSolve.solve!(cache)
-        reinit!(cache, u0_new; p = p_new)
-        calls = ad_calls[]
-        CommonSolve.step!(cache)
-        @test ad_calls[] > calls
-        reinit!(cache, u0_new; p = p_new)
-        reinit_sol = CommonSolve.solve!(cache)
-        @test reinit_sol.u == fresh.u
-        @test reinit_sol.retcode == fresh.retcode
-        @test reinit_sol.stats.njacs == fresh.stats.njacs
+    @testset "scalar" begin
+        Hnew = solver_update(alg, 1.0 + 2.0im, 2.0im, 1.0 + 1.0im)
+        @test Hnew * (1.0 + 1.0im) ≈ 2.0im
     end
 end
 
-@testset "first-step true Jacobian with editable parameters: $(alg.name)" for alg in algs
-    residual(u, p) = p[1] .* u .- [2.0, 4.0]
-    for recompute in (nothing, true, false)
-        cache = CommonSolve.init(NonlinearProblem(residual, zeros(2), [1.0]), alg)
-        njacs = cache.stats.njacs
-        cache.ps[1] = 2.0
-        CommonSolve.step!(cache; recompute_jacobian = recompute)
-        @test cache.u == (recompute === false ? [2.0, 4.0] : [1.0, 2.0])
-        @test cache.stats.njacs - njacs == (recompute !== false)
-    end
-
-    cache = CommonSolve.init(NonlinearProblem(residual, zeros(2), [1.0]), alg)
-    njacs = cache.stats.njacs
-    CommonSolve.step!(cache)
-    @test cache.u == [2.0, 4.0]
-    @test cache.stats.njacs == njacs
-
-    reinit!(cache, zeros(2); p = [2.0])
-    njacs = cache.stats.njacs
-    CommonSolve.step!(cache)
-    @test cache.u == [1.0, 2.0]
-    @test cache.stats.njacs - njacs == 1
-
-    residual_with_ref(u, p) = p[1][] .* u .- [2.0, 4.0]
-    cache = CommonSolve.init(NonlinearProblem(residual_with_ref, zeros(2), [Ref(1.0)]), alg)
-    njacs = cache.stats.njacs
-    cache.ps[1][] = 2.0
-    CommonSolve.step!(cache)
-    @test cache.u == [1.0, 2.0]
-    @test cache.stats.njacs - njacs == 1
+@testset "diagonal update is the diagonal of the dense update: $(rule)" for (rule, reference) in (
+        (:good_broyden, good_update), (:bad_broyden, bad_update),
+    )
+    H = Diagonal(diag(H0))
+    Hnew = solver_update(Broyden(; update_rule = Val(rule)), H, du0, dfu0)
+    # The good rule's diagonal variant is the one selected by `Val(:diagonal)`.
+    @test Hnew isa Diagonal
+    @test diag(Hnew) ≈ diag(reference(Matrix(H), du0, dfu0))
 end
 
-@testset "a signed-zero edit of an aliased state refreshes the true Jacobian: $(alg.name)" for alg in algs
-    residual(u, p) = abs.(u) .- [2.0, 4.0]
-    for edit in (true, false)
-        u0 = zeros(2)
-        cache = CommonSolve.init(NonlinearProblem(residual, u0), alg; alias_u0 = true)
-        njacs = cache.stats.njacs
-        edit && (u0[1] = -0.0)
-        CommonSolve.step!(cache)
-        @test cache.u == (edit ? [-2.0, 4.0] : [2.0, 4.0])
-        @test cache.stats.njacs - njacs == edit
+@testset "LimitedMemoryBroyden secant equation" begin
+    u = zeros(ComplexF64, 3)
+    cache = init(
+        NonlinearProblem(halfshift, u, zero(u)), LimitedMemoryBroyden(; threshold = Val(3))
+    )
+    rule = cache.update_rule_cache
+    NonlinearSolveBase.reset_update_rule_state!(rule, zero(u))
+    H = cache.J
+    fu = zero(u)
+    dense = H.alpha * Matrix{ComplexF64}(I, 3, 3)
+    for (du, dfu) in ((du0, dfu0), (dfu0, [1.0 + 0im, -1im, 2]))
+        fu = fu + dfu
+        H = InternalAPI.solve!(rule, H, fu, u, du)
+        dense = good_update(dense, du, dfu)
+        @test H * dfu ≈ du
+        @test H * dfu0 ≈ dense * dfu0
+    end
+end
+
+@testset "complex solves reach the root: $(name)" for (name, alg) in (
+        ("good_broyden", Broyden()),
+        ("bad_broyden", Broyden(; update_rule = Val(:bad_broyden))),
+        ("diagonal", Broyden(; update_rule = Val(:diagonal))),
+        ("limited memory", LimitedMemoryBroyden(; threshold = Val(1))),
+    )
+    @testset "$(T)" for (T, p) in ((Float64, 2.0), (ComplexF64, 2.0im))
+        for prob in (
+                NonlinearProblem(halfshift, zero(T), p),
+                NonlinearProblem(halfshift, zeros(T, 1), [p]),
+                NonlinearProblem(halfshift!, zeros(T, 1), [p]),
+                NonlinearProblem(halfshift, zero(SVector{1, T}), SVector(p)),
+            )
+            sol = solve(prob, alg; maxiters = 10)
+            @test SciMLBase.successful_retcode(sol)
+            @test all(sol.u .≈ 2p)
+        end
     end
 end

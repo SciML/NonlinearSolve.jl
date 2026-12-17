@@ -12,6 +12,8 @@ run_tests(;
     env = "NONLINEARSOLVE_TEST_GROUP",
     # All NonlinearSolveBase tests run under the default Core group.
     core = function ()
+        @safetestset "Static timers" include("timer_outputs.jl")
+
         @safetestset "Banded Matrix vcat" begin
             using NonlinearSolveBase
             using BandedMatrices, LinearAlgebra, SparseArrays
@@ -406,7 +408,7 @@ run_tests(;
         @safetestset "jacobian_computed_at_construction" include(
             "jacobian_computed_at_construction.jl"
         )
-        @safetestset "sibling compatibility excludes NonlinearSolveBase 2.57.0" include(
+        @safetestset "sibling compatibility excludes NonlinearSolveBase 2.57" include(
             "sibling_base_compat.jl"
         )
         @safetestset "Non-finite objective protective break" include(

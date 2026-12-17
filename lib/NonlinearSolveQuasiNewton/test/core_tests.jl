@@ -12,4 +12,5 @@
 @safetestset "reinit! resets the update rule state" include("core_tests__item12.jl")
 @safetestset "No-change reset requires every component to stall" include("core_tests__item13.jl")
 @safetestset "Broyden: linsolve keyword" include("core_tests__item14.jl")
-@safetestset "True Jacobian initialization is not re-evaluated on the first step" include("core_tests__item15.jl")
+@safetestset "Broyden: complex conjugation in inverse updates" include("core_tests__item15.jl")
+@safetestset "True Jacobian initialization is not re-evaluated on the first step" include("core_tests__item16.jl")
