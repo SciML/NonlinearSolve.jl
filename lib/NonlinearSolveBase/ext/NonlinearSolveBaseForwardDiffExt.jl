@@ -213,6 +213,8 @@ Utils.value(x::AbstractArray{<:Dual}) = Utils.value.(x)
 
 # Whether values of type `T` hold Duals, or `nothing` if untyped storage hides the answer.
 function _holds_duals(::Type{T}, seen = Base.IdSet{Any}()) where {T}
+    # `Union{}`, the `eltype` of some empty arrays, is a subtype of `Dual`.
+    T === Union{} && return false
     T <: Dual && return true
     T in seen && return false
     push!(seen, T)

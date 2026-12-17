@@ -83,6 +83,9 @@ end
 function SciMLStructures.canonicalize(::SciMLStructures.Constants, p::StructuredParams)
     return p.constants, vals -> StructuredParams(p.tunable, vals), true
 end
+# `MTKParameters` returns an empty `Union{}` buffer for a portion without values.
+SciMLStructures.canonicalize(::SciMLStructures.Caches, ::StructuredParams) =
+    SVector{0, Union{}}(), identity, true
 SciMLStructures.replace(::SciMLStructures.Tunable, p::StructuredParams, vals) =
     StructuredParams(vals, p.constants)
 SciMLStructures.replace(::SciMLStructures.Constants, p::StructuredParams, vals) =
