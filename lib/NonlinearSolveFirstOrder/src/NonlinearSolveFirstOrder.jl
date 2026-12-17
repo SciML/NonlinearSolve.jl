@@ -72,6 +72,7 @@ include("pseudo_transient.jl")
 include("poly_algs.jl")
 include("multistart.jl")
 include("forward_diff.jl")
+include("alg_specs.jl")
 
 @setup_workload begin
     nonlinear_functions = (

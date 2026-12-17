@@ -52,6 +52,7 @@ include("lbroyden.jl")
 include("klement.jl")
 
 include("solve.jl")
+include("alg_specs.jl")
 
 @setup_workload begin
     nonlinear_functions = (

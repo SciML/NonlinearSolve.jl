@@ -45,6 +45,7 @@ include("extension_algs.jl")
 include("default.jl")
 
 include("forward_diff.jl")
+include("alg_specs.jl")
 
 @setup_workload begin
     nonlinear_functions = (
