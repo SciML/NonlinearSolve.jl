@@ -243,3 +243,31 @@ end
         @test subsol.retcode === solve(subprob, alg.nlalg).retcode
     end
 end
+
+@testset "Ordinary callbacks keep native history dispatch" begin
+    transfer(p, sols) = (p[1] = 10.0; nothing)
+    transfer(p, sols::SubArray{<:Any, 1, <:Vector}) = (p[1] = only(sols[1].u); nothing)
+    f = NonlinearFunction{false}((u, p) -> u .- p; jac = (u, p) -> ones(1, 1))
+    prob() = SciMLBase.SCCNonlinearProblem(
+        [NonlinearProblem(f, [0.0], [2.0]), NonlinearProblem(f, [0.0], [0.0])],
+        [Returns(nothing), transfer]
+    )
+    alg = SCCNonlinearSolve.SCCAlg(; nlalg = NewtonRaphson())
+
+    direct = solve(prob(), alg)
+    @test SciMLBase.successful_retcode(direct)
+    @test direct.u == [2.0, 2.0]
+    @test iszero(direct.resid)
+
+    fresh = solve!(init(prob(), alg))
+    @test SciMLBase.successful_retcode(fresh)
+    @test fresh.u == [2.0, 2.0]
+    @test iszero(fresh.resid)
+
+    cache = init(prob(), alg)
+    step!(cache)
+    stepped = solve!(cache)
+    @test SciMLBase.successful_retcode(stepped)
+    @test stepped.u == [2.0, 2.0]
+    @test iszero(stepped.resid)
+end

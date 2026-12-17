@@ -223,10 +223,25 @@ function Base.convert(
     return view(Vector{S}(completed), 1:length(h))::V
 end
 
+# Only a `FunctionWrapper` that declares a different element type for its
+# `sols` argument needs the wrapper-backed history: `SubArray` is invariant, so
+# the native view cannot convert to the declared `SubArray{S, 1}` type. Ordinary
+# callbacks keep the native vector-backed view unless wrapping cannot change
+# which method they dispatch to (e.g. a closure forwarding to such a wrapper).
 function callback_history(f, p, completed)
-    _explicitfun_sols_eltype(typeof(f)) === eltype(completed) && return completed
+    declared = _explicitfun_sols_eltype(typeof(f))
+    if declared !== nothing
+        declared === eltype(completed) && return completed
+        completed isa SubArray || return completed
+        return view(SCCHistory(parent(completed)), parentindices(completed)...)
+    end
+    completed isa SubArray || return completed
     history = view(SCCHistory(parent(completed)), parentindices(completed)...)
-    return applicable(f, SciMLBase.unwrap_parameters(p), history) ? history : completed
+    p = SciMLBase.unwrap_parameters(p)
+    applicable(f, p, history) || return completed
+    applicable(f, p, completed) || return history
+    return which(f, (typeof(p), typeof(completed))) ===
+        which(f, (typeof(p), typeof(history))) ? history : completed
 end
 
 # Compute the stripped solution type deterministically from the first problem.
@@ -427,9 +442,14 @@ function _scc_step!(
     if check_ad
         _check_step_duals((prob.p, values(cache.kwargs), values(kwargs), block.p, probvec(block)))
     end
-    sols_so_far = probs isa Tuple ? cache.sols : view(cache.sols, 1:(i - 1))
+    f = prob.explicitfuns![i]
+    sols_so_far = if probs isa Tuple
+        cache.sols
+    else
+        callback_history(f, block.p, view(cache.sols, 1:(i - 1)))
+    end
     _sol = solve_single_scc(
-        cache.alg, block, prob.explicitfuns![i], sols_so_far;
+        cache.alg, block, f, sols_so_far;
         cache.kwargs..., kwargs...
     )
     check_ad && _check_step_duals(_sol.u)
