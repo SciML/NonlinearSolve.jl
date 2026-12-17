@@ -1,5 +1,6 @@
 module Utils
 
+using ADTypes: AutoForwardDiff, AutoReverseDiff
 using ArrayInterface: ArrayInterface
 using DifferentiationInterface: DifferentiationInterface, Constant
 using FastClosures: @closure
@@ -195,7 +196,9 @@ function compute_hvvp(prob, autodiff, fx, x, dir)
     else
         @closure (u, p) -> only(DI.pushforward(prob.f, autodiff, u, (dir,), Constant(p)))
     end
-    return only(DI.pushforward(jvp_fn, autodiff, x, (dir,), Constant(prob.p)))
+    # Forward mode differentiates the reverse pass without nesting ReverseDiff tapes.
+    outer = autodiff isa AutoReverseDiff ? AutoForwardDiff() : autodiff
+    return only(DI.pushforward(jvp_fn, outer, x, (dir,), Constant(prob.p)))
 end
 
 function nonlinear_solution_new_alg(
