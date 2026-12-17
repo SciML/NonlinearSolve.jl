@@ -316,7 +316,13 @@ function InternalAPI.step!(
     )
     new_jacobian = true
     @static_timeit cache.timer "jacobian init/reinit" begin
-        if cache.nsteps == 0  # First Step is special ignore kwargs
+        if cache.nsteps == 0  # The first step always uses the initialization cache
+            # A polyalgorithm with `alias_u0 = true` shares `u` between its subcaches.
+            force_refresh = recompute_jacobian === true ||
+                !all(isequal.(cache.u, cache.u_cache))
+            validate_initial_jacobian!(
+                cache.initialization_cache, cache.p, force_refresh, recompute_jacobian === nothing
+            )
             J_init = InternalAPI.solve!(
                 cache.initialization_cache, cache.fu, cache.u, Val(false)
             )
