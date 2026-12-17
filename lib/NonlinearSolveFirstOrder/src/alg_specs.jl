@@ -21,10 +21,10 @@ const _FIRST_ORDER_SPECS = (
         name = "TrustRegion",
         provider = :nonlinearsolve,
         families = (:trust_region,),
-        domains = (:nonlinear,),
+        domains = (:nonlinear, :nlls),
         coverage = :core,
         roles = (:reference,),
-        nlls = false,
+        nlls = true,
         sparse_jac = true,
         krylov = true,
         static = true,
@@ -70,6 +70,7 @@ const _FIRST_ORDER_SPECS = (
         nlls = true,
         bounds = true,
         sparse_jac = true,
+        krylov = true,
         autodiff = true,
         constructor = () -> BoundedTrustRegion(),
     ),
@@ -98,7 +99,7 @@ function SciMLBase.alg_spec(alg::GeneralizedFirstOrderAlgorithm)
     n === :GaussNewton && return _FIRST_ORDER_SPECS[4]
     n === :BoundedTrustRegion && return _FIRST_ORDER_SPECS[5]
     n === :PseudoTransient && return _FIRST_ORDER_SPECS[6]
-    return _FIRST_ORDER_SPECS
+    return nothing
 end
 
 const _NATIVE_BOUNDED_SPECS = (
@@ -112,6 +113,7 @@ const _NATIVE_BOUNDED_SPECS = (
         nlls = true,
         bounds = true,
         sparse_jac = true,
+        krylov = true,
         autodiff = true,
         constructor = () -> BoundedGaussNewton(),
     ),
@@ -125,6 +127,7 @@ const _NATIVE_BOUNDED_SPECS = (
         nlls = true,
         bounds = true,
         sparse_jac = true,
+        krylov = true,
         autodiff = true,
         constructor = () -> BoundedLevenbergMarquardt(),
     ),
@@ -138,6 +141,7 @@ const _NATIVE_BOUNDED_SPECS = (
         nlls = true,
         bounds = true,
         sparse_jac = true,
+        krylov = true,
         autodiff = true,
         constructor = () -> TrustRegionReflective(),
     ),
@@ -151,6 +155,7 @@ const _NATIVE_BOUNDED_SPECS = (
         nlls = true,
         bounds = true,
         sparse_jac = true,
+        krylov = true,
         autodiff = true,
         constructor = () -> Dogbox(),
     ),
@@ -164,5 +169,5 @@ function SciMLBase.alg_spec(alg::NativeBoundedAlgorithm)
     m === Val(:lm) && return _NATIVE_BOUNDED_SPECS[2]
     m === Val(:reflective) && return _NATIVE_BOUNDED_SPECS[3]
     m === Val(:dogbox) && return _NATIVE_BOUNDED_SPECS[4]
-    return _NATIVE_BOUNDED_SPECS
+    return nothing
 end

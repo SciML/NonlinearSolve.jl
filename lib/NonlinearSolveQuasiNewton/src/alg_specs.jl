@@ -43,5 +43,5 @@ function SciMLBase.alg_spec(alg::QuasiNewtonAlgorithm)
     n === :Broyden && return _QUASI_NEWTON_SPECS[1]
     n === :LimitedMemoryBroyden && return _QUASI_NEWTON_SPECS[2]
     n === :Klement && return _QUASI_NEWTON_SPECS[3]
-    return _QUASI_NEWTON_SPECS
+    return nothing
 end

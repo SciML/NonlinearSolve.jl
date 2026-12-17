@@ -50,7 +50,7 @@ using Test
         sol = solve(prob_sa, alg; abstol = 1.0e-8, reltol = 1.0e-8)
         @test maximum(abs, f_nl(sol.u, SA[2.0, 4.0])) < 1.0e-5
     end
-    for T in (SimpleNewtonRaphson, SimpleTrustRegion, SimpleDFSane, SimpleBroyden, SimpleKlement)
+    for T in (SimpleNewtonRaphson, SimpleTrustRegion, SimpleDFSane, SimpleBroyden, SimpleLimitedMemoryBroyden, SimpleKlement, SimpleHalley)
         s = SciMLBase.alg_spec(T)
         @test s.static === true
         sol = solve(prob_sa, T(); abstol = 1.0e-8, reltol = 1.0e-8)
@@ -79,8 +79,30 @@ using Test
     @test SciMLBase.alg_spec(Muller).bracketing === false
     @test SciMLBase.alg_spec(Muller).domains == (:interval_nonlinear,)
 
-    # External wrappers mark static = false and report unloaded extensions cleanly
+    # NLLS support on TrustRegion, SimpleNewtonRaphson, SimpleTrustRegion
+    f_nlls(u, p) = SA[u[1] - 1.0, u[2] - 2.0, u[1] + u[2] - 3.0]
+    prob_nlls = NonlinearLeastSquaresProblem{false}(f_nlls, SA[0.5, 0.5])
+    for alg in (TrustRegion(), SimpleNewtonRaphson(), SimpleTrustRegion())
+        s = SciMLBase.alg_spec(alg)
+        @test s.nlls === true
+        @test :nlls in s.domains
+        sol = solve(prob_nlls, alg; abstol = 1.0e-8, reltol = 1.0e-8)
+        @test sol.u ≈ SA[1.0, 2.0] atol = 1.0e-5
+    end
+
+    # Bounded first-order solvers declare krylov = true
+    @test all(s -> s.krylov === true, bounded_specs)
+
+    # External wrappers mark static = false, support instance dispatch, and return nothing on unmatched variants
     @test all(s -> s.static === false, SciMLBase.alg_spec(NLsolveJL))
+    @test all(s -> s.applicable() === false, SciMLBase.alg_spec(NLsolveJL))
+    _mk_nlsolve(m) = NLsolveJL(m, AutoForwardDiff(), missing, nothing, 1.0, true, 10, 1.0, :NLsolveJL)
+    @test SciMLBase.alg_spec(_mk_nlsolve(:newton)).id === :nlsolve_newton
+    @test SciMLBase.alg_spec(_mk_nlsolve(:trust_region)).id === :nlsolve_trust_region
+    @test SciMLBase.alg_spec(_mk_nlsolve(:anderson)) === nothing
     @test SciMLBase.alg_spec(CMINPACK).nlls === true
     @test all(s -> s.krylov === true && s.sparse_jac === true, SciMLBase.alg_spec(PETScSNES))
+    @test SciMLBase.alg_spec(PETScSNES(missing, missing, nothing, (; snes_type = "newtonls"))).id === :petsc_newtonls
+    @test SciMLBase.alg_spec(PETScSNES(missing, missing, nothing, (; snes_type = "newtontr"))).id === :petsc_newtontr
+    @test SciMLBase.alg_spec(PETScSNES(missing, missing, nothing, (; snes_type = "ngmres"))) === nothing
 end

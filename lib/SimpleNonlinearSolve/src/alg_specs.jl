@@ -5,9 +5,10 @@ SciMLBase.alg_spec(::Type{<:SimpleNewtonRaphson}) = SciMLBase.NonlinearAlgSpec(
     name = "SimpleNewtonRaphson",
     provider = :simplenonlinearsolve,
     families = (:newton,),
-    domains = (:nonlinear,),
+    domains = (:nonlinear, :nlls),
     coverage = :recommended,
     roles = (:reference,),
+    nlls = true,
     static = true,
     autodiff = true,
 )
@@ -17,8 +18,9 @@ SciMLBase.alg_spec(::Type{<:SimpleTrustRegion}) = SciMLBase.NonlinearAlgSpec(
     name = "SimpleTrustRegion",
     provider = :simplenonlinearsolve,
     families = (:trust_region,),
-    domains = (:nonlinear,),
+    domains = (:nonlinear, :nlls),
     coverage = :recommended,
+    nlls = true,
     static = true,
     autodiff = true,
 )

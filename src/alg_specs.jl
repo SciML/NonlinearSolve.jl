@@ -2,7 +2,7 @@
 
 _nl_ext_loaded(name::Symbol) = () -> Base.get_extension(NonlinearSolve, name) !== nothing
 
-SciMLBase.alg_spec(::Type{<:NLsolveJL}) = (
+const _NLSOLVE_SPECS = (
     SciMLBase.NonlinearAlgSpec(
         id = :nlsolve_newton,
         name = "NLsolveJL (Newton)",
@@ -13,7 +13,7 @@ SciMLBase.alg_spec(::Type{<:NLsolveJL}) = (
         tags = (:external, :nlsolve),
         static = false,
         autodiff = true,
-        constructor = () -> NLsolveJL(; method = :newton, autodiff = :forward),
+        constructor = () -> NLsolveJL(; method = :newton, autodiff = ADTypes.AutoForwardDiff()),
         applicable = _nl_ext_loaded(:NonlinearSolveNLsolveExt),
     ),
     SciMLBase.NonlinearAlgSpec(
@@ -26,10 +26,19 @@ SciMLBase.alg_spec(::Type{<:NLsolveJL}) = (
         tags = (:external, :nlsolve),
         static = false,
         autodiff = true,
-        constructor = () -> NLsolveJL(; method = :trust_region, autodiff = :forward),
+        constructor = () -> NLsolveJL(; method = :trust_region, autodiff = ADTypes.AutoForwardDiff()),
         applicable = _nl_ext_loaded(:NonlinearSolveNLsolveExt),
     ),
 )
+
+SciMLBase.alg_spec(::Type{<:NLsolveJL}) = _NLSOLVE_SPECS
+
+function SciMLBase.alg_spec(alg::NLsolveJL)
+    m = alg.method
+    m === :newton && return _NLSOLVE_SPECS[1]
+    m === :trust_region && return _NLSOLVE_SPECS[2]
+    return nothing
+end
 
 SciMLBase.alg_spec(::Type{<:CMINPACK}) = SciMLBase.NonlinearAlgSpec(
     id = :cminpack,
@@ -111,7 +120,7 @@ SciMLBase.alg_spec(::Type{<:SIAMFANLEquationsJL}) = SciMLBase.NonlinearAlgSpec(
     applicable = _nl_ext_loaded(:NonlinearSolveSIAMFANLEquationsExt),
 )
 
-SciMLBase.alg_spec(::Type{<:PETScSNES}) = (
+const _PETSC_SPECS = (
     SciMLBase.NonlinearAlgSpec(
         id = :petsc_newtonls,
         name = "PETScSNES (newtonls)",
@@ -141,3 +150,13 @@ SciMLBase.alg_spec(::Type{<:PETScSNES}) = (
         applicable = _nl_ext_loaded(:NonlinearSolvePETScExt),
     ),
 )
+
+SciMLBase.alg_spec(::Type{<:PETScSNES}) = _PETSC_SPECS
+
+function SciMLBase.alg_spec(alg::PETScSNES)
+    opts = alg.snes_options
+    st = haskey(opts, :snes_type) ? string(opts[:snes_type]) : nothing
+    st == "newtonls" && return _PETSC_SPECS[1]
+    st == "newtontr" && return _PETSC_SPECS[2]
+    return nothing
+end
