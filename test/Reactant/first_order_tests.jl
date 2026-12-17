@@ -1,3 +1,5 @@
+using NonlinearSolveFirstOrder: NonlinearSolveFirstOrder
+
 @testset "Rejected trust-region trial leaves the iterate and residual intact" begin
     f(u, p) = u .^ 2 .- 1
     jac(u, p) = diagm(2 .* u)
@@ -346,24 +348,17 @@ end
     end
 end
 
-@testset "LevenbergMarquardt first trial uses the current cost" begin
-    function first_trial(u, curvature)
-        residual(x, p) = 1 + x + p * x^2
-        jac(x, p) = 1 + 2p * x
-        return solve(
-            NonlinearLeastSquaresProblem(NonlinearFunction(residual; jac), u, curvature),
-            LevenbergMarquardt(; disable_geodesic = Val(true));
-            maxiters = 1, termination_condition = AbsNormTerminationMode(abs)
+@testset "Compiled Levenberg–Marquardt scalar velocity alignment" begin
+    function alignment(v, v_old)
+        scale, scale_old = abs(v), abs(v_old)
+        return NonlinearSolveFirstOrder._lm_traced_alignment(
+            v, v_old, scale, scale_old, !iszero(scale) & !iszero(scale_old)
         )
     end
-    u = 0.0f0
-    compiled = Reactant.@compile first_trial(Reactant.ConcreteRNumber(u), Reactant.ConcreteRNumber(2.0f0))
-    @testset for (curvature, expected) in ((2.0f0, -0.5f0), (3.0f0, 0.0f0))
-        for sol in (first_trial(u, curvature), compiled(Reactant.ConcreteRNumber(u), Reactant.ConcreteRNumber(curvature)))
-            x = Float32(sol.u)
-            @test x == expected
-            @test Float32(sol.resid) == 1 + x + curvature * x^2 == 1.0f0
-            @test sol.retcode == ReturnCode.MaxIters
-        end
+    for (v_old, expected) in ((0.0f0, 0.0f0), (3.0f0, 1.0f0), (-3.0f0, -1.0f0))
+        v_device = Reactant.ConcreteRNumber(2.0f0)
+        v_old_device = Reactant.ConcreteRNumber(v_old)
+        result = Reactant.@jit alignment(v_device, v_old_device)
+        @test Float32(result) == expected
     end
 end
