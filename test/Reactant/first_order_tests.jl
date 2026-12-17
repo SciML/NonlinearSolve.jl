@@ -57,6 +57,31 @@ end
     end
 end
 
+@testset "Dense linear-solve failure propagates through the compiled loop" begin
+    f(u, p) = u .- p
+    jac(u, p) = diagm(0 => one.(u))
+    function failed_linear_solve(u, p)
+        cache = init(
+            NonlinearProblem(NonlinearFunction(f; jac), u, p), NewtonRaphson();
+            termination_condition = AbsNormTerminationMode(Base.Fix1(maximum, abs)),
+            maxiters = 3
+        )
+        sol = solve!(cache)
+        return sol.u, sol.resid, sol.retcode, cache.nsteps
+    end
+    u, p = Float32[1], Float32[NaN]
+    host_u, host_resid, host_retcode, host_steps = failed_linear_solve(u, p)
+    comp_u, comp_resid, comp_retcode, comp_steps = Reactant.@jit(
+        failed_linear_solve(Reactant.to_rarray(u), Reactant.to_rarray(p))
+    )
+    @test host_retcode == ReturnCode.InternalLinearSolveFailed
+    @test comp_retcode == host_retcode
+    @test Int(comp_steps) == host_steps == 1
+    @test Array(comp_u) == host_u
+    @test all(isfinite, Array(comp_u))
+    @test all(isnan, Array(comp_resid))
+end
+
 @testset "Failed initialization preserves the cache state" begin
     f(u, p) = u .- 2
     function jac(u, evaluations)

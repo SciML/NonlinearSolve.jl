@@ -360,10 +360,19 @@ end
 
 # Non-finite residual must not report Success (Reactant `maximum` drops NaN).
 # Newton needs an analytic `jac` under compile (AD Jacobians throw; see DI#1067).
-@testset "NaN residual retcode: $name" for (name, alg, nf) in (
-        (:NewtonRaphson, NewtonRaphson(), nonlinear_function),
-        (:Broyden, Broyden(), NonlinearFunction(f)),
-        (:LimitedMemoryBroyden, LimitedMemoryBroyden(; threshold = 2), NonlinearFunction(f)),
+# Newton reaches the residual through a dense linear solve, which fails on the
+# non-finite right-hand side on both paths; the quasi-Newton methods update directly
+# and stop on the non-finite residual.
+@testset "NaN residual retcode: $name" for (name, alg, nf, expected) in (
+        (
+            :NewtonRaphson, NewtonRaphson(), nonlinear_function,
+            ReturnCode.InternalLinearSolveFailed,
+        ),
+        (:Broyden, Broyden(), NonlinearFunction(f), ReturnCode.Unstable),
+        (
+            :LimitedMemoryBroyden, LimitedMemoryBroyden(; threshold = 2),
+            NonlinearFunction(f), ReturnCode.Unstable,
+        ),
     )
     function dosolve_nan(u, p)
         return solve(NonlinearProblem(nf, u, p), alg; maxiters = 50, abstol = 1.0f-5)
@@ -373,8 +382,9 @@ end
     sol_host = dosolve_nan(u_host, p_host)
     sol = Reactant.@jit dosolve_nan(Reactant.to_rarray(u_host), Reactant.to_rarray(p_host))
     @test sol.retcode isa Reactant.ConcreteEnum{ReturnCode.T}
-    @test sol.retcode == sol_host.retcode
-    @test sol.retcode == ReturnCode.Unstable
+    @test sol.retcode == sol_host.retcode == expected
+    @test Array(sol.u) == sol_host.u
+    @test all(isfinite, Array(sol.u))
 end
 
 @testset "LimitedMemoryBroyden cube retcode matches host" begin
