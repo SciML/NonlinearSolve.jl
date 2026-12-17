@@ -195,8 +195,13 @@ function (cache::InitializedApproximateJacobianCache)(
     α = Utils.initial_jacobian_scaling_alpha(alg.alpha, u, fu, cache.internalnorm)
     cache.J.idx = NonlinearSolveBase.maybe_traced(0)
     cache.J.alpha = NonlinearSolveBase.maybe_traced(inv(α))
-    fill!(cache.J.U, false)
-    fill!(cache.J.Vᵀ, false)
+    if ReactantCore.within_compile()
+        # Traced code always applies the full low-rank factors, so the columns left
+        # behind by the previous history have to be zeroed. On the host `idx == 0`
+        # already makes them unreachable and clearing them is pure overhead.
+        fill!(cache.J.U, false)
+        fill!(cache.J.Vᵀ, false)
+    end
     return
 end
 
