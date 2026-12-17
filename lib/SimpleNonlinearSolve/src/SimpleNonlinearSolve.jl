@@ -21,6 +21,7 @@ module SimpleNonlinearSolve
 
 using ConcreteStructs: @concrete
 using PrecompileTools: @compile_workload, @setup_workload
+using ReactantCore: ReactantCore
 using Reexport: @reexport
 using Setfield: @set!
 
@@ -62,6 +63,7 @@ configure_autodiff(prob, alg::AbstractSimpleNonlinearSolveAlgorithm) = alg
 const NLBUtils = NonlinearSolveBase.Utils
 
 is_extension_loaded(::Val) = false
+
 
 include("utils.jl")
 
@@ -129,17 +131,23 @@ function CommonSolve.solve(
     alg = configure_autodiff(prob, alg)
     cache = SciMLBase.__init(prob, alg, args...; initializealg, kwargs...)
     prob = cache.prob
-    if cache.retcode == ReturnCode.InitialFailure
-        return SciMLBase.build_solution(
-            prob, alg, prob.u0,
-            NonlinearSolveBase.Utils.evaluate_f(prob, prob.u0); cache.retcode
-        )
-    end
     if sensealg === nothing && haskey(prob.kwargs, :sensealg)
         sensealg = prob.kwargs[:sensealg]
     end
     new_u0 = u0 !== nothing ? u0 : prob.u0
     new_p = p !== nothing ? p : prob.p
+    success = cache.retcode != ReturnCode.InitialFailure
+    if !(success isa Bool)
+        return traced_initialized_solve(
+            prob, alg, success, sensealg, new_u0, u0 !== nothing, new_p, p !== nothing,
+            args...; kwargs...
+        )
+    elseif !success
+        return SciMLBase.build_solution(
+            prob, alg, prob.u0,
+            NonlinearSolveBase.Utils.evaluate_f(prob, prob.u0); cache.retcode
+        )
+    end
     return simplenonlinearsolve_solve_up(
         prob, sensealg,
         new_u0, u0 !== nothing,
@@ -147,6 +155,18 @@ function CommonSolve.solve(
         alg, args...;
         prob.kwargs..., kwargs...
     )
+end
+
+function traced_initialized_solve(
+        prob, alg, success, sensealg, u0, u0_changed, p, p_changed, args...; kwargs...
+    )
+    u, resid, retcode = NonlinearSolveBase._initialized_result(prob, success) do
+        return simplenonlinearsolve_solve_up(
+            prob, sensealg, u0, u0_changed, p, p_changed, alg, args...;
+            prob.kwargs..., kwargs...
+        )
+    end
+    return NonlinearSolveBase.build_nonlinear_solution(prob, alg, u, resid; retcode)
 end
 
 function simplenonlinearsolve_solve_up(
