@@ -15,3 +15,6 @@
     "least_squares_tests__item8.jl"
 )
 @safetestset "LevenbergMarquardt step acceptance" include("least_squares_tests__item9.jl")
+@safetestset "Analytic sparse Jacobian with a line search" include(
+    "least_squares_tests__item10.jl"
+)
