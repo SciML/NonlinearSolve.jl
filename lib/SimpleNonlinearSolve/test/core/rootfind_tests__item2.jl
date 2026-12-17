@@ -39,3 +39,12 @@ include("setup_rootfindtestsnippet.jl")
         )
     end
 end
+
+@testset "ReverseDiff Halley with indexed residuals" begin
+    indexed(u, p) = [u[1]^2 - p[1], u[2]^2 - p[2]]
+    targets = [2.0, 3.0]
+    prob = NonlinearProblem(indexed, [1.0, 1.0], targets)
+    sol = solve(prob, SimpleHalley(; autodiff = AutoReverseDiff()))
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ sqrt.(targets)
+end

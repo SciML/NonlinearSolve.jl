@@ -185,20 +185,21 @@ function compute_hvvp(prob, autodiff, _, x::Number, dir::Number)
 end
 
 function compute_hvvp(prob, autodiff, fx, x, dir)
+    # ReverseDiff's pullback cannot always be differentiated. Evaluate both
+    # directional derivatives with forward mode while the Jacobian uses autodiff.
+    curvature_ad = autodiff isa AutoReverseDiff ? AutoForwardDiff() : autodiff
     jvp_fn = if SciMLBase.isinplace(prob)
         @closure (
             u,
             p,
         ) -> begin
             du = NLBUtils.safe_similar(fx, promote_type(eltype(fx), eltype(u)))
-            return only(DI.pushforward(prob.f, du, autodiff, u, (dir,), Constant(p)))
+            return only(DI.pushforward(prob.f, du, curvature_ad, u, (dir,), Constant(p)))
         end
     else
-        @closure (u, p) -> only(DI.pushforward(prob.f, autodiff, u, (dir,), Constant(p)))
+        @closure (u, p) -> only(DI.pushforward(prob.f, curvature_ad, u, (dir,), Constant(p)))
     end
-    # Forward mode differentiates the reverse pass without nesting ReverseDiff tapes.
-    outer = autodiff isa AutoReverseDiff ? AutoForwardDiff() : autodiff
-    return only(DI.pushforward(jvp_fn, outer, x, (dir,), Constant(prob.p)))
+    return only(DI.pushforward(jvp_fn, curvature_ad, x, (dir,), Constant(prob.p)))
 end
 
 function nonlinear_solution_new_alg(
