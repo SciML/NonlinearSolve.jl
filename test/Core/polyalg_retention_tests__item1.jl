@@ -4,8 +4,29 @@
 # algorithm's `start_index`, and exact status-quo behavior when retention is off.
 using NonlinearSolve, SciMLBase
 using NonlinearSolveBase: get_abstol
+import NonlinearSolveBase
 
 using Test
+
+@testset "Zero-step re-probe records the winner" begin
+    cache = init(
+        NonlinearProblem((u, p) -> u .- 1, [1.0]),
+        NonlinearSolvePolyAlgorithm((NewtonRaphson(), NewtonRaphson()));
+        termination_condition = NonlinearSolveBase.AbsTerminationMode()
+    )
+    cache.best = 2
+    for _ in 1:8
+        reinit!(cache, [1.0]; retain_best = true)
+    end
+    @test cache.current == 1
+    NonlinearSolveBase.solve_cache!(cache)
+    @test cache.best == 1
+    @test cache.caches[1].retcode == ReturnCode.Success
+    @test cache.caches[1].force_stop
+    @test cache.nsteps == 0
+    reinit!(cache, [1.0]; retain_best = true)
+    @test cache.current == 1
+end
 
 # Residual-call counter shared by every subalgorithm of the polyalgorithm (AD dual
 # evaluations count too, which is fine: the assertions below are either exact reinit!

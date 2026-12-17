@@ -1,5 +1,29 @@
 using NonlinearSolveFirstOrder, NonlinearSolveBase, SciMLBase, StaticArrays
 
+@testset "Initial convergence honors correctors" begin
+    calls = Ref(0)
+    pin! = (u, prev, p, c) -> (calls[] += 1; u[1] = 1.0; nothing)
+    target = 10 / (1 + exp(-1.0))
+    f! = (du, u, p) -> (du[1] = 1.0e-7 * (u[1] - p); nothing)
+    prob = NonlinearProblem(f!, [5.0], target; lb = [0.0], ub = [10.0])
+    sol = solve(
+        prob, NewtonRaphson(); abstol = 1.0e-6,
+        termination_condition = AbsTerminationMode(),
+        postcondition = PostconditionSpecifier(pin!; space = PostconditionSpace.Transformed)
+    )
+    @test calls[] > 0
+    @test sol.u[1] ≈ target
+    cache = init(
+        NonlinearProblem(f!, [0.0], 1.0), NewtonRaphson();
+        postcondition = pin!, abstol = 1.0e-6, termination_condition = AbsTerminationMode()
+    )
+    reinit!(cache, [0.0])
+    calls[] = 0
+    sol = solve!(cache)
+    @test calls[] > 0
+    @test sol.u == [1.0]
+end
+
 # PCNR-style iterate limiting (Aadithya, Keiter & Mei): a voltage source, resistor and
 # diode in the augmented unknowns [v, vj], where the junction voltage is an explicit
 # unknown tied to v by a consistency equation. The `postcondition` option applies SPICE

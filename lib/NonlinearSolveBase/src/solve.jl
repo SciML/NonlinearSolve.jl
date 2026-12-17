@@ -361,6 +361,26 @@ end
     return step_observer(get_u(cache), get_fu(cache), cache.nsteps)
 end
 
+_active_leaf_cache(cache::AbstractNonlinearSolveCache) = cache
+function _active_leaf_cache(cache::NonlinearSolvePolyAlgorithmCache)
+    return _active_leaf_cache(cache.caches[cache.current])
+end
+
+function _record_initial_convergence!(cache, tc, fu, u)
+    return check_and_update!(tc, cache, fu, u, u, tc.mode)
+end
+
+function _record_initial_convergence!(cache::NonlinearSolvePolyAlgorithmCache, tc, fu, u)
+    sub = cache.caches[cache.current]
+    _record_initial_convergence!(sub, tc, fu, u)
+    if SciMLBase.successful_retcode(sub.retcode) && sub.retcode != ReturnCode.StalledSuccess
+        cache.best = cache.current
+        cache.retcode = sub.retcode
+        cache.force_stop = true
+    end
+    return nothing
+end
+
 function _run_cache_to_completion!(
         cache::AbstractNonlinearSolveCache, step_observer = nothing
     )
@@ -368,11 +388,17 @@ function _run_cache_to_completion!(
     if get_nsteps(cache) == 0 && not_terminated(cache)
         tc = get_termination_cache(cache)
         if tc isa NonlinearTerminationModeCache && residual_only_termination_mode(tc.mode)
-            # init/reinit! already evaluated the residual at the initial iterate. Avoid
-            # taking a Newton step (and possibly factorizing a singular Jacobian at an
-            # exact root) when a history-free residual criterion is already satisfied.
             u = get_u(cache)
-            check_and_update!(tc, cache, get_fu(cache), u, u, tc.mode)
+            leaf = _active_leaf_cache(cache)
+            # Correctors may still be pending after reinit! or a bounds transform.
+            # Let the step path apply them before testing convergence.
+            if get_postcondition(leaf) === nothing &&
+                    check_convergence(tc.mode, get_fu(cache), u, u, tc.abstol, tc.reltol)
+                # State/parameter writes can invalidate the cached residual. Only
+                # refresh candidates, preserving evaluation counts on non-root solves.
+                Utils.evaluate_f!(leaf, get_u(leaf), SII.parameter_values(leaf))
+                _record_initial_convergence!(cache, tc, get_fu(cache), u)
+            end
         end
     end
     while not_terminated(cache)
