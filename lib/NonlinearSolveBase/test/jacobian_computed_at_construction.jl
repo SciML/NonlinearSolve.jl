@@ -79,7 +79,8 @@ end
     # The value-type check must not walk `fieldtypes` at runtime on every `init`.
     for T in (SVector{2, Float64}, Float64, Vector{Float64}, Ptr{Float64})
         ci = first(only(code_typed(NonlinearSolveBase.is_parameter_value_type, (Type{T},))))
-        @test length(ci.code) == 1
+        ret = ci.code[end]
+        @test ret isa Core.ReturnNode && ret.val isa Bool
     end
     @test NonlinearSolveBase.is_parameter_value_type(SVector{2, Float64})
     @test !NonlinearSolveBase.is_parameter_value_type(Vector{Float64})
