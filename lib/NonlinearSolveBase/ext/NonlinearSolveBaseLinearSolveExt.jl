@@ -13,6 +13,9 @@ using NonlinearSolveBase: NonlinearSolveBase, LinearSolveJLCache, LinearSolveRes
 
 Utils.is_extension_loaded(::Val{:LinearSolve}) = true
 
+const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
+    nothing
+
 function (cache::LinearSolveJLCache)(;
         A = nothing, b = nothing, linu = nothing,
         reuse_A_if_factorization = false, kwargs...
@@ -24,7 +27,7 @@ function (cache::LinearSolveJLCache)(;
     linu !== nothing && NonlinearSolveBase.set_lincache_u!(cache, linu)
 
     linres = solve!(cache.lincache)
-    if linres.retcode === ReturnCode.Failure
+    if linres.retcode === ReturnCode.Failure || linres.retcode === SINGULAR_RETCODE
         return LinearSolveResult(; linres.u, success = false)
     else
         return LinearSolveResult(; linres.u)

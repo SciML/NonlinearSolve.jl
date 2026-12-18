@@ -59,3 +59,28 @@ res = lc_fact(; A = A_fact, b, linu = u, reuse_A_if_factorization = true)
 res = lc_fact(; A = 2 .* A_fact, b, linu = u, reuse_A_if_factorization = false)
 @test res.u ≈ (2 .* A_fact) \ b
 @test stats_reuse.nfactors == 2
+
+struct PresetLinearRetcode <: LinearSolve.SciMLLinearSolveAlgorithm
+    retcode::ReturnCode.T
+end
+LinearSolve.needs_concrete_A(::PresetLinearRetcode) = true
+function SciMLBase.solve!(cache::LinearSolve.LinearCache, alg::PresetLinearRetcode; kwargs...)
+    return SciMLBase.build_linear_solution(alg, cache.u, nothing, nothing; alg.retcode)
+end
+
+@static if isdefined(ReturnCode, :Singular)
+    @testset "A singular linear solve fails" begin
+        A = ones(2, 2)
+        b = [1.0, 2.0]
+        for (code, expected_success) in (
+                (ReturnCode.Success, true), (ReturnCode.Failure, false),
+                (ReturnCode.Singular, false),
+            )
+            cache = NonlinearSolveBase.construct_linear_solver(
+                nothing, PresetLinearRetcode(code), copy(A), copy(b), zeros(2), nothing;
+                stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+            )
+            @test cache(; A, b).success === expected_success
+        end
+    end
+end
