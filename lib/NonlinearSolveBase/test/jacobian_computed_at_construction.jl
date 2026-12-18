@@ -1,4 +1,4 @@
-using NonlinearSolveBase, SciMLBase, ADTypes, ForwardDiff, LinearSolve, LinearAlgebra, Test
+using NonlinearSolveBase, SciMLBase, ADTypes, ForwardDiff, LinearSolve, LinearAlgebra, StaticArrays, Test
 using NonlinearSolveBase: construct_jacobian_cache, jacobian_computed_at_construction,
     reused_jacobian
 
@@ -55,4 +55,34 @@ end
 
     @test !jacobian_computed_at_construction(nothing)
     @test !jacobian_computed_at_construction(nothing, 1.0)
+end
+
+@testset "static parameters are snapshotted without boxing or reflection" begin
+    g(u, p) = u .* u .- p
+    su0 = @SVector [1.0, 1.0]
+    sp = @SVector [2.0, 3.0]
+    prob = NonlinearProblem(g, su0, sp)
+    build(prob) = construct_jacobian_cache(
+        prob, nothing, prob.f, g(prob.u0, prob.p); stats = stats(),
+        autodiff = AutoForwardDiff()
+    )
+    cache = @inferred build(prob)
+    @test isconcretetype(fieldtype(typeof(cache), :construction_parameters))
+    @test jacobian_computed_at_construction(cache, sp)
+    @test !jacobian_computed_at_construction(cache, @SVector [2.0, 4.0])
+    @test !jacobian_computed_at_construction(cache, [2.0, 3.0])
+
+    matches(cache, p) = jacobian_computed_at_construction(cache, p)
+    matches(cache, sp)
+    @test @allocated(matches(cache, sp)) == 0
+
+    # The value-type check must not walk `fieldtypes` at runtime on every `init`.
+    for T in (SVector{2, Float64}, Float64, Vector{Float64}, Ptr{Float64})
+        ci = first(only(code_typed(NonlinearSolveBase.is_parameter_value_type, (Type{T},))))
+        ret = ci.code[end]
+        @test ret isa Core.ReturnNode && ret.val isa Bool
+    end
+    @test NonlinearSolveBase.is_parameter_value_type(SVector{2, Float64})
+    @test !NonlinearSolveBase.is_parameter_value_type(Vector{Float64})
+    @test !NonlinearSolveBase.is_parameter_value_type(Ptr{Float64})
 end
