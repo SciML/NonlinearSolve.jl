@@ -25,7 +25,7 @@ module InternalAPI
     using Compat: @compat
     using SciMLBase: NLStats
 
-    @compat(public, (forwarddiff_solve, forwarddiff_init, finalize_solution_u))
+    @compat(public, (forwarddiff_solve, forwarddiff_init))
 
     function init end
     function solve! end
@@ -56,17 +56,18 @@ module InternalAPI
 
     Hook that `solve` calls with the problem and any `u0`/`p` overrides before concretizing
     it. AD extensions specialize it for problems carrying their number type (e.g.
-    `ForwardDiff.Dual`) in `u0`, `p`, or `tspan`, solve the primal problem and return a
-    solution with implicitly differentiated sensitivities. `nothing` selects the standard
-    solve path.
+    `ForwardDiff.Dual`) in `p` or in an interval problem's `tspan`, solve the primal problem
+    and return a solution with implicitly differentiated sensitivities. `nothing` selects
+    the standard solve path.
 
     `primal` is the function that solves the problem once no Duals are left in it.
 
     The ForwardDiff extension strips Duals from numbers, arrays, tuples, named tuples,
     dictionaries and `SciMLStructures` portions. A problem with a Dual anywhere else, such
-    as a field of a user-defined struct, takes the standard path in Dual arithmetic.
-    So does one whose residual captures Duals, which is checked by evaluating it once.
-    Bounds are treated as fixed when computing sensitivities.
+    as a field of a user-defined struct, takes the standard path. This path also preserves
+    differentiation through the solver when only `u0` carries Duals or when the residual
+    captures Duals. Capture detection inspects the callable's stored fields without
+    evaluating it. Bounds are treated as fixed when computing implicit sensitivities.
     """
     forwarddiff_solve(args...; kwargs...) = nothing
 
@@ -76,18 +77,11 @@ module InternalAPI
     `init`-path counterpart of [`forwarddiff_solve`](@ref). Extensions return a cache for
     `solve!` (e.g. `NonlinearSolveForwardDiffCache`), or `nothing` to fall through to standard
     dispatch. With ForwardDiff Duals only in `u0`, standard dispatch preserves Dual-valued
-    iterates for `step!`.
+    iterates for `step!`. For nonlinear problems with named-tuple parameters carrying a
+    single ordered ForwardDiff tag and the state's precision, the wrapper also preserves
+    native Dual-valued steps while computing implicit sensitivities in `solve!`.
     """
     forwarddiff_init(args...; kwargs...) = nothing
-
-    """
-        finalize_solution_u(prob, u, retcode)
-
-    Return the state to report in a solution built from a native solver cache. Extensions
-    can adjust derivative information here while preserving the cache's iterates. The
-    default returns `u` directly.
-    """
-    finalize_solution_u(prob, u, retcode) = u
 
 end
 

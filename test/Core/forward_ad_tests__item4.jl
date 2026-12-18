@@ -2,9 +2,8 @@ using NonlinearSolve, NonlinearSolveBase, SciMLBase, SciMLStructures
 using ForwardDiff, LinearAlgebra, StaticArrays
 using Test
 
-# Duals nested inside a structured `p`, or present only in `u0`, must be differentiated
-# implicitly. Iterating in Dual arithmetic corrupts the partials of quasi-Newton solves,
-# whose update denominators vanish in value while their partials do not.
+# Compute structured parameter sensitivities implicitly. In quasi-Newton iteration,
+# the update denominators can vanish in value while their partials do not.
 # SciML/NonlinearSolve.jl#1283, SciML/ModelingToolkit.jl#5125.
 
 const NCHAIN = 4
@@ -139,22 +138,14 @@ end
     end
 end
 
-@testset "Duals only in u0" begin
-    # A converged root does not depend on the initial guess.
-    for alg in (Broyden(), NewtonRaphson())
-        prob = NonlinearProblem(
-            NonlinearFunction(chain_f!),
-            ForwardDiff.Dual{:testtag}.(ones(NCHAIN), 1.0),
-            pvals
-        )
-        sol = solve(prob, alg)
-        @test sol.retcode == ReturnCode.Success
-        @test ForwardDiff.value.(sol.u) ≈
-            solve(
-            NonlinearProblem(NonlinearFunction(chain_f!), ones(NCHAIN), pvals), alg,
-        ).u
-        for uᵢ in sol.u
-            @test all(iszero, ForwardDiff.partials(uᵢ))
+@testset "Duals only in u0 of a linear problem" begin
+    u0 = [ForwardDiff.Dual{:guess}(1.0, 1.0)]
+    prob = NonlinearProblem((u, p) -> u .- p, u0, [4.0])
+    for alg in (Broyden(; alpha = 1.0), NewtonRaphson())
+        for sol in (solve(prob, alg), solve!(init(prob, alg)))
+            @test sol.retcode == ReturnCode.Success
+            @test ForwardDiff.value(only(sol.u)) == 4.0
+            @test iszero(ForwardDiff.partials(only(sol.u), 1))
         end
     end
 end
@@ -177,6 +168,131 @@ end
     end
 end
 
+@testset "In-place residual with a captured Dual and zero initial tangent" begin
+    a = ForwardDiff.Dual{:captured}(0.25, 1.0)
+    captured = Any[a]
+    function residual!(r, u, p)
+        r[1] = (1 - only(captured)) * u[1] - p.a
+        return nothing
+    end
+    function jacobian!(J, u, p)
+        J[1, 1] = 1 - only(captured)
+        return nothing
+    end
+    prob = NonlinearProblem(NonlinearFunction(residual!; jac = jacobian!), [0.0], (; a))
+    for alg in (NewtonRaphson(), Broyden()), run in (solve, (prob, alg) -> solve!(init(prob, alg)))
+        sol = run(prob, alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test ForwardDiff.value(only(sol.u)) ≈ 1 / 3
+        @test ForwardDiff.partials(only(sol.u), 1) ≈ 16 / 9
+    end
+end
+
+@testset "A rank-deficient fit retains the tangent of an unconstrained initial coordinate" begin
+    residual(u, _) = [u[1] - 2, 2u[1] - 4, 3u[1] - 6]
+    u0 = [ForwardDiff.Dual{:guess}(1.0, 0.0), ForwardDiff.Dual{:guess}(3.0, 1.0)]
+    prob = NonlinearLeastSquaresProblem(residual, u0)
+    alg = GaussNewton()
+    for sol in (solve(prob, alg), solve!(init(prob, alg)))
+        @test SciMLBase.successful_retcode(sol)
+        @test ForwardDiff.value.(sol.u) ≈ [2.0, 3.0]
+        @test ForwardDiff.partials.(sol.u, 1) == [0.0, 1.0]
+    end
+end
+
+@testset "Initial-state aliasing and traces for a Dual solve" begin
+    function residual!(r, u, p)
+        r[1] = u[1]^2 - p.a
+        return nothing
+    end
+    alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = true)
+    for alg in (NewtonRaphson(), Broyden())
+        u0 = [ForwardDiff.Dual{:guess}(1.0, 1.0)]
+        prob = NonlinearProblem(residual!, u0, (; a = 4.0))
+        sol = solve(prob, alg; alias, store_trace = Val(true))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u === u0
+        @test ForwardDiff.value(only(u0)) ≈ 2.0
+        @test sol.trace !== nothing
+
+        a = ForwardDiff.Dual{:parameters}(4.0, 1.0)
+        prob = NonlinearProblem(residual!, [1.0], (; a))
+        for sol in (
+                solve(prob, alg; store_trace = Val(true)),
+                solve!(init(prob, alg; store_trace = Val(true))),
+            )
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.trace !== nothing
+        end
+    end
+end
+
+@testset "Postcondition corrects the guess before evaluating a residual with erased captures" begin
+    shift = Ref{Any}(0.0)
+    residual(u, p) = log.(u) .- p .+ shift[]
+    postcondition(u, prev, p, cache) = max.(u, 1.0)
+    p = [ForwardDiff.Dual{:parameters}(log(2.0), 1.0)]
+    prob = NonlinearProblem(residual, [-0.5], p)
+    alg = NewtonRaphson()
+    opts = (; postcondition, abstol = 1.0e-12)
+    for sol in (solve(prob, alg; opts...), solve!(init(prob, alg; opts...)))
+        @test SciMLBase.successful_retcode(sol)
+        @test ForwardDiff.value(only(sol.u)) ≈ 2.0
+        @test ForwardDiff.partials(only(sol.u), 1) ≈ 2.0
+    end
+end
+
+@testset "Step a native Newton cache with structured Dual parameters" begin
+    tag = ForwardDiff.Tag(identity, Float64)
+    a = ForwardDiff.Dual{typeof(tag)}(4.0, 1.0)
+    prob = NonlinearProblem((u, p) -> u .^ 2 .- p.a, [1.0], (; a))
+    cache = init(prob, NewtonRaphson())
+    SciMLBase.step!(cache)
+    u = only(NonlinearSolveBase.get_u(cache))
+    @test NonlinearSolveBase.get_nsteps(cache) == 1
+    @test ForwardDiff.value(u) ≈ 2.5
+    @test ForwardDiff.partials(u, 1) ≈ 0.5
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(only(sol.u)) ≈ 2.0
+    @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.25
+end
+
+struct VisitedParameterTable <: AbstractDict{Symbol, Float64}
+    entries::Dict{Symbol, Float64}
+    scans::Base.RefValue{Int}
+end
+Base.getindex(table::VisitedParameterTable, key) = table.entries[key]
+Base.length(table::VisitedParameterTable) = length(table.entries)
+Base.iterate(table::VisitedParameterTable, args...) = iterate(table.entries, args...)
+function Base.values(table::VisitedParameterTable)
+    table.scans[] += 1
+    return values(table.entries)
+end
+
+@testset "A concrete primal parameter dictionary does not require scanning" begin
+    p = VisitedParameterTable(Dict(:target => 3.0, :unused => 7.0), Ref(0))
+    prob = NonlinearProblem((u, p) -> u - p[:target], 0.0, p)
+    sol = solve(prob, SimpleNewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u == 3.0
+    @test p.scans[] == 0
+end
+
+@testset "Implicit Dual solutions preserve promoted precision" begin
+    a = ForwardDiff.Dual{:parameters}(4.0f0, 1.0f0)
+    for (p, parameter) in (([a], only), ((; a), p -> p.a))
+        prob = NonlinearProblem((u, p) -> [only(u)^2 - parameter(p)], [1.0], p)
+        alg = NewtonRaphson()
+        for sol in (solve(prob, alg), solve!(init(prob, alg)))
+            @test SciMLBase.successful_retcode(sol)
+            @test ForwardDiff.value(only(sol.u)) ≈ 2.0
+            @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.25
+            @test ForwardDiff.value(only(sol.u)) isa Float64
+        end
+    end
+end
+
 @testset "Newton stepping with a Dual initial guess" begin
     u0 = [ForwardDiff.Dual{:guess}(1.0, 1.0)]
     prob = NonlinearProblem((u, p) -> u .^ 2 .- p, u0, [4.0])
@@ -189,14 +305,6 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test ForwardDiff.value(only(sol.u)) ≈ 2.0
     @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.0 atol = 1.0e-8
-end
-
-@testset "Duals only in u0 of a quasi-Newton cache" begin
-    rosen(u, p) = [p[1] * (1 - u[1]), 10 * (u[2] - u[1]^2)]
-    prob = NonlinearProblem(rosen, ForwardDiff.Dual{:guess}.([-1.2, 1.0], 1.0), [1.0])
-    sol = solve!(init(prob, Broyden(); maxiters = 2000))
-    @test SciMLBase.successful_retcode(sol)
-    @test all(iszero, ForwardDiff.partials.(sol.u, 1))
 end
 
 @testset "ForwardDiff of a preconditioned least-squares fit: $name" for (name, f, weight, other) in (

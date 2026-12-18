@@ -4,7 +4,7 @@ import ForwardDiff, SparseArrays
 
 @testset "ForwardDiff interception API" begin
     @static if VERSION >= v"1.11"
-        for name in (:forwarddiff_solve, :forwarddiff_init, :finalize_solution_u)
+        for name in (:forwarddiff_solve, :forwarddiff_init)
             @test Base.ispublic(NonlinearSolveBase.InternalAPI, name)
         end
     end

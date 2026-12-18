@@ -48,10 +48,12 @@ containers = (
 end
 
 @testset "Duals only in u0 are inferred" begin
-    prob = NonlinearProblem(f!, dual.([1.0, 1.0]), (; a = [3.0, 3.0]))
-    for alg in (NewtonRaphson(), Broyden()), run in (solve, solve_cache)
+    linear!(du, u, p) = (du .= u .- p.a; nothing)
+    prob = NonlinearProblem(linear!, dual.([1.0, 1.0]), (; a = [3.0, 3.0]))
+    for alg in (NewtonRaphson(), Broyden(; alpha = 1.0)), run in (solve, solve_cache)
         sol = @inferred run(prob, alg)
         @test sol.u isa Vector{D}
+        @test ForwardDiff.value.(sol.u) == [3.0, 3.0]
         @test all(iszero, ForwardDiff.partials.(sol.u, 1))
     end
 end

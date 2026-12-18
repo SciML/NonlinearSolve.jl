@@ -136,7 +136,12 @@ Aqua.test_deps_compat(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
     prob_dualu0 = NonlinearProblem(
         fn, [ForwardDiff.Dual{:jettest}(1.0, 1.0)], (; tunable = [3.0])
     )
-    prob_flatp = NonlinearProblem(fn, [1.0], [ForwardDiff.Dual{:jettest}(3.0, 1.0)])
+    jet_flat_f!(du, u, p) = (du .= u .^ 3 .+ u .- p)
+    prob_flatp = NonlinearProblem(jet_flat_f!, [0.5], [ForwardDiff.Dual{:jettest}(2.0, 1.0)])
+    sol = solve(prob_flatp, Broyden())
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(only(sol.u)) ≈ 1
+    @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.25
 
     # The hooks add no dispatch to a solve without Duals.
     for hook in (:forwarddiff_solve, :forwarddiff_init)

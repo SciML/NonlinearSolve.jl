@@ -219,7 +219,14 @@ function _holds_duals(::Type{T}, seen = Base.IdSet{Any}()) where {T}
     T in seen && return false
     push!(seen, T)
     isconcretetype(T) || return nothing
-    answers = map(S -> _holds_duals(S, seen), T <: AbstractArray ? (eltype(T),) : fieldtypes(T))
+    fields = if T <: AbstractArray
+        (eltype(T),)
+    elseif T <: AbstractDict
+        (valtype(T),)
+    else
+        fieldtypes(T)
+    end
+    answers = map(S -> _holds_duals(S, seen), fields)
     return true in filter(!isnothing, answers) ? true : nothing in answers ? nothing : false
 end
 
@@ -232,6 +239,8 @@ end
 # `promote_u0` searches only the tunable portion of a SciMLStructure, so the 1-tuple
 # makes it search all of `x`.
 _dual_zero(x) = _isbits_dual_free(x) ? false : SciMLBase.promote_u0(false, (x,), nothing)
+_dual_zero(x::AbstractDict) =
+    _typed_duals(x) === false ? false : invoke(_dual_zero, Tuple{Any}, x)
 
 # SciMLBase picks one of several Dual types. Adding the zeros nests differently tagged
 # Duals in tag order instead.
@@ -326,8 +335,8 @@ end
 _initial_guess(prob) = prob.u0
 _initial_guess(prob::IntervalNonlinearProblem) = prob.tspan
 
-# The root does not depend on the initial guess, so Duals there only set the Dual type of
-# the solution when `p` has none.
+# An interval's endpoints select the root. When only the bracket carries Duals,
+# its type determines the Dual type of the result.
 function _solution_dual(guess, p)
     d = _dual_zero(p)
     return d isa Dual ? d : _dual_zero(guess)
@@ -354,26 +363,32 @@ function _unwrap_f(prob)
     return @set prob.f.f = NonlinearSolveBase.get_raw_f(prob.f.f)
 end
 
-# Whether the residual at `u` and `p`, which do not have the Dual level of `d`, still has it
-# because the function captures such Duals. Evaluating the residual settles what its type
-# leaves open. The type comes first because an in-place residual only shows its Duals at run
-# time, which would leave the result of the solve uninferred.
-function _captures_duals(prob, u, p, d)
-    f = _unwrap_f(prob).f
-    captured = _typed_duals(f.f)
-    captured === nothing || return captured
-    SciMLBase.isinplace(prob) || return !_is_stripped(d, f(u, p))
-    prototype = f.resid_prototype === nothing ? u : f.resid_prototype
-    resid = fill!(Utils.safe_similar(prototype, typeof(d)), zero(d))
-    f(resid, u, p)
-    return !all(iszero ∘ ForwardDiff.partials, resid)
+# Inspect the stored captures before solver setup, without evaluating the residual.
+function _captures_duals(prob)
+    f = _unwrap_f(prob).f.f
+    detected = _typed_duals(f)
+    return detected === nothing ? _captured_duals(f, Base.IdSet{Any}()) : detected
+end
+
+function _captured_duals(x, seen)
+    detected = _typed_duals(x)
+    detected === nothing || return detected
+    x in seen && return false
+    push!(seen, x)
+    return _captured_dual_fields(x, seen)
+end
+
+_captured_dual_fields(x::Union{Type, Module}, seen) = false
+_captured_dual_fields(x::AbstractArray, seen) = any(v -> _captured_duals(v, seen), x)
+_captured_dual_fields(x::AbstractDict, seen) = any(v -> _captured_duals(v, seen), values(x))
+function _captured_dual_fields(x, seen)
+    return any(i -> isdefined(x, i) && _captured_duals(getfield(x, i), seen), 1:fieldcount(typeof(x)))
 end
 
 # Partials of the root `sol.u` with respect to the Duals in `p`, whose primal is `values_p`.
-function _root_partials(prob, sol, p, values_p)
+function _root_partials(prob, sol, p, values_p, u = sol.u)
     # ForwardDiff tags created here do not match the wrapper signatures.
     ad_prob = _unwrap_f(prob)
-    u = sol.u
     fn = ad_prob isa NonlinearLeastSquaresProblem ?
         NonlinearSolveBase.nlls_generate_vjp_function(ad_prob, sol, u) : ad_prob.f
     # A fresh tag orders after any tag that `fn` nests inside.
@@ -465,16 +480,16 @@ end
 
 function NonlinearSolveBase.nonlinearsolve_dual_solution(
         u::Number, partials,
-        ::Union{<:AbstractArray{<:Dual{T, V, P}}, Dual{T, V, P}}
-    ) where {T, V, P}
-    return Dual{T, V, P}(u, partials)
+        ::Union{<:AbstractArray{<:Dual{T}}, Dual{T}}
+    ) where {T}
+    return Dual{T}(u, partials)
 end
 
 function NonlinearSolveBase.nonlinearsolve_dual_solution(
         u::AbstractArray, partials,
-        ::Union{<:AbstractArray{<:Dual{T, V, P}}, Dual{T, V, P}}
-    ) where {T, V, P}
-    return map((uᵢ, pᵢ) -> Dual{T, V, P}(uᵢ, pᵢ), u, Utils.restructure(u, partials))
+        ::Union{<:AbstractArray{<:Dual{T}}, Dual{T}}
+    ) where {T}
+    return map(Dual{T}, u, Utils.restructure(u, partials))
 end
 
 for algType in GENERAL_SOLVER_TYPES
@@ -487,7 +502,7 @@ for algType in GENERAL_SOLVER_TYPES
         )
         dual_soln = NonlinearSolveBase.nonlinearsolve_dual_solution(sol.u, partials, prob.p)
         return SciMLBase.build_solution(
-            prob, alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original
+            prob, alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original, sol.trace
         )
     end
 end
@@ -500,9 +515,15 @@ function InternalAPI.reinit!(
     _is_stripped(p, values_p) || throw(
         ArgumentError("cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
     )
-    InternalAPI.reinit!(cache.cache; p = values_p, u0 = _strip_duals(u0), kwargs...)
     # A Dual-free `p` converts to the Dual container type with zero partials.
-    cache.p = p
+    dual_p = convert(typeof(cache.p), p)
+    if cache.native isa Val{true}
+        state = convert(typeof(NonlinearSolveBase.get_u(cache.cache)), u0)
+        InternalAPI.reinit!(cache.cache; p = dual_p, u0 = state, kwargs...)
+    else
+        InternalAPI.reinit!(cache.cache; p = values_p, u0 = _strip_duals(u0), kwargs...)
+    end
+    cache.p = dual_p
     cache.values_p = values_p
     return cache
 end
@@ -522,11 +543,12 @@ end
 function CommonSolve.solve!(cache::NonlinearSolveForwardDiffCache)
     sol = solve!(cache.cache)
     prob = cache.prob
-    partials = _has_duals(cache.p) ? _root_partials(prob, sol, cache.p, cache.values_p) :
-        _zero_partials(sol.u, cache.dual)
-    dual_soln = NonlinearSolveBase.nonlinearsolve_dual_solution(sol.u, partials, cache.dual)
+    u = cache.native isa Val{true} ? _strip_duals(sol.u) : sol.u
+    partials = _has_duals(cache.p) ? _root_partials(prob, sol, cache.p, cache.values_p, u) :
+        _zero_partials(u, cache.dual)
+    dual_soln = NonlinearSolveBase.nonlinearsolve_dual_solution(u, partials, cache.dual)
     return SciMLBase.build_solution(
-        prob, cache.alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original
+        prob, cache.alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original, sol.trace
     )
 end
 
@@ -537,18 +559,6 @@ const InterceptedProblem = Union{
     NonlinearProblem, ImmutableNonlinearProblem, NonlinearLeastSquaresProblem,
 }
 
-# A cache built from a Dual `u0` iterates in Dual arithmetic, but its converged root does
-# not depend on the guess.
-function InternalAPI.finalize_solution_u(
-        prob::InterceptedProblem, u::Union{Dual, AbstractArray{<:Dual}}, retcode
-    )
-    SciMLBase.successful_retcode(retcode) && !_has_duals(prob.p) || return u
-    d, values_u = _dual_zero(u), _strip_duals(u)
-    _captures_duals(prob, values_u, prob.p, d) && return u
-    values_u = InternalAPI.finalize_solution_u(prob, values_u, retcode)
-    return NonlinearSolveBase.nonlinearsolve_dual_solution(values_u, _zero_partials(u, d), d)
-end
-
 _initializealg(prob) = get(
     prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()
 )
@@ -557,7 +567,7 @@ function InternalAPI.forwarddiff_solve(
         prob::InterceptedProblem, args...; primal::F = solve, u0 = prob.u0, p = prob.p,
         initializealg = _initializealg(prob), kwargs...
     ) where {F}
-    d = _solution_dual(u0, p)
+    d = _dual_zero(p)
     probs = _split_duals(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     return _dual_solve(primal, probs..., d, args...; initializealg = SciMLBase.NoInit(), kwargs...)
@@ -567,11 +577,14 @@ function InternalAPI.forwarddiff_solve(
         prob::IntervalNonlinearProblem, args...; primal::F = solve, kwargs...
     ) where {F}
     d = _solution_dual(prob.tspan, prob.p)
-    d isa Dual || return nothing
+    d isa Dual && !_captures_duals(prob) || return nothing
     newprob = _primal_problem(prob)
     newprob === nothing && return nothing
     return _dual_solve(primal, prob, newprob, d, args...; kwargs...)
 end
+
+_native_parameter_tag(::Dual) = false
+_native_parameter_tag(::Dual{ForwardDiff.Tag{F, V}, V}) where {F, V <: AbstractFloat} = F isa Type
 
 # `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`. Duals only in
 # `u0` keep the native cache, whose iterates `step!` exposes.
@@ -583,13 +596,20 @@ function InternalAPI.forwarddiff_init(
     probs = _split_duals(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     dual_prob, newprob = probs
-    cache = _run_primal(
-        primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...
-    )
+    # Native stepping needs the parameter tag to participate in ForwardDiff's tag
+    # ordering when the iterative solver differentiates its residual with respect to u.
+    native = primal !== init && prob isa NonlinearProblem && p isa NamedTuple &&
+        _native_parameter_tag(d) &&
+        typeof(ForwardDiff.value(d)) === eltype(newprob.u0)
+    cache = if native
+        primal(dual_prob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
+    else
+        _run_primal(primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
+    end
     alg = length(args) > 0 ? args[1] : cache.alg
     ad_prob = NonlinearSolveBase.transform_conditioned_problem(newprob, kwargs)
     return NonlinearSolveForwardDiffCache(
-        cache, ad_prob, alg, dual_prob.p, newprob.p, nothing, d
+        cache, ad_prob, alg, dual_prob.p, newprob.p, nothing, d, Val(native)
     )
 end
 
@@ -605,11 +625,11 @@ function _split_duals(prob, u0, p, d, initializealg, kwargs)
         success || return nothing
         prob = _without_initialization(prob)
     end
+    conditioned_prob = NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
+    _captures_duals(conditioned_prob) && return nothing
     newprob = _primal_problem(prob)
     newprob === nothing && return nothing
-    prob = NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
-    _captures_duals(prob, newprob.u0, newprob.p, d) && return nothing
-    return prob, newprob
+    return conditioned_prob, newprob
 end
 
 # `remake` would restore the data from the original problem.
@@ -629,7 +649,7 @@ function _dual_solve(primal::F, prob, newprob, d, args...; kwargs...) where {F}
     alg = length(args) > 0 ? args[1] : sol.alg
     # Bracketing endpoints approximate the root, so they share its partials.
     return SciMLBase.build_solution(
-        prob, alg, to_dual(sol.u), sol.resid; sol.retcode, sol.stats, sol.original,
+        prob, alg, to_dual(sol.u), sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
         left = to_dual(sol.left), right = to_dual(sol.right)
     )
 end
