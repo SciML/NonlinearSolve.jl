@@ -1,5 +1,5 @@
 using NonlinearSolve, NonlinearSolveBase, SciMLBase, SciMLStructures
-using ForwardDiff, LinearAlgebra, StaticArrays
+using ForwardDiff, LinearAlgebra, PolyesterForwardDiff, StaticArrays
 using Test
 
 # Compute structured parameter sensitivities implicitly. In quasi-Newton iteration,

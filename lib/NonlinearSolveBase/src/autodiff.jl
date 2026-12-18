@@ -189,7 +189,9 @@ function additional_incompatible_backend_check(
         prob::AbstractNonlinearProblem, ::ADTypes.AutoPolyesterForwardDiff
     )
     prob.u0 isa SArray && return true # promotes to a mutable array
-    return false
+    # Polyester seeds the Jacobian with untagged Duals, which cannot combine with
+    # the caller's ForwardDiff tag when the solver is already propagating Duals.
+    return SciMLBase.isdualtype(eltype(prob.u0))
 end
 
 is_finite_differences_backend(ad::AbstractADType) = false
