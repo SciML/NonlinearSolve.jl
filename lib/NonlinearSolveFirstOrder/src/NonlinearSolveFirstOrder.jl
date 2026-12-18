@@ -73,6 +73,9 @@ include("pseudo_transient.jl")
 include("poly_algs.jl")
 include("multistart.jl")
 include("forward_diff.jl")
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
+    include("alg_specs.jl")
+end
 
 @setup_workload begin
     nonlinear_functions = (
