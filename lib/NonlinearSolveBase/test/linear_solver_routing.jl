@@ -87,6 +87,25 @@ function SciMLBase.solve!(cache::LinearSolve.LinearCache, alg::PresetLinearRetco
     return SciMLBase.build_linear_solution(alg, cache.u, nothing, nothing; alg.retcode)
 end
 
+@testset "Route linear solver return codes" begin
+    A = ones(2, 2)
+    b = [1.0, 2.0]
+    cases = ((ReturnCode.Success, true), (ReturnCode.Failure, false))
+    @static if isdefined(ReturnCode, :Singular)
+        cases = (cases..., (ReturnCode.Singular, false))
+    end
+
+    for (code, expected_success) in cases
+        cache = NonlinearSolveBase.construct_linear_solver(
+            nothing, PresetLinearRetcode(code), copy(A), copy(b), zeros(2), nothing;
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        result = cache(; A, b)
+        @test result.success === expected_success
+        @test result.retcode === code
+    end
+end
+
 struct ConstantDescentDamping <: NonlinearSolveBase.AbstractDampingFunction end
 struct ConstantDescentDampingCache <: NonlinearSolveBase.AbstractDampingFunctionCache
     damping::Float64
