@@ -44,6 +44,7 @@ makedocs(;
     clean = true,
     doctest = true,
     linkcheck = true,
+    linkcheck_timeout = 30,
     linkcheck_ignore = [
         "https://twitter.com/ChrisRackauckas/status/1544743542094020615",
         "https://link.springer.com/article/10.1007/s40096-020-00339-4",
