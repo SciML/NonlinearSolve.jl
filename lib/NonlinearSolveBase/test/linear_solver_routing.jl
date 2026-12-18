@@ -60,6 +60,25 @@ res = lc_fact(; A = 2 .* A_fact, b, linu = u, reuse_A_if_factorization = false)
 @test res.u ≈ (2 .* A_fact) \ b
 @test stats_reuse.nfactors == 2
 
+# The linear solver's retcode is carried by LinearSolveResult and DescentResult
+A_sing = [1.0 1.0; 1.0 1.0]
+lc_sing = NonlinearSolveBase.construct_linear_solver(
+    nothing, LUFactorization(), copy(A_sing), copy(b[1:2]), copy(u[1:2]), nothing;
+    stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+)
+res_sing = lc_sing(; A = A_sing, b = b[1:2], linu = u[1:2], reuse_A_if_factorization = false)
+@test !res_sing.success
+@test res_sing.retcode === solve(LinearProblem(A_sing, b[1:2]), LUFactorization()).retcode
+@test res.retcode === ReturnCode.Success
+
+dr_pos = NonlinearSolveBase.DescentResult(zeros(2), missing, false, false, (;))
+@test dr_pos.linsolve_retcode === ReturnCode.Failure
+dr_kw = NonlinearSolveBase.DescentResult(;
+    δu = zeros(2), success = false, linsolve_success = false,
+    linsolve_retcode = ReturnCode.Infeasible
+)
+@test dr_kw.linsolve_retcode === ReturnCode.Infeasible
+
 struct PresetLinearRetcode <: LinearSolve.SciMLLinearSolveAlgorithm
     retcode::ReturnCode.T
 end
@@ -68,19 +87,72 @@ function SciMLBase.solve!(cache::LinearSolve.LinearCache, alg::PresetLinearRetco
     return SciMLBase.build_linear_solution(alg, cache.u, nothing, nothing; alg.retcode)
 end
 
-@static if isdefined(ReturnCode, :Singular)
-    @testset "A singular linear solve fails" begin
-        A = ones(2, 2)
-        b = [1.0, 2.0]
-        for (code, expected_success) in (
-                (ReturnCode.Success, true), (ReturnCode.Failure, false),
-                (ReturnCode.Singular, false),
+@testset "Route linear solver return codes" begin
+    A = ones(2, 2)
+    b = [1.0, 2.0]
+    cases = ((ReturnCode.Success, true), (ReturnCode.Failure, false))
+    @static if isdefined(ReturnCode, :Singular)
+        cases = (cases..., (ReturnCode.Singular, false))
+    end
+
+    for (code, expected_success) in cases
+        cache = NonlinearSolveBase.construct_linear_solver(
+            nothing, PresetLinearRetcode(code), copy(A), copy(b), zeros(2), nothing;
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        result = cache(; A, b)
+        @test result.success === expected_success
+        @test result.retcode === code
+    end
+end
+
+struct ConstantDescentDamping <: NonlinearSolveBase.AbstractDampingFunction end
+struct ConstantDescentDampingCache <: NonlinearSolveBase.AbstractDampingFunctionCache
+    damping::Float64
+end
+NonlinearSolveBase.requires_normal_form_jacobian(::ConstantDescentDamping) = false
+NonlinearSolveBase.requires_normal_form_rhs(::ConstantDescentDamping) = false
+function NonlinearSolveBase.InternalAPI.init(
+        ::NonlinearProblem, ::ConstantDescentDamping, damping, J, fu, u, ::Val;
+        kwargs...
+    )
+    return ConstantDescentDampingCache(damping)
+end
+(cache::ConstantDescentDampingCache)(::Nothing) = cache.damping
+function NonlinearSolveBase.InternalAPI.solve!(cache::ConstantDescentDampingCache, J, fu, ::Val)
+    return cache.damping
+end
+
+@testset "Descent results preserve unsuccessful linear return codes" begin
+    prob = NonlinearProblem((u, p) -> u, [1.0, 2.0])
+    J = [2.0 0.0; 0.0 3.0]
+    solver_failures = (ReturnCode.Failure, ReturnCode.Infeasible, ReturnCode.APosterioriSafetyFailure)
+    @static if isdefined(ReturnCode, :Singular)
+        solver_failures = (solver_failures..., ReturnCode.Singular)
+    end
+
+    for code in solver_failures
+        linsolve = PresetLinearRetcode(code)
+        for (alg, pre_inverted) in (
+                (NonlinearSolveBase.NewtonDescent(; linsolve), Val(false)),
+                (NonlinearSolveBase.SteepestDescent(; linsolve), Val(true)),
+                (
+                    NonlinearSolveBase.DampedNewtonDescent(;
+                        linsolve, initial_damping = 1.0, damping_fn = ConstantDescentDamping()
+                    ), Val(false),
+                ),
             )
-            cache = NonlinearSolveBase.construct_linear_solver(
-                nothing, PresetLinearRetcode(code), copy(A), copy(b), zeros(2), nothing;
-                stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+            jacobian = copy(J)
+            u = copy(prob.u0)
+            fu = copy(u)
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+            cache = NonlinearSolveBase.InternalAPI.init(
+                prob, alg, jacobian, fu, u; stats, pre_inverted, abstol = 1.0e-8, reltol = 1.0e-8
             )
-            @test cache(; A, b).success === expected_success
+            result = NonlinearSolveBase.InternalAPI.solve!(cache, jacobian, fu, u)
+            @test !result.success
+            @test !result.linsolve_success
+            @test result.linsolve_retcode === code
         end
     end
 end

@@ -10,3 +10,4 @@
 @safetestset "Adaptive Jacobian reuse" include("misc_tests__item9.jl")
 @safetestset "Bounded trust region" include("misc_tests__item10.jl")
 @safetestset "First step reuses the Jacobian from init" include("misc_tests__item12.jl")
+@safetestset "Singular retcode propagation" include("misc_tests__item13.jl")
