@@ -148,6 +148,16 @@ function solve_up(
         args...; originator = SciMLBase.ChainRulesOriginator(),
         kwargs...
     )
+    dual_sol = InternalAPI.forwarddiff_solve(
+        prob, args...; primal = solve_concrete, sensealg, u0, p, kwargs...
+    )
+    dual_sol === nothing || return dual_sol
+    return solve_concrete(prob, args...; u0, p, kwargs...)
+end
+
+# The ForwardDiff hook calls this for the primal problem. Keeping it apart from `solve_up`
+# means a Dual solve has no method on the stack twice, which inference would widen.
+function solve_concrete(prob, args...; u0 = prob.u0, p = prob.p, kwargs...)
     alg = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     return if isnothing(alg) || !(alg isa AbstractNonlinearSolveAlgorithm) # Default algorithm handling
         _prob = get_concrete_problem(prob; u0, p, kwargs...)
@@ -193,7 +203,7 @@ function solve_call(
     if isdefined(_prob, :u0)
         if _prob.u0 isa Array
             if !isconcretetype(RecursiveArrayTools.recursive_unitless_eltype(_prob.u0))
-                throw(NonConcreteEltypeError(RecursiveArrayTools.recursive_unitless_eltype(_prob.u0)))
+                throw(SciMLBase.NonConcreteEltypeError(RecursiveArrayTools.recursive_unitless_eltype(_prob.u0)))
             end
 
             if !(eltype(_prob.u0) <: Number) && !(eltype(_prob.u0) <: Enum)
@@ -276,6 +286,14 @@ function init_up(
         prob::AbstractNonlinearProblem,
         sensealg, u0, p, args...; kwargs...
     )
+    dual_cache = InternalAPI.forwarddiff_init(
+        prob, args...; primal = init_concrete, sensealg, u0, p, kwargs...
+    )
+    dual_cache === nothing || return dual_cache
+    return init_concrete(prob, args...; u0, p, kwargs...)
+end
+
+function init_concrete(prob, args...; u0 = prob.u0, p = prob.p, kwargs...)
     alg = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     return if isnothing(alg) || !(alg isa AbstractNonlinearAlgorithm) # Default algorithm handling
         _prob = get_concrete_problem(prob; u0, p, kwargs...)
@@ -848,7 +866,7 @@ NonlinearSolve.step!(cache)
 function CommonSolve.step!(cache::AbstractNonlinearSolveCache, args...; kwargs...)
     not_terminated(cache) || return
 
-    has_time_limit(cache) && (time_start = time())
+    time_start = has_time_limit(cache) ? time() : 0.0
 
     res = @static_timeit cache.timer "solve" begin
         InternalAPI.step!(cache, args...; kwargs...)

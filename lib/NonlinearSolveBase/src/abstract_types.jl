@@ -22,7 +22,10 @@ problem and solution objects.
 """
 module InternalAPI
 
+    using Compat: @compat
     using SciMLBase: NLStats
+
+    @compat(public, (forwarddiff_solve, forwarddiff_init))
 
     function init end
     function solve! end
@@ -47,6 +50,38 @@ module InternalAPI
         stats.njacs = 0
         return stats.nsolve = 0
     end
+
+    """
+        forwarddiff_solve(prob, args...; kwargs...) -> Union{NonlinearSolution, Nothing}
+
+    Hook that `solve` calls with the problem and any `u0`/`p` overrides before concretizing
+    it. AD extensions specialize it for problems carrying their number type (e.g.
+    `ForwardDiff.Dual`) in `p` or in an interval problem's `tspan`, solve the primal problem
+    and return a solution with implicitly differentiated sensitivities. `nothing` selects
+    the standard solve path.
+
+    `primal` is the function that solves the problem once no Duals are left in it.
+
+    The ForwardDiff extension strips Duals from numbers, arrays, tuples, named tuples,
+    dictionaries and `SciMLStructures` portions. A problem with a Dual anywhere else, such
+    as a field of a user-defined struct, takes the standard path. This path also preserves
+    differentiation through the solver when only `u0` carries Duals or when the residual
+    captures Duals. Capture detection inspects the callable's stored fields without
+    evaluating it. Bounds are treated as fixed when computing implicit sensitivities.
+    """
+    forwarddiff_solve(args...; kwargs...) = nothing
+
+    """
+        forwarddiff_init(prob, args...; kwargs...) -> Union{AbstractNonlinearSolveCache, Nothing}
+
+    `init`-path counterpart of [`forwarddiff_solve`](@ref). Extensions return a cache for
+    `solve!` (e.g. `NonlinearSolveForwardDiffCache`), or `nothing` to fall through to standard
+    dispatch. With ForwardDiff Duals only in `u0`, standard dispatch preserves Dual-valued
+    iterates for `step!`. For nonlinear problems with named-tuple parameters carrying a
+    single ordered ForwardDiff tag and the state's precision, the wrapper also preserves
+    native Dual-valued steps while computing implicit sensitivities in `solve!`.
+    """
+    forwarddiff_init(args...; kwargs...) = nothing
 
 end
 

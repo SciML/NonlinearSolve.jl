@@ -1,4 +1,5 @@
 using SciMLTesting, NonlinearSolve, SimpleNonlinearSolve, SciMLBase, Aqua, Test
+import ForwardDiff, JET, NonlinearSolveBase
 # Load the wrapper packages so NonlinearSolve's solver extensions are present for
 # ExplicitImports to analyze. An extension module only exists once every one of its
 # triggers is loaded, and ExplicitImports skips extensions that do not exist, so a
@@ -89,11 +90,12 @@ run_qa(
         # extensions. AbstractSteadyStateProblem / __init / __solve dropped: now public in
         # SciMLBase.
         #   NonlinearSolveBase(.Utils): Utils, evaluate_f, nodual_value,
-        #     safe_vec
+        #     safe_vec, NonlinearSolveForwardDiffCache
         #   ForwardDiff: partials;  LeastSquaresOptim: Cholesky, LSMR, QR
         all_qualified_accesses_are_public = (;
             ignore = (
                 :Utils, :evaluate_f, :nodual_value, :safe_vec,
+                :NonlinearSolveForwardDiffCache,
                 :partials, :Cholesky, :LSMR, :QR,
             ),
         ),
@@ -119,3 +121,55 @@ run_qa(
 # carries the SciMLJacobianOperators weak-dep ignore.
 Aqua.test_stale_deps(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
 Aqua.test_deps_compat(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
+
+@testset "JET type stability" begin
+    FDExt = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    # Count only findings in frames owned by this repository; SciMLBase, ForwardDiff
+    # and Base internals carry pre-existing possible-error reports that are not ours.
+    targetmods = (NonlinearSolveBase, FDExt)
+    jet_f!(du, u, p) = (du .= u .^ 3 .+ u .- p.tunable)
+    fn = NonlinearFunction(jet_f!)
+    prob = NonlinearProblem(fn, [1.0], (; tunable = [3.0]))
+    prob_dualp = NonlinearProblem(
+        fn, [1.0], (; tunable = [ForwardDiff.Dual{:jettest}(3.0, 1.0)])
+    )
+    prob_dualu0 = NonlinearProblem(
+        fn, [ForwardDiff.Dual{:jettest}(1.0, 1.0)], (; tunable = [3.0])
+    )
+    jet_flat_f!(du, u, p) = (du .= u .^ 3 .+ u .- p)
+    prob_flatp = NonlinearProblem(jet_flat_f!, [0.5], [ForwardDiff.Dual{:jettest}(2.0, 1.0)])
+    sol = solve(prob_flatp, Broyden())
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(only(sol.u)) ≈ 1
+    @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.25
+
+    # The hooks add no dispatch to a solve without Duals.
+    for hook in (:forwarddiff_solve, :forwarddiff_init)
+        JET.test_opt(
+            getfield(NonlinearSolveBase.InternalAPI, hook), Tuple{typeof(prob), typeof(Broyden())}
+        )
+    end
+
+    reinit_cache(prob, alg) = SciMLBase.reinit!(init(prob, alg), [1.0]; p = (; tunable = [4.0]))
+    solve_cache(prob, alg) = solve!(init(prob, alg))
+    for (run, dual_prob) in (
+            (solve, prob_dualp), (solve, prob_dualu0), (solve, prob_flatp),
+            (init, prob_dualp), (solve_cache, prob_dualp), (reinit_cache, prob_dualp),
+        )
+        JET.test_call(
+            run, Tuple{typeof(dual_prob), typeof(Broyden())}; target_modules = targetmods
+        )
+    end
+
+    # Dual solves add no dynamic dispatch of their own.
+    for prob in (prob_dualp, prob_dualu0, prob_flatp), run in (solve, init)
+        JET.test_opt(run, Tuple{typeof(prob), typeof(Broyden())}; target_modules = targetmods)
+    end
+    jet_f(u, p) = u^3 + u - p.a
+    prob_scalar = NonlinearProblem{false}(jet_f, 1.0, (; a = ForwardDiff.Dual{:jettest}(3.0, 1.0)))
+    JET.test_opt(solve, Tuple{typeof(prob_scalar), typeof(SimpleNewtonRaphson())})
+
+    for prob in (prob_dualp, prob_dualu0)
+        @test all(isconcretetype, fieldtypes(typeof(init(prob, Broyden()))))
+    end
+end

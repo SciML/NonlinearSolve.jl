@@ -189,7 +189,9 @@ function additional_incompatible_backend_check(
         prob::AbstractNonlinearProblem, ::ADTypes.AutoPolyesterForwardDiff
     )
     prob.u0 isa SArray && return true # promotes to a mutable array
-    return false
+    # Polyester seeds the Jacobian with untagged Duals, which cannot combine with
+    # the caller's ForwardDiff tag when the solver is already propagating Duals.
+    return SciMLBase.isdualtype(eltype(prob.u0))
 end
 
 is_finite_differences_backend(ad::AbstractADType) = false
@@ -327,6 +329,7 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
 end
 
 implicit_sensitivity_solve(A::Number, B) = A \ B
+implicit_sensitivity_solve(A::StaticArray, B::StaticArray) = A \ B
 
 function implicit_sensitivity_solve(A, B)
     Utils.is_extension_loaded(Val(:LinearSolve)) || return A \ B

@@ -2,38 +2,13 @@ module BracketingNonlinearSolveForwardDiffExt
 
 using CommonSolve: CommonSolve
 using ForwardDiff: ForwardDiff, Dual, Partials
-using NonlinearSolveBase: nonlinearsolve_forwarddiff_solve, nonlinearsolve_dual_solution
+using NonlinearSolveBase: InternalAPI
 using SciMLBase: SciMLBase, IntervalNonlinearProblem, IntervalNonlinearFunction
 
 using BracketingNonlinearSolve: Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB
 
-const DualIntervalNonlinearProblem{
-    T,
-    V,
-    P,
-} = IntervalNonlinearProblem{
-    uType, iip, <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
-} where {uType, iip}
-
-for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
-    @eval function CommonSolve.solve(
-            prob::DualIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
-            kwargs...
-        ) where {T, V, P}
-        sol, partials = nonlinearsolve_forwarddiff_solve(prob, alg, args...; kwargs...)
-        dual_soln = nonlinearsolve_dual_solution(sol.u, partials, prob.p)
-        return SciMLBase.build_solution(
-            prob, alg, dual_soln, sol.resid;
-            sol.retcode, sol.stats, sol.original,
-            left = Dual{T, V, P}(sol.left, partials),
-            right = Dual{T, V, P}(sol.right, partials)
-        )
-    end
-end
-
-# Handle the case where Duals are in both tspan AND p. This disambiguates the two
-# methods below when both type aliases match. We forward to the p-Dual path since
-# nonlinearsolve_forwarddiff_solve handles stripping Duals from both p and tspan.
+# Duals in both `tspan` and `p`. Without this method the `tspan` one below would apply, and
+# its secant slope is less accurate than the derivative the hook uses.
 const DualBothIntervalNonlinearProblem{
     T,
     V,
@@ -45,17 +20,9 @@ const DualBothIntervalNonlinearProblem{
 
 for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
     @eval function CommonSolve.solve(
-            prob::DualBothIntervalNonlinearProblem{T, V, P}, alg::$(algT), args...;
-            kwargs...
-        ) where {T, V, P}
-        sol, partials = nonlinearsolve_forwarddiff_solve(prob, alg, args...; kwargs...)
-        dual_soln = nonlinearsolve_dual_solution(sol.u, partials, prob.p)
-        return SciMLBase.build_solution(
-            prob, alg, dual_soln, sol.resid;
-            sol.retcode, sol.stats, sol.original,
-            left = Dual{T, V, P}(sol.left, partials),
-            right = Dual{T, V, P}(sol.right, partials)
+            prob::DualBothIntervalNonlinearProblem, alg::$(algT), args...; kwargs...
         )
+        return InternalAPI.forwarddiff_solve(prob, alg, args...; kwargs...)
     end
 end
 
@@ -91,9 +58,11 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB)
         # Strip Duals from tspan and f returns for the solver
         tspan = (ForwardDiff.value(prob.tspan[1]), ForwardDiff.value(prob.tspan[2]))
         f_orig = prob.f
-        f_stripped(t, p) = ForwardDiff.value(f_orig(t, p))
+        # `p` may hold Duals, so it is captured: passed as a parameter, it would make the
+        # inner solve differentiate the root a second time.
+        f_stripped(t, _) = ForwardDiff.value(f_orig(t, prob.p))
         newprob = IntervalNonlinearProblem{false}(
-            IntervalNonlinearFunction{false}(f_stripped), tspan, prob.p; prob.kwargs...
+            IntervalNonlinearFunction{false}(f_stripped), tspan; prob.kwargs...
         )
         sol = CommonSolve.solve(newprob, alg, args...; kwargs...)
 
