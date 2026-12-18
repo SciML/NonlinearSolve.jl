@@ -17,7 +17,8 @@ Construct a `DescentResult` object.
   - `extras`: A named tuple containing intermediates computed during the solve.
     For example, [`GeodesicAcceleration`](@ref) returns `NamedTuple{(:v, :a)}` containing
     the "velocity" and "acceleration" terms.
-  - `linsolve_retcode`: Return code from the internal linear solve (e.g., `ReturnCode.Singular`).
+  - `linsolve_retcode`: Return code of an unsuccessful linear solve, when available. Defaults
+    to `ReturnCode.Failure` if the linear solve failed and `ReturnCode.Success` otherwise.
 """
 @concrete struct DescentResult
     δu

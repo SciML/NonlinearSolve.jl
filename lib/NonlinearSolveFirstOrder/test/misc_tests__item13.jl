@@ -51,3 +51,16 @@ const LINEAR_FAILURES = filter(
     @test solve(prob, NewtonRaphson(; linsolve)).retcode === expected_retcode(code)
     @test solve(prob_bounded, Dogbox(; linsolve)).retcode === expected_retcode(code)
 end
+
+@testset "Newton can use a partial SimpleGMRES direction" begin
+    f(u, p) = [u[1] - 1, u[1] * u[2] - 1]
+    jac(u, p) = [1.0 0.0; u[2] u[1]]
+    problem = NonlinearProblem(NonlinearFunction(f; jac), [0.0, 0.0])
+    for concrete_jac in (true, false)
+        alg = NewtonRaphson(; linsolve = SimpleGMRES(), concrete_jac)
+        sol = solve(problem, alg; abstol = 1.0e-10, reltol = 1.0e-10, maxiters = 20)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ [1.0, 1.0]
+        @test maximum(abs, sol.resid) < 1.0e-10
+    end
+end
