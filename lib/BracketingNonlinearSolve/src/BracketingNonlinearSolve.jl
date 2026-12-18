@@ -41,7 +41,9 @@ include("itp.jl")
 include("muller.jl")
 include("ridder.jl")
 include("modAB.jl")
-include("alg_specs.jl")
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
+    include("alg_specs.jl")
+end
 
 # A verbosity preset becomes a `NonlinearVerbosity`; any other `verbose` passes through unchanged.
 nonlinear_verbosity(verbose::NonlinearVerbosity) = verbose

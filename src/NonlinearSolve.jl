@@ -45,7 +45,9 @@ include("extension_algs.jl")
 include("default.jl")
 
 include("forward_diff.jl")
-include("alg_specs.jl")
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
+    include("alg_specs.jl")
+end
 
 @setup_workload begin
     nonlinear_functions = (
