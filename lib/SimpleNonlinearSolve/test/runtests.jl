@@ -16,6 +16,7 @@ run_tests(;
         include("core/forward_diff_tests.jl")
         include("core/least_squares_tests.jl")
         include("core/homotopy_sweep_tests.jl")
+        @safetestset "Stepping Simple algorithms" include("core/iterator_interface_tests.jl")
         include("core/matrix_resizing_tests.jl")
         return include("core/rootfind_tests.jl")
     end,
