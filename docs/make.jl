@@ -63,6 +63,17 @@ build_docs() = makedocs(;
     pages
 )
 
-withenv(build_docs, "CURL_HOME" => @__DIR__)
+# Resolve curl before placing the documentation wrapper on PATH. The wrapper
+# supplies retries while curl still loads its usual proxy and trust settings.
+system_curl = Sys.which("curl")
+if Sys.iswindows() || isnothing(system_curl)
+    build_docs()
+else
+    docs_bin = joinpath(@__DIR__, "bin")
+    withenv(
+        build_docs, "PATH" => "$(docs_bin):$(ENV["PATH"])",
+        "NONLINEARSOLVE_DOCS_CURL" => system_curl,
+    )
+end
 
 deploydocs(repo = "github.com/SciML/NonlinearSolve.jl.git"; push_preview = true)

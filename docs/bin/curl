@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$NONLINEARSOLVE_DOCS_CURL" --retry 2 "$@"
