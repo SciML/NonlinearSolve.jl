@@ -84,8 +84,10 @@ Keyword arguments:
     discovers the winning subalgorithm, each warm-started corrector resumes from it
     instead of re-running the ladder from its start, escalating only when it fails. The
     λ-fixed anchor and landing solves always run the full ladder.
-  - `initial_step_factor`: the initial arclength step `Δs` as a fraction of the `λspan`
-    width. Must be in `(0, 1]`.
+  - `initial_step_factor`: the nominal initial arclength step `Δs` as a fraction of the
+    `λspan` width. Must be in `(0, 1]`. When `adaptive`, the very first step is taken at
+    `1/10` of it (kept within `[min_ds, max_step_factor⋅width]`) and grows from there,
+    so a long first step cannot jump onto another branch.
   - `adaptive`: when `true` (default), a corrector failure halves `Δs` and retries from
     the last accepted point (down to a floor of `min_ds`), and `expand_threshold`
     consecutive successes grow `Δs` by `expand_factor` up to `max_step_factor` of the
@@ -109,7 +111,9 @@ Keyword arguments:
   - `predictor`: how the initial guess for each corrector is extrapolated along the path.
     `:secant` (default) uses the secant through the last two accepted points, bootstrapped
     from a pure-``λ`` step — derivative-free, but the bootstrap step cannot round a fold
-    located within the very first step, and it is not curvature-checked. `:tangent`
+    located within the very first step and is not curvature-checked; instead (when
+    `adaptive`) it is short, and it is re-checked as two half-steps and rejected and
+    bisected if they disagree (the full step jumped to another branch). `:tangent`
     instead computes the true path tangent at the current point as the (oriented) null
     vector of the augmented Jacobian ``[∂H/∂u | ∂H/∂λ]``, which stays well-defined at a
     fold (where the tangent is vertical in ``λ``). It is obtained from the bordered
@@ -714,6 +718,12 @@ function CommonSolve.solve(
     min_ds = alg.min_ds === nothing ? sqrt(eps(λT)) : λT(alg.min_ds)
     max_ds = λT(alg.max_step_factor) * abs(span)
     ds = min(λT(alg.initial_step_factor) * abs(span), max_ds)
+    # Cautious first step (#1396): a long bootstrap step can land on another branch.
+    # Only when adaptive (a fixed-step solve keeps its configured step), and kept
+    # within [min_ds, max_ds]; adaptive growth recovers the nominal step quickly.
+    if alg.adaptive
+        ds = clamp(ds / 10, min_ds, max_ds)
+    end
     sλ = λT(sign(span))
     cos_reject = Tx(cos(alg.max_angle))         # turn beyond max_angle ⇒ reject + shrink
     cos_grow = Tx(cos(alg.max_angle / 3))       # turn below max_angle/3 ⇒ allow growth
@@ -802,6 +812,10 @@ function CommonSolve.solve(
     # λ-fixed landing solve.
     ubuf = Vector{Tx}(undef, n)
     uland = Vector{Tx}(undef, n)
+    # Scratch for the first-step consistency check: the full-step result and the
+    # accepted point, saved while the two half-steps run through the shared cache.
+    xfull = Vector{Tx}(undef, n + 1)
+    xsave = Vector{Tx}(undef, n + 1)
 
     for _ in 1:(alg.maxsteps)
         # Predictor direction τ (θ-metric unit, length n+1).
@@ -853,6 +867,41 @@ function CommonSolve.solve(
                 ds = ds / 2
                 streak = 0
                 continue
+            end
+            # First-step consistency check (#1396): with no history yet, nothing above
+            # vets the secant's pure-λ bootstrap, and even a tangent step can reach a
+            # nearby branch within the angle bound. Redo the step as two half-steps along
+            # the same τ. Both land on the same hyperplane ⟨τ, x - xcur⟩_θ = ds, so on the
+            # branch through u0 they reach the same point; if they disagree, the full
+            # step jumped, so reject it and bisect. Derivative-free (corrector solves
+            # only), and it accepts a steep but connected branch immediately.
+            if false !have_prev && alg.adaptive && ds / 2 >= min_ds
+                copyto!(xfull, xnew)       # the cache reuses its buffers below
+                half_ok = false
+                aug.ds = Tx(ds / 2)
+                @. xpred = xcur + (ds / 2) * τ
+                reinit_retaining!(corr_cache, xpred)
+                hsol = _solve_without_solution!(corr_cache)
+                if _solve_result_successful(hsol)
+                    copyto!(xsave, xcur)
+                    copyto!(xcur, _solve_result_u(hsol))   # second half from the midpoint
+                    @. xpred = xcur + (ds / 2) * τ
+                    reinit_retaining!(corr_cache, xpred)
+                    hsol = _solve_without_solution!(corr_cache)
+                    if _solve_result_successful(hsol)
+                        xhalf = _solve_result_u(hsol)
+                        @. tscratch = xhalf - xfull
+                        half_ok = _theta_norm(tscratch, wu, wλ, n) <= ds / 10
+                    end
+                    copyto!(xcur, xsave)
+                end
+                aug.ds = Tx(ds)
+                if !half_ok
+                    ds = ds / 2
+                    streak = 0
+                    continue
+                end
+                xnew = xfull
             end
 
             λnew = xnew[n + 1]
