@@ -322,6 +322,10 @@ block solutions (after `step!` or a previous `solve!`), that `rrule` call throws
 an `ArgumentError`; call `reinit!(cache)` first. Vector-backed caches require an
 AD backend or rule that handles array mutation.
 
+Enzyme reverse mode can reuse solutions recorded by `solve!` on the same tape
+and can call `solve!` on a constant progressed cache. Resuming an active cache
+with both recorded solutions and unfinished blocks raises an `ArgumentError`.
+
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
 block-sequential structure and the same limitation).
@@ -375,30 +379,41 @@ function _scc_step!(
     return cache
 end
 
-CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve!(cache, cache.prob)
-
-function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
-    probs = prob.probs
+function CommonSolve.solve!(cache::SCCNonlinearCache)
     if cache.idx == 1 && isempty(cache.sols)
-        # No stepping has happened yet: build the per-block solutions with the same
-        # driver `solve(prob, alg)` uses (the `@generated` Cartesian unrolling for a
-        # `Tuple` of blocks, in particular, is more specialized than looping `step!`),
-        # so performance and results are identical to a direct `solve`. Retained on
-        # the cache so a *second* `solve!` (or a completion no-op `step!` followed by
-        # `solve!`) recombines the real solutions instead of an empty history.
-        sols = if probs isa Tuple
-            iteratively_build_sols(cache.alg, probs, Tuple(prob.explicitfuns!), Val(length(probs)); cache.kwargs...)
-        else
-            iteratively_build_sols(cache.alg, probs, prob.explicitfuns!; cache.kwargs...)
-        end
-        cache.sols = sols
-        cache.idx = length(probs) + 1
-        return __scc_combine_sols(prob, cache.alg, sols)
+        return _scc_solve!(cache, cache.prob)
     end
+    prob = cache.prob
+    probs = prob.probs
+    cache.idx <= length(probs) && _check_scc_resume_ad(cache)
     while cache.idx <= length(probs)
         _scc_step!(cache, prob)
     end
     return __scc_combine_sols(prob, cache.alg, cache.sols)
+end
+
+Base.@noinline function _check_scc_resume_ad(::SCCNonlinearCache)
+    # Keep the no-op call visible until Enzyme applies the rule.
+    Base.inferencebarrier(Returns(nothing))()
+    return nothing
+end
+
+function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
+    probs = prob.probs
+    # No stepping has happened yet: build the per-block solutions with the same
+    # driver `solve(prob, alg)` uses (the `@generated` Cartesian unrolling for a
+    # `Tuple` of blocks, in particular, is more specialized than looping `step!`),
+    # so performance and results are identical to a direct `solve`. Retained on
+    # the cache so a *second* `solve!` (or a completion no-op `step!` followed by
+    # `solve!`) recombines the real solutions instead of an empty history.
+    sols = if probs isa Tuple
+        iteratively_build_sols(cache.alg, probs, Tuple(prob.explicitfuns!), Val(length(probs)); cache.kwargs...)
+    else
+        iteratively_build_sols(cache.alg, probs, prob.explicitfuns!; cache.kwargs...)
+    end
+    cache.sols = sols
+    cache.idx = length(probs) + 1
+    return __scc_combine_sols(prob, cache.alg, sols)
 end
 
 """
