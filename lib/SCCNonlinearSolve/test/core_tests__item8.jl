@@ -303,6 +303,40 @@ end
     end
 end
 
+@testset "solve and init with replacement u0/p" begin
+    alg = NewtonRaphson()
+    p = [4.0]
+    f(u, p) = u .^ 2 .- p[1]
+    blocks = (NonlinearProblem(f, [1.0], p), NonlinearProblem(f, [1.0], p))
+    explicitfuns = (Returns(nothing), Returns(nothing))
+    prob = SciMLBase.SCCNonlinearProblem(blocks, explicitfuns, p, true)
+    new_u0 = [-1.0, -1.0]
+    new_p = [9.0]
+
+    for (overrides, root) in (
+            ((; u0 = new_u0), [-2.0, -2.0]),
+            ((; p = new_p), [3.0, 3.0]),
+            ((; u0 = new_u0, p = new_p), [-3.0, -3.0]),
+        )
+        expected = solve(SciMLBase.remake(prob; overrides...), alg)
+        @test expected.u ≈ root
+        for sol in (solve(prob, alg; overrides...), solve!(init(prob, alg; overrides...)))
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.u == expected.u
+        end
+    end
+
+    cache = init(prob, alg; u0 = new_u0, p = new_p)
+    SciMLBase.reinit!(cache, [1.0, 1.0])
+    @test solve!(cache).u ≈ [3.0, 3.0]
+
+    unaliased = SciMLBase.SCCNonlinearProblem(blocks, explicitfuns, p, false)
+    @test solve(unaliased, alg).u ≈ [2.0, 2.0]
+    @test solve!(init(unaliased, alg)).u ≈ [2.0, 2.0]
+    @test_throws ArgumentError solve(unaliased, alg; p)
+    @test_throws ArgumentError init(unaliased, alg; p)
+end
+
 # `reinit!(cache, u0; p)`/`reinit!(cache; p)`/`reinit!(cache, u0)` must match a fresh
 # `solve` of `remake(prob; u0, p)`, both right after `init` and after the cache has
 # already been (partially or fully) stepped.
