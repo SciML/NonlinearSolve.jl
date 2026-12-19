@@ -50,7 +50,7 @@ residual_only_termination_mode(::AbsNormTerminationMode) = true
     retcode::ReturnCode.T
     abstol::T
     reltol::T
-    best_objective_value::T
+    best_objective_value::Union{Nothing, T}
     mode
     initial_objective
     objectives_trace
@@ -163,7 +163,7 @@ function CommonSolve.init(
         objectives_trace = nothing
         u0_norm = nothing
         step_norm_trace = nothing
-        best_value = Utils.convert_real(T, Inf)
+        best_value = nothing
         max_stalled_steps = nothing
         u_diff_cache = nothing
     end
@@ -210,7 +210,7 @@ function SciMLBase.reinit!(
         end
         cache.best_objective_value = cache.initial_objective
     else
-        cache.best_objective_value = Utils.convert_real(T, Inf)
+        cache.best_objective_value = nothing
     end
 end
 
