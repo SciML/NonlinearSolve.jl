@@ -64,6 +64,16 @@ p = ComplexF64[1 + 2im, 2 - im]
         end
     end
 
+    @testset "zero iteration budget with explicit max_trust_radius" begin
+        alg = SimpleTrustRegion(; initial_trust_radius = 2.0, max_trust_radius = 4.0)
+        u0 = zeros(ComplexF64, 2)
+        prob = NonlinearProblem{false}(f, u0, p)
+        sol = solve(prob, alg; maxiters = 0)
+        @test sol.retcode == SciMLBase.ReturnCode.MaxIters
+        @test sol.u == u0
+        @test sol.resid ≈ u0 .- p
+    end
+
     @testset "stacked real and imaginary formulation" begin
         p_stacked = [real(p); imag(p)]
         prob = NonlinearProblem{false}(f, zeros(4), p_stacked)

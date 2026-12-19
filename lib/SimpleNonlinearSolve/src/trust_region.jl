@@ -14,9 +14,12 @@ The trust-region model is real-valued, so complex `u0` is not supported and `sol
 an `ArgumentError` when iteration is needed. As an exception, a complex `u0` that already
 satisfies the initial termination criterion is returned unchanged when
 `max_trust_radius` is explicitly set to a nonzero value, since that bypasses the
-default-radius estimation. To solve a complex problem requiring iteration, reformulate
-it in real variables by stacking the real and imaginary parts of both the unknowns and
-the residual, e.g. `u = [real(z); imag(z)]` with residual `[real(r); imag(r)]`.
+default-radius estimation. With a zero iteration budget, a nonconverged complex `u0` with
+an explicit nonzero `max_trust_radius` returns the initial iterate with
+`ReturnCode.MaxIters` instead of throwing. To solve a complex problem requiring iteration,
+reformulate it in real variables by stacking the real and imaginary parts of both the
+unknowns and the residual, e.g. `u = [real(z); imag(z)]` with residual
+`[real(r); imag(r)]`.
 
 ### Keyword Arguments
 
@@ -91,6 +94,11 @@ function SciMLBase.__solve(
                 tc_cache, fx, x, xo, prob
             )
             solved && return SciMLBase.build_solution(prob, alg, x_sol, fx_sol; retcode)
+            if maxiters <= 0
+                return SciMLBase.build_solution(
+                    prob, alg, x, fx; retcode = ReturnCode.MaxIters
+                )
+            end
         end
         throw(
             ArgumentError(
