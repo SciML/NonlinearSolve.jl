@@ -22,9 +22,9 @@ cache forms:
     `solve!` to run it to completion.
   - Algorithms without a `SciMLBase.__init` method, such as the `SimpleNonlinearSolve`
     algorithms, return [`NonlinearSolveNoInitCache`](@ref NonlinearSolveBase.NonlinearSolveNoInitCache).
-    This cache stores the problem and
-    options but no iteration state, so call `solve!` directly; `step!`, `get_fu`, and
-    `get_nsteps` are unavailable.
+    This cache stores the problem and options, so it supports `reinit!` and
+    `solve!`. Calling `step!` raises an `ArgumentError` that names the algorithm.
+    The cache has no iteration state for `get_fu` or `get_nsteps`.
 
 The iterator interface supports:
 

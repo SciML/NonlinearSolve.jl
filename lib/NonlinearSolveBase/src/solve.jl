@@ -885,9 +885,9 @@ iterations, and no iteration state is written back into the cache. `get_u(cache)
 the problem's initial state, while `SciMLBase.reinit!`, `get_abstol`, `get_reltol`, and the
 `SymbolicIndexingInterface` accessors operate on the stored problem as usual.
 
-`CommonSolve.step!`, `get_fu`, `get_nsteps`, and `cache.stats` are not available for this
-cache. Generic code that drives caches one step at a time must detect this type and call
-`solve!(cache)` instead.
+`CommonSolve.step!(cache)` throws an `ArgumentError` naming the algorithm.
+Generic code that drives caches one step at a time must detect this type and call
+`solve!(cache)` instead. `get_fu`, `get_nsteps`, and `cache.stats` are unavailable.
 
 # Fields
 
@@ -928,6 +928,15 @@ sol = NonlinearSolve.solve!(cache)
     retcode::ReturnCode.T
 
     verbose
+end
+
+function CommonSolve.step!(cache::NonlinearSolveNoInitCache, args...; kwargs...)
+    algname = nameof(typeof(cache.alg))
+    throw(
+        ArgumentError(
+            "`$algname` does not support `step!`. Use an algorithm that supports stepping, or call `solve!` to solve to completion."
+        )
+    )
 end
 
 function get_abstol(cache::NonlinearSolveNoInitCache)
