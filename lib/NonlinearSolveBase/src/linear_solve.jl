@@ -6,6 +6,7 @@ end
 @kwdef @concrete struct LinearSolveResult
     u
     success::Bool = true
+    retcode::ReturnCode.T = success ? ReturnCode.Success : ReturnCode.Failure
 end
 
 @concrete mutable struct LinearSolveJLCache <: AbstractLinearSolverCache

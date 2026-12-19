@@ -1,7 +1,7 @@
 """
     DescentResult(;
         δu = missing, u = missing, success = true, linsolve_success = true,
-        extras = (;)
+        extras = (;), linsolve_retcode = nothing
     )
 
 Construct a `DescentResult` object.
@@ -12,28 +12,40 @@ Construct a `DescentResult` object.
   - `u`: The new iterate. This is provided only for multi-step methods currently.
   - `success`: Certain Descent Algorithms can reject a descent direction for example
     [`GeodesicAcceleration`](@ref).
-  - `linsolve_success`: Whether the line search was successful.
+  - `linsolve_success`: Whether the linear solve succeeded.
   - `extras`: A named tuple containing intermediates computed during the solve.
     For example, [`GeodesicAcceleration`](@ref) returns `NamedTuple{(:v, :a)}` containing
     the "velocity" and "acceleration" terms.
+  - `linsolve_retcode`: Return code of an unsuccessful linear solve, when available. Defaults
+    to `ReturnCode.Failure` if the linear solve failed and `ReturnCode.Success` otherwise.
 
 Type parameters keep the historical `{DU,U,Extras}` prefix; traced Bool carriers for
-`success` / `linsolve_success` append after `Extras`.
+`success` / `linsolve_success` and the linear-solve return code append after `Extras`.
 """
-struct DescentResult{DU, U, Extras, Success, LinearSuccess}
+struct DescentResult{DU, U, Extras, Success, LinearSuccess, Retcode}
     δu::DU
     u::U
     success::Success
     linsolve_success::LinearSuccess
     extras::Extras
+    linsolve_retcode::Retcode
+end
+
+_linsolve_retcode(success::Bool) = success ? ReturnCode.Success : ReturnCode.Failure
+_linsolve_retcode(success) = ReturnCode.Failure
+
+function DescentResult(δu, u, success, linsolve_success, extras)
+    return DescentResult(
+        δu, u, success, linsolve_success, extras, _linsolve_retcode(linsolve_success)
+    )
 end
 
 function DescentResult(;
         δu = missing, u = missing, success = true, linsolve_success = true,
-        extras = (;)
+        extras = (;), linsolve_retcode = _linsolve_retcode(linsolve_success)
     )
     @assert δu !== missing || u !== missing
-    return DescentResult(δu, u, success, linsolve_success, extras)
+    return DescentResult(δu, u, success, linsolve_success, extras, linsolve_retcode)
 end
 
 """

@@ -36,6 +36,9 @@ using SciMLLogging: None, AbstractVerbosityPreset
 include("dfsane.jl")
 
 include("solve.jl")
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
+    include("alg_specs.jl")
+end
 
 @setup_workload begin
     nonlinear_functions = (
