@@ -29,7 +29,7 @@ interlinks = InterLinks(
     "LineSearch" => "https://docs.sciml.ai/LineSearch/dev/",
 )
 
-makedocs(;
+build_docs() = makedocs(;
     sitename = "NonlinearSolve.jl",
     authors = "SciML",
     modules = [
@@ -62,5 +62,7 @@ makedocs(;
     ),
     pages
 )
+
+withenv(build_docs, "CURL_HOME" => @__DIR__)
 
 deploydocs(repo = "github.com/SciML/NonlinearSolve.jl.git"; push_preview = true)
