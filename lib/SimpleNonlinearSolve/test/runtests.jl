@@ -17,6 +17,7 @@ run_tests(;
         include("core/least_squares_tests.jl")
         include("core/homotopy_sweep_tests.jl")
         include("core/matrix_resizing_tests.jl")
+        include("core/trust_region_tests.jl")
         return include("core/rootfind_tests.jl")
     end,
     groups = Dict(
