@@ -406,15 +406,15 @@ end
 @testset "Quasi-Newton max_resets under compile: $name" for (name, f, u0, alg) in (
         (
             :LimitedMemoryBroyden,
-            (u, p) -> exp.(u) .- p,
-            Float32[3, 4],
-            LimitedMemoryBroyden(; max_resets = 1),
+            (u, p) -> one.(u),
+            Float32[1, 1],
+            LimitedMemoryBroyden(; max_resets = 1, threshold = 2, alpha = Float32(2^27)),
         ),
         (
             :Klement,
-            (u, p) -> u .^ 3 .- p,
-            Float32[3, -2],
-            Klement(; max_resets = 1),
+            (u, p) -> one.(u),
+            zeros(Float32, 2),
+            Klement(; max_resets = 1, alpha = 1.0f0),
         ),
     )
     function dosolve_reset(u, p)
@@ -426,6 +426,7 @@ end
     @test sol.retcode isa Reactant.ConcreteEnum{ReturnCode.T}
     @test sol.retcode == sol_host.retcode
     @test sol.retcode == ReturnCode.ConvergenceFailure
+    @test Array(sol.resid) == sol_host.resid == Float32[1, 1]
 end
 
 # Store-inverse Broyden inverts the initial Jacobian on the first compiled step.
