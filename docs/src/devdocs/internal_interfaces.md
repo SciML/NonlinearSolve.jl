@@ -30,6 +30,10 @@ first block. This mirrors `SteadyStateDiffEq.jl`'s `SteadyStateSCCCache` for the
 analogous case of a `SteadyStateProblem` whose `lowered_problem` is an
 `SCCNonlinearProblem`.
 
+The default `solve(prob::SteadyStateProblem)` and `init(prob::SteadyStateProblem)`
+forward an `SCCNonlinearProblem` lowering to these methods, so they need
+SCCNonlinearSolve to be loaded.
+
 Differentiating `step!` raises an `ArgumentError`. Differentiate `solve!` on a
 fresh or reinitialized cache to include every block in the derivative: there,
 `ChainRulesCore.rrule(solve!, cache)` returns `nothing`, so AD engines trace

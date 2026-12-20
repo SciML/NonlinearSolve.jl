@@ -108,3 +108,15 @@ end
     sol2 = solve(prob2)
     @test SciMLBase.successful_retcode(sol2.retcode)
 end
+
+@testset "ImmutableNonlinearProblem default algorithm" begin
+    prob = SciMLBase.ImmutableNonlinearProblem{false}(
+        NonlinearFunction{false}((u, p) -> u .* u .- p), [1.0, 1.0], 2.0
+    )
+    for sol in (
+            solve(prob), solve(prob, nothing), solve!(init(prob)), solve!(init(prob, nothing)),
+        )
+        @test SciMLBase.successful_retcode(sol.retcode)
+        @test sol.u ≈ fill(sqrt(2.0), 2)
+    end
+end
