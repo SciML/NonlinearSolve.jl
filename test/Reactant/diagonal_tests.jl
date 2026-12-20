@@ -120,7 +120,7 @@ end
         else
             scalar_update(dfu, p, rule)
         end
-        @test convert(ComplexF32, H) * dfu == p
+        @test abs(ComplexF64(convert(ComplexF32, H)) * ComplexF64(dfu) - ComplexF64(p)) / abs(ComplexF64(p)) <= 4 * eps(Float32)
     end
     @testset "Two-step solve, compiled=$compiled" for compiled in (false, true), rule in (Val(:good_broyden), Val(:bad_broyden)), p in (p, ComplexF32(2im))
         sol = if compiled

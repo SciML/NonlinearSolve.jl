@@ -324,7 +324,13 @@ function InternalAPI.step!(
         # the compile path so Trim/JET does not see `@trace if` boxing.
         J = if ReactantCore.within_compile()
             _quasi_newton_jacobian_traced!(cache, recompute_jacobian)
-        elseif cache.nsteps == 0  # First Step is special ignore kwargs
+        elseif cache.nsteps == 0  # The first step always uses the initialization cache
+            # A polyalgorithm with `alias_u0 = true` shares `u` between its subcaches.
+            force_refresh = recompute_jacobian === true ||
+                !all(isequal.(cache.u, cache.u_cache))
+            validate_initial_jacobian!(
+                cache.initialization_cache, cache.p, force_refresh, recompute_jacobian === nothing
+            )
             J_init = InternalAPI.solve!(
                 cache.initialization_cache, cache.fu, cache.u, Val(false)
             )
@@ -411,11 +417,16 @@ function InternalAPI.step!(
     end
 
     if !descent_result.linsolve_success
-        if new_jacobian && cache.steps_since_last_reset == 0
-            # Extremely pathological case. Jacobian was just reset and linear solve
-            # failed. Should ideally never happen in practice unless true jacobian init
+        if (new_jacobian && cache.steps_since_last_reset == 0) || cache.nsteps == 0
+            # Extremely pathological case. Jacobian was just initialized/reset and linear
+            # solve failed. Should ideally never happen in practice unless true jacobian init
             # is used.
-            cache.retcode = ReturnCode.InternalLinearSolveFailed
+            cache.retcode = if hasfield(typeof(descent_result), :linsolve_retcode) &&
+                    descent_result.linsolve_retcode === SINGULAR_RETCODE
+                descent_result.linsolve_retcode
+            else
+                ReturnCode.InternalLinearSolveFailed
+            end
             cache.force_stop = true
             return
         else

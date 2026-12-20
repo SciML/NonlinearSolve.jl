@@ -72,7 +72,10 @@ function InternalAPI.solve!(
             δu = select(linsolve_success, δu, zero(δu))
         elseif !linres.success
             set_du!(cache, δu, idx)
-            return DescentResult(; δu, success = false, linsolve_success = false)
+            return DescentResult(;
+                δu, success = false, linsolve_success = false,
+                linsolve_retcode = linres.retcode
+            )
         end
     else
         @assert J !== nothing "`J` must be provided when `preinverted_jacobian = Val(false)`."
