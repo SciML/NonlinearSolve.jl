@@ -648,18 +648,29 @@ function InternalAPI.solve!(
         )
         cache.shrink_counter = ifelse(shrink, cache.shrink_counter + one(cache.shrink_counter), zero(cache.shrink_counter))
     elseif cache.method isa RUS.__NocedalWright
-        shrink = cache.ρ < cache.shrink_threshold
-        δu_norm = cache.internalnorm(δu)
-        expand = (cache.ρ > cache.expand_threshold) &
-            (abs(δu_norm - cache.trust_region) < 1.0e-6 * cache.trust_region)
-        cache.trust_region = ifelse(
-            shrink, cache.shrink_factor * δu_norm,
-            ifelse(expand, cache.expand_factor * cache.trust_region, cache.trust_region)
-        )
-        cache.shrink_counter = ifelse(
-            shrink, cache.shrink_counter + one(cache.shrink_counter),
-            zero(cache.shrink_counter)
-        )
+        if ReactantCore.within_compile()
+            shrink = cache.ρ < cache.shrink_threshold
+            δu_norm = cache.internalnorm(δu)
+            expand = (cache.ρ > cache.expand_threshold) &
+                (abs(δu_norm - cache.trust_region) < 1.0e-6 * cache.trust_region)
+            cache.trust_region = ifelse(
+                shrink, cache.shrink_factor * δu_norm,
+                ifelse(expand, cache.expand_factor * cache.trust_region, cache.trust_region)
+            )
+            cache.shrink_counter = ifelse(
+                shrink, cache.shrink_counter + one(cache.shrink_counter),
+                zero(cache.shrink_counter)
+            )
+        elseif cache.ρ < cache.shrink_threshold
+            cache.trust_region = cache.shrink_factor * cache.internalnorm(δu)
+            cache.shrink_counter += 1
+        elseif cache.ρ > cache.expand_threshold &&
+                abs(cache.internalnorm(δu) - cache.trust_region) < 1.0e-6 * cache.trust_region
+            cache.trust_region = cache.expand_factor * cache.trust_region
+            cache.shrink_counter = 0
+        else
+            cache.shrink_counter = 0
+        end
     elseif cache.method isa RUS.__Hei
         tr_new = rfunc_adaptive_trust_region(
             cache.ρ, cache.shrink_threshold, cache.p1, cache.p3, cache.p4, cache.p2

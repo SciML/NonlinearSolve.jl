@@ -317,15 +317,23 @@ function linsolve_identity!!(workspace, A::AbstractMatrix)
 end
 
 function traced_matrix_solve(A, b)
-    size(A, 1) == size(A, 2) || return LinearAlgebra.svd(A) \ b
-    F = LinearAlgebra.lu(A; check = false)
-    _, sign = LinearAlgebra.logabsdet(F)
-    ReactantCore.@trace if iszero(sign)
-        x = LinearAlgebra.svd(A) \ b
-    else
-        x = F \ b
-    end
+    x, _ = traced_matrix_solve_with_success(A, b)
     return x
+end
+
+function traced_matrix_solve_with_success(A, b)
+    if size(A, 1) == size(A, 2)
+        F = LinearAlgebra.lu(A; check = false)
+        _, sign = LinearAlgebra.logabsdet(F)
+        ReactantCore.@trace if iszero(sign)
+            x = LinearAlgebra.svd(A) \ b
+        else
+            x = F \ b
+        end
+    else
+        x = LinearAlgebra.svd(A) \ b
+    end
+    return x, NonlinearSolveBase._all_finite(x)
 end
 
 function initial_jacobian_scaling_alpha(α, u, fu, ::Any)

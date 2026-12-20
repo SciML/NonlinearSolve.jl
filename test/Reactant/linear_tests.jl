@@ -9,7 +9,7 @@
         )
     end
     u = ones(Float32, 2)
-    @test singular_newton(u).retcode == ReturnCode.InternalLinearSolveFailed
+    @test singular_newton(u).retcode == ReturnCode.Singular
     @test_throws ArgumentError Reactant.@compile singular_newton(Reactant.to_rarray(u))
 end
 

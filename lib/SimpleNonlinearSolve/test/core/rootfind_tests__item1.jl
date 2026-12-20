@@ -127,3 +127,11 @@ end
         end
     end
 end
+
+@testset "SimpleKlement skips diagonal update after exact convergence" begin
+    prob = NonlinearProblem((u, p) -> u, [Int32(1) // Int32(100_000)])
+    sol = solve(prob, SimpleKlement(); abstol = 0, reltol = 0, maxiters = 1)
+    @test sol.retcode == ReturnCode.Success
+    @test sol.u == [Int32(0) // Int32(1)]
+    @test sol.resid == [Int32(0) // Int32(1)]
+end

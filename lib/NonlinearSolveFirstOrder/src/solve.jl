@@ -512,6 +512,16 @@ function InternalAPI.step!(
     update_trace!(cache, α)
     @bb copyto!(cache.u_cache, cache.u)
 
+    if ReactantCore.within_compile()
+        # The termination check inside the step runs after the linear solve and can
+        # overwrite its return code; the host returns before that check, so the
+        # linear-solve failure keeps its return code here too.
+        cache.retcode = ifelse(
+            descent_result.linsolve_success, cache.retcode,
+            ReturnCode.InternalLinearSolveFailed
+        )
+    end
+
     NonlinearSolveBase.callback_into_cache!(cache)
 
     return nothing

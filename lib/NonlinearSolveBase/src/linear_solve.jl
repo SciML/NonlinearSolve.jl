@@ -5,8 +5,8 @@ end
 
 @kwdef @concrete struct LinearSolveResult
     u
-    success::Bool = true
-    retcode::ReturnCode.T = success ? ReturnCode.Success : ReturnCode.Failure
+    success = true
+    retcode::ReturnCode.T = success isa Bool ? (success ? ReturnCode.Success : ReturnCode.Failure) : ReturnCode.Failure
 end
 
 @concrete mutable struct LinearSolveJLCache <: AbstractLinearSolverCache
@@ -140,7 +140,8 @@ end
 function (cache::ReactantLinearSolveCache)(; A = nothing, b = nothing, kwargs...)
     A === nothing || (cache.A = A)
     b === nothing || (cache.b = b)
-    return LinearSolveResult(; u = Utils.traced_matrix_solve(cache.A, cache.b))
+    u, success = Utils.traced_matrix_solve_with_success(cache.A, cache.b)
+    return LinearSolveResult(; u, success)
 end
 
 """

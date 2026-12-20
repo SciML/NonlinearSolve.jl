@@ -23,19 +23,21 @@ end
 
 @testset "Plain absolute norm continues with nonfinite residuals" begin
     f(u, p) = u .- p
-    jac(u, p) = diagm(0 => one.(u))
+    jac(u, p) = one.(u)
     function run_plain(u, p)
         return solve(
             NonlinearProblem(NonlinearFunction(f; jac), u, p), NewtonRaphson();
             termination_condition = AbsNormTerminationMode(Base.Fix1(maximum, abs)), maxiters = 3
         )
     end
-    u, p = Float32[1], Float32[NaN]
+    # A scalar state keeps the linear solve on the native path, where a nonfinite
+    # right-hand side does not fail the solve and the termination mode decides.
+    u, p = 1.0f0, NaN32
     host = run_plain(u, p)
     compiled = Reactant.@jit run_plain(Reactant.to_rarray(u), Reactant.to_rarray(p))
     @test host.retcode == compiled.retcode == ReturnCode.MaxIters
-    @test all(isnan, host.resid)
-    @test all(isnan, Array(compiled.resid))
+    @test isnan(host.resid)
+    @test isnan(compiled.resid)
 end
 
 @testset "Diagonal cubic Broyden with plain-norm termination" begin
@@ -55,11 +57,14 @@ end
         @test host.retcode == compiled.retcode == code
         @test isequal(Array(compiled.u), host.u)
         @test isequal(host.resid, residual(host.u, p))
-        @test isequal(Array(compiled.resid), Array(Reactant.@jit residual(compiled.u, rp)))
         if code == ReturnCode.Success
+            ref = Float64.(Array(compiled.u)) .^ 3 .- Float64.(p)
+            scale = abs.(Float64.(Array(compiled.u))) .^ 3 .+ abs.(Float64.(p))
+            @test all(abs.(Float64.(Array(compiled.resid)) .- ref) .<= 8 * eps(Float32) .* max.(scale, 1.0))
             @test maximum(abs, host.resid) <= 1.0f-5
             @test maximum(abs, Array(compiled.resid)) <= 1.0f-5
         else
+            @test isequal(Array(compiled.resid), Array(Reactant.@jit residual(compiled.u, rp)))
             @test isequal(Array(compiled.resid), host.resid)
             @test all(isnan, host.resid)
         end

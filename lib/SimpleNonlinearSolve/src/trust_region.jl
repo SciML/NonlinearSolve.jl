@@ -154,15 +154,30 @@ function SciMLBase.__solve(
         prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
     )
 
-    # Set default trust region radius if not specified by user.
-    Δₘₐₓ = ifelse(iszero(Δₘₐₓ), max(L2_NORM(fx), maximum(x) - minimum(x)), Δₘₐₓ)
-    default_radius = if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
-        norm_x = L2_NORM(x)
-        ifelse(norm_x > 0, norm_x, one(T))
+    # Set default trust region radius if not specified by user (lazy on host so
+    # explicit radii do not compute unused norms or extrema; traced select under compile).
+    if compiling
+        Δₘₐₓ = ifelse(iszero(Δₘₐₓ), max(L2_NORM(fx), maximum(x) - minimum(x)), Δₘₐₓ)
+        default_radius = if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
+            norm_x = L2_NORM(x)
+            ifelse(norm_x > 0, norm_x, one(T))
+        else
+            Δₘₐₓ / T(11)
+        end
+        Δ = ifelse(iszero(Δ), default_radius, Δ)
     else
-        Δₘₐₓ / T(11)
+        if iszero(Δₘₐₓ)
+            Δₘₐₓ = max(L2_NORM(fx), maximum(x) - minimum(x))
+        end
+        if iszero(Δ)
+            if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
+                norm_x = L2_NORM(x)
+                Δ = norm_x > 0 ? norm_x : one(T)
+            else
+                Δ = Δₘₐₓ / T(11)
+            end
+        end
     end
-    Δ = ifelse(iszero(Δ), default_radius, Δ)
 
     fₖ = norm_fx^2 / T(2)
     H = transpose(J) * J

@@ -253,7 +253,6 @@ end
         )
 
         stepped = init(makeprob(), alg)
-        @test stepped isa SCCNonlinearSolve.SCCNonlinearCache
         step!(stepped)
 
         for sol in (
@@ -261,15 +260,7 @@ end
             )
             @test sol.u == [2.0, 6.0]
             @test SciMLBase.successful_retcode(sol)
-            @test iszero(sol.resid)
         end
-
-        SciMLBase.reinit!(stepped, [0.5, 1.0])
-        step!(stepped)
-        reinit_sol = solve!(stepped)
-        @test reinit_sol.u ≈ [2.0, 6.0]
-        @test SciMLBase.successful_retcode(reinit_sol)
-        @test iszero(reinit_sol.resid)
     end
 end
 

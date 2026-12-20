@@ -51,15 +51,21 @@ function SciMLBase.__solve(
         solved, retcode, fx, x = Utils.check_termination(tc_cache, fx, x, xo, prob)
         fx, x = Utils.fresh(fx), Utils.fresh(x)
 
-        @bb δx .*= -1
-        @bb @. δx² = δx^2 * J^2
-        @bb @. J += (fx - fprev - J * δx) / ifelse(iszero(δx²), T(1.0e-5), δx²) * δx * (J^2)
-
-        @bb copyto!(fprev, fx)
-        @bb copyto!(xo, x)
-        fprev, xo = Utils.fresh(fprev), Utils.fresh(xo)
+        δx, δx², J, fprev, xo = _klement_update_step(solved, δx, δx², J, fx, fprev, x, xo, T)
         iterations += 1
     end
 
     return Utils.simple_solution(prob, alg, x, fx, x, fx, retcode, solved)
+end
+
+function _klement_update_step(solved, δx, δx², J, fx, fprev, x, xo, ::Type{T}) where {T}
+    if !ReactantCore.within_compile() && solved
+        return δx, δx², J, fprev, xo
+    end
+    @bb δx .*= -1
+    @bb @. δx² = δx^2 * J^2
+    @bb @. J += (fx - fprev - J * δx) / ifelse(iszero(δx²), T(1.0e-5), δx²) * δx * (J^2)
+    @bb copyto!(fprev, fx)
+    @bb copyto!(xo, x)
+    return δx, δx², J, Utils.fresh(fprev), Utils.fresh(xo)
 end

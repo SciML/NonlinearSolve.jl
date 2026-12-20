@@ -236,6 +236,7 @@ function InternalAPI.solve!(
     δu = SciMLBase.get_du(cache, idx)
     skip_solve && return DescentResult(; δu)
 
+    linsolve_success = true
     recompute_A = idx === Val(1)
 
     @static_timeit cache.timer "dampen" begin
@@ -331,7 +332,10 @@ function InternalAPI.solve!(
             @bb δu = transpose(J) × vec(z)
         end
         δu = Utils.restructure(SciMLBase.get_du(cache, idx), min_norm ? δu : linres.u)
-        if !linres.success
+        if ReactantCore.within_compile()
+            linsolve_success = linres.success
+            δu = select(linsolve_success, δu, zero(δu))
+        elseif !linres.success
             set_du!(cache, δu, idx)
             return DescentResult(;
                 δu, success = false, linsolve_success = false,
@@ -346,7 +350,7 @@ function InternalAPI.solve!(
         @bb @. δu *= -1
     end
     set_du!(cache, δu, idx)
-    return DescentResult(; δu)
+    return DescentResult(; δu, linsolve_success)
 end
 
 sqrt_damping(D::Number) = sqrt(D)
