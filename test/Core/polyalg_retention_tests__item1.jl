@@ -5,8 +5,32 @@
 using NonlinearSolve, SciMLBase
 using NonlinearSolveBase: get_abstol
 import NonlinearSolveBase
-
 using Test
+
+@testset "Broyden initial convergence uses current state and parameters" begin
+    for mode in (
+                NonlinearSolveBase.AbsTerminationMode(),
+                NonlinearSolveBase.AbsNormTerminationMode(Base.Fix1(maximum, abs)),
+            ),
+            mutation in (:state, :parameter),
+            driver in (solve!, NonlinearSolveBase.solve_cache!)
+        p = [0.0]
+        cache = init(
+            NonlinearProblem((u, p) -> u .- p, [0.0], p), Broyden();
+            termination_condition = mode, abstol = 1.0e-6
+        )
+        if mutation === :state
+            cache[1] = 1.0
+        else
+            cache.ps[1] = 1.0
+        end
+        sol = driver(cache)
+        @test (driver === solve! ? sol.retcode : sol) == ReturnCode.Success
+        @test NonlinearSolveBase.get_u(cache) ≈ p atol = 1.0e-6
+        @test maximum(abs, NonlinearSolveBase.get_fu(cache)) ≤ 1.0e-6
+        @test maximum(abs, NonlinearSolveBase.get_u(cache) .- p) ≤ 1.0e-6
+    end
+end
 
 @testset "Zero-step re-probe records the winner" begin
     cache = init(

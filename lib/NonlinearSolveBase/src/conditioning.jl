@@ -116,9 +116,12 @@ get_postcondition(prob, kwargs) = _conditioning_option(prob, kwargs, :postcondit
     get_postcondition(cache)
 
 The iterate corrector in effect for an initialized solver cache, read from the keywords
-the cache was built with.
+the cache was built with. Caches without keyword storage have no corrector.
 """
-get_postcondition(cache) = get(cache.kwargs, :postcondition, nothing)
+function get_postcondition(cache)
+    return hasfield(typeof(cache), :kwargs) ?
+        get(getfield(cache, :kwargs), :postcondition, nothing) : nothing
+end
 
 """
     supports_postcondition(alg)

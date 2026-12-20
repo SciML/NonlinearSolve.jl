@@ -391,9 +391,10 @@ function _run_cache_to_completion!(
             u = get_u(cache)
             leaf = _active_leaf_cache(cache)
             # Correctors may still be pending after reinit! or a bounds transform.
-            # Let the step path apply them before testing convergence.
-            if get_postcondition(leaf) === nothing &&
-                    check_convergence(tc.mode, get_fu(cache), u, u, tc.abstol, tc.reltol)
+            # Conservatively skip the zero-step shortcut whenever any postcondition
+            # is configured, letting the step path apply it before convergence.
+            if check_convergence(tc.mode, get_fu(cache), u, u, tc.abstol, tc.reltol) &&
+                    get_postcondition(leaf) === nothing
                 # State/parameter writes can invalidate the cached residual. Only
                 # refresh candidates, preserving evaluation counts on non-root solves.
                 Utils.evaluate_f!(leaf, get_u(leaf), SII.parameter_values(leaf))
