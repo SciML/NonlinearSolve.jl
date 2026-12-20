@@ -62,13 +62,15 @@ const ConvertibleToNonlinearProblem = Union{
     SciMLBase.SteadyStateProblem, SciMLBase.ImmutableNonlinearProblem,
 }
 
-function SciMLBase.__init(prob::ConvertibleToNonlinearProblem, ::Nothing, args...; kwargs...)
+function SciMLBase.__init(
+        prob::ConvertibleToNonlinearProblem, ::Nothing, args...;
+        default_set = false, second_time = false, kwargs...
+    )
     nlprob = SciMLBase.NonlinearProblem(prob)
-    # An SCC problem has no single-residual cache, so iterate on the unlowered residual
     if nlprob isa SciMLBase.SCCNonlinearProblem
-        nlprob = NonlinearProblem{SciMLBase.isinplace(prob)}(prob.f, prob.u0, prob.p)
+        return SciMLBase.init(nlprob, nothing, args...; kwargs...)
     end
-    return SciMLBase.__init(nlprob, nothing, args...; kwargs...)
+    return SciMLBase.__init(nlprob, nothing, args...; default_set, second_time, kwargs...)
 end
 
 function SciMLBase.__solve(
