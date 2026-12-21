@@ -109,11 +109,23 @@ end
 _multistart_fatal(err) =
     err isa InterruptException || err isa OutOfMemoryError || err isa StackOverflowError
 
+# Infinite bounds are ignored since they would make the slack infinite
+function _multistart_slack(tol, x, l, h)
+    s = max(one(tol), abs(x))
+    if isfinite(l)
+        s = max(s, abs(l))
+    end
+    if isfinite(h)
+        s = max(s, abs(h))
+    end
+    return tol * s
+end
+
 function _multistart_feasible(x, lb, ub)
     T = eltype(x)
     tol = eps(T)^(3 // 4)
     for i in eachindex(x)
-        slack = tol * max(one(T), abs(lb[i]), abs(ub[i]), abs(x[i]))
+        slack = _multistart_slack(tol, x[i], lb[i], ub[i])
         (x[i] < lb[i] - slack || x[i] > ub[i] + slack) && return false
     end
     return true
@@ -124,7 +136,7 @@ function _multistart_on_active_bound(x, lb, ub)
     tol = eps(T)^(3 // 4)
     for i in eachindex(x)
         lb[i] == ub[i] && continue
-        slack = tol * max(one(T), abs(lb[i]), abs(ub[i]), abs(x[i]))
+        slack = _multistart_slack(tol, x[i], lb[i], ub[i])
         (isfinite(lb[i]) && x[i] - lb[i] <= slack) && return true
         (isfinite(ub[i]) && ub[i] - x[i] <= slack) && return true
     end
