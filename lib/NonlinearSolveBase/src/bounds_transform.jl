@@ -187,11 +187,36 @@ SciMLBase.isinplace(w::BoundedWrapper{iip}) where {iip} = iip
 end
 
 # Map a `u0` passed to `reinit!` into the unconstrained coordinates the cache iterates in,
-# like `transform_bounded_problem` does for the initial `u0`.
-function bounded_reinit_u0(cache, u0)
+# like `transform_bounded_problem` does for the initial `u0`. `u0 = nothing` keeps `current`,
+# the cache's restart point in transformed coordinates. New bounds are written into the
+# `BoundedWrapper` in place because all subcaches of a polyalgorithm share it.
+function bounded_reinit_u0(cache, u0, lb, ub, current)
+    new_bounds = !isnothing(lb) || !isnothing(ub)
     bw = bounded_wrapper(cache)
     if isnothing(bw)
+        if new_bounds
+            throw(
+                ArgumentError(
+                    "`reinit!` can only change `lb`/`ub` of a bounded problem solved by an " *
+                        "algorithm without native bounds support."
+                )
+            )
+        end
         return u0
+    end
+    if isnothing(u0)
+        u0 = _from_unbounded.(current, bw.lb, bw.ub)
+    end
+    if new_bounds
+        if bw.lb isa Number
+            throw(ArgumentError("`reinit!` cannot change `lb`/`ub` of a scalar problem."))
+        end
+        if !isnothing(lb)
+            bw.lb .= lb
+        end
+        if !isnothing(ub)
+            bw.ub .= ub
+        end
     end
     return _to_unbounded.(_clamp_to_bounds.(u0, bw.lb, bw.ub), bw.lb, bw.ub)
 end

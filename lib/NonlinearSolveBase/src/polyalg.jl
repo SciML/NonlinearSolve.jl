@@ -191,19 +191,22 @@ function Base.show(io::IO, ::MIME"text/plain", cache::NonlinearSolvePolyAlgorith
 end
 
 function SciMLBase.reinit!(
-        cache::NonlinearSolvePolyAlgorithmCache; p = cache.prob.p, kwargs...
+        cache::NonlinearSolvePolyAlgorithmCache; p = cache.prob.p, lb = nothing, ub = nothing,
+        kwargs...
     )
     p = _prepare_reinit_parameters(p, cache.prob.p)
-    if haskey(kwargs, :u0)
-        kwargs = merge(values(kwargs), (; u0 = bounded_reinit_u0(cache, kwargs[:u0])))
+    if haskey(kwargs, :u0) || !isnothing(lb) || !isnothing(ub)
+        u0 = bounded_reinit_u0(cache, get(kwargs, :u0, nothing), lb, ub, cache.u0)
+        kwargs = merge(values(kwargs), (; u0))
     end
     return InternalAPI.reinit!(cache; p, kwargs...)
 end
 function SciMLBase.reinit!(
-        cache::NonlinearSolvePolyAlgorithmCache, u0; p = cache.prob.p, kwargs...
+        cache::NonlinearSolvePolyAlgorithmCache, u0; p = cache.prob.p, lb = nothing,
+        ub = nothing, kwargs...
     )
     p = _prepare_reinit_parameters(p, cache.prob.p)
-    u0 = bounded_reinit_u0(cache, u0)
+    u0 = bounded_reinit_u0(cache, u0, lb, ub, cache.u0)
     return InternalAPI.reinit!(cache; u0, p, kwargs...)
 end
 # Every RETAIN_REPROBE_INTERVAL-th retained `reinit!` whose retained subalgorithm sits

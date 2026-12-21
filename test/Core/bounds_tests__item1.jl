@@ -44,13 +44,11 @@ end
     @test all(sol.u .<= 10.0)
 end
 
-@testset "reinit! takes u0 in bounded coordinates" begin
+@testset "reinit! with bounds" begin
     rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
-    prob = NonlinearLeastSquaresProblem(
-        NonlinearFunction(rosenbrock; resid_prototype = zeros(2)), [0.0, 0.0];
-        lb = [-2.0, -2.0], ub = [2.0, 2.0]
-    )
-    new_u0 = [-1.2, 1.0]
+    nf = NonlinearFunction(rosenbrock; resid_prototype = zeros(2))
+    prob = NonlinearLeastSquaresProblem(nf, [0.0, 0.0]; lb = [-2.0, -2.0], ub = [2.0, 2.0])
+    new_u0, new_lb, new_ub = [-1.2, 1.0], [-1.5, -1.0], [1.5, 3.0]
     for alg in (LevenbergMarquardt(), FastShortcutNLLSPolyalg())
         # Stop early so the result still depends on where the solve started
         fresh = solve(remake(prob; u0 = new_u0), alg; maxiters = 3)
@@ -62,7 +60,20 @@ end
         cache = init(prob, alg; maxiters = 3)
         reinit!(cache; u0 = new_u0)
         @test solve!(cache).u ≈ fresh.u
+
+        fresh = solve(remake(prob; u0 = new_u0, lb = new_lb, ub = new_ub), alg; maxiters = 3)
+        cache = init(prob, alg; maxiters = 3)
+        reinit!(cache, new_u0; lb = new_lb, ub = new_ub)
+        @test solve!(cache).u ≈ fresh.u
+
+        cache = init(prob, alg)
+        reinit!(cache; ub = [2.0, 0.5])
+        @test solve!(cache).u[2] <= 0.5
     end
+    @test prob.ub == [2.0, 2.0]
+
+    unbounded = NonlinearLeastSquaresProblem(nf, [0.0, 0.0])
+    @test_throws ArgumentError reinit!(init(unbounded, LevenbergMarquardt()); ub = [1.0, 1.0])
 end
 
 # Test in-place version — use FullSpecialize for bounds compatibility
