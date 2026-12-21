@@ -40,6 +40,27 @@ end
     @test all(sol.u .<= 10.0)
 end
 
+@testset "reinit! takes u0 in bounded coordinates" begin
+    rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
+    prob = NonlinearLeastSquaresProblem(
+        NonlinearFunction(rosenbrock; resid_prototype = zeros(2)), [0.0, 0.0];
+        lb = [-2.0, -2.0], ub = [2.0, 2.0]
+    )
+    new_u0 = [-1.2, 1.0]
+    for alg in (LevenbergMarquardt(), FastShortcutNLLSPolyalg())
+        # Stop early so the result still depends on where the solve started
+        fresh = solve(remake(prob; u0 = new_u0), alg; maxiters = 3)
+
+        cache = init(prob, alg; maxiters = 3)
+        reinit!(cache, new_u0)
+        @test solve!(cache).u ≈ fresh.u
+
+        cache = init(prob, alg; maxiters = 3)
+        reinit!(cache; u0 = new_u0)
+        @test solve!(cache).u ≈ fresh.u
+    end
+end
+
 # Test in-place version — use FullSpecialize for bounds compatibility
 f!(resid, u, p) = resid .= u .- p
 u0 = [5.0, 5.0]

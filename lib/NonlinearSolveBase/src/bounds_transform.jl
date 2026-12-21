@@ -183,6 +183,16 @@ SciMLBase.isinplace(w::BoundedWrapper{iip}) where {iip} = iip
     return wrapped ? cache.prob.f.f : nothing
 end
 
+# Map a `u0` passed to `reinit!` into the unconstrained coordinates the cache iterates in,
+# like `transform_bounded_problem` does for the initial `u0`.
+function bounded_reinit_u0(cache, u0)
+    bw = bounded_wrapper(cache)
+    if isnothing(bw)
+        return u0
+    end
+    return _to_unbounded.(_clamp_to_bounds.(u0, bw.lb, bw.ub), bw.lb, bw.ub)
+end
+
 function has_box_bounds(prob)
     return prob isa Union{SciMLBase.NonlinearProblem, SciMLBase.NonlinearLeastSquaresProblem} &&
         (prob.lb !== nothing || prob.ub !== nothing)

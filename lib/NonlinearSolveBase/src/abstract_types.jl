@@ -729,10 +729,14 @@ _prepare_reinit_parameters(p, ::SciMLBase.DespecializedParameters) =
 
 function SciMLBase.reinit!(cache::AbstractNonlinearSolveCache; p = cache.p, kwargs...)
     p = _prepare_reinit_parameters(p, cache.p)
+    if haskey(kwargs, :u0)
+        kwargs = merge(values(kwargs), (; u0 = bounded_reinit_u0(cache, kwargs[:u0])))
+    end
     return InternalAPI.reinit!(cache; u = get_u(cache), p, kwargs...)
 end
 function SciMLBase.reinit!(cache::AbstractNonlinearSolveCache, u0; p = cache.p, kwargs...)
     p = _prepare_reinit_parameters(p, cache.p)
+    u0 = bounded_reinit_u0(cache, u0)
     return InternalAPI.reinit!(cache; u0, u = get_u(cache), p, kwargs...)
 end
 
