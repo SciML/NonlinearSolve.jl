@@ -13,6 +13,7 @@ using NonlinearSolveBase: NonlinearSolveBase, LinearSolveJLCache, LinearSolveRes
 
 Utils.is_extension_loaded(::Val{:LinearSolve}) = true
 
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
 const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
     nothing
 
@@ -27,11 +28,15 @@ function (cache::LinearSolveJLCache)(;
     linu !== nothing && NonlinearSolveBase.set_lincache_u!(cache, linu)
 
     linres = solve!(cache.lincache)
-    if linres.retcode === ReturnCode.Failure || linres.retcode === SINGULAR_RETCODE
-        return LinearSolveResult(; linres.u, success = false)
+    retcode = linres.retcode
+    success = if retcode === ReturnCode.Infeasible
+        # SimpleGMRES can supply a usable partial Newton direction on a singular system.
+        cache.lincache.alg isa LinearSolve.SimpleGMRES && all(isfinite, linres.u)
     else
-        return LinearSolveResult(; linres.u)
+        retcode !== ReturnCode.Failure && retcode !== SINGULAR_RETCODE &&
+            retcode !== ReturnCode.APosterioriSafetyFailure
     end
+    return LinearSolveResult(; linres.u, success, retcode)
 end
 
 function NonlinearSolveBase.needs_square_A(linsolve::SciMLLinearSolveAlgorithm, ::Any)
