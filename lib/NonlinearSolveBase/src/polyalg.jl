@@ -477,19 +477,15 @@ function build_solution_less_specialize(
     )
 end
 
-# SciMLBase ≥ 3.51 appends the return code type to `NonlinearSolution`'s parameters.
-let retcode_param = fieldtype(SciMLBase.NonlinearSolution, :retcode) === ReturnCode.T ?
-        () : (:(typeof(retcode)),)
-    @eval function less_specialized_solution(
-            ::Type{O}, u, resid, prob, alg, retcode, original, left, right, stats, trace
-        ) where {O}
-        return SciMLBase.NonlinearSolution{
-            eltype(eltype(u)), ndims(u), typeof(u), typeof(resid), typeof(prob),
-            typeof(alg), O, typeof(left), typeof(stats), typeof(trace), $(retcode_param...),
-        }(
-            u, resid, prob, alg, retcode, original, left, right, stats, trace
-        )
-    end
+function less_specialized_solution(
+        ::Type{O}, u, resid, prob, alg, retcode, original, left, right, stats, trace
+    ) where {O}
+    return SciMLBase.NonlinearSolution{
+        eltype(eltype(u)), ndims(u), typeof(u), typeof(resid), typeof(prob),
+        typeof(alg), O, typeof(left), typeof(stats), typeof(trace), typeof(retcode),
+    }(
+        u, resid, prob, alg, retcode, original, left, right, stats, trace
+    )
 end
 
 function findmin_caches(prob::AbstractNonlinearProblem, caches)

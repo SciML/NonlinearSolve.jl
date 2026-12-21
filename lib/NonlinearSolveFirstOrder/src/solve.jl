@@ -491,19 +491,20 @@ function InternalAPI.step!(
 
     δu, descent_intermediates = descent_result.δu, descent_result.extras
 
-    # `@trace if` expands to closures that box locals; keep it off the host path so
-    # Trim/JET see ordinary branching. Under compile, success is a traced Bool.
     α = if ReactantCore.within_compile()
-        _step_after_descent_traced!(
-            cache, J, δu, descent_intermediates, descent_result.success,
-            has_forcing, defer_residual, policy_driven
-        )
+        α_traced = NonlinearSolveBase.maybe_traced(false)
+        ReactantCore.@trace track_numbers = false if descent_result.success
+            α_traced = _perform_first_order_step!(
+                cache, J, δu, descent_intermediates, has_forcing, defer_residual, policy_driven
+            )
+        end
+        α_traced
     elseif descent_result.success
         _perform_first_order_step!(
             cache, J, δu, descent_intermediates, has_forcing, defer_residual, policy_driven
         )
     else
-        _reject_first_order_descent!(cache)
+        cache.make_new_jacobian = jacobian_is_stale(cache.jacobian_reuse_cache)
         false
     end
     # The line search asked for a retry on a fresh Jacobian; that step already finished.
@@ -524,27 +525,6 @@ function InternalAPI.step!(
 
     NonlinearSolveBase.callback_into_cache!(cache)
 
-    return nothing
-end
-
-function _step_after_descent_traced!(
-        cache, J, δu, descent_intermediates, success,
-        has_forcing, defer_residual, policy_driven
-    )
-    α = NonlinearSolveBase.maybe_traced(false)
-    ReactantCore.@trace track_numbers = false if success
-        α = _perform_first_order_step!(
-            cache, J, δu, descent_intermediates, has_forcing, defer_residual, policy_driven
-        )
-    else
-        _reject_first_order_descent!(cache)
-    end
-    return α
-end
-
-function _reject_first_order_descent!(cache)
-    ReactantCore.within_compile() && return nothing
-    cache.make_new_jacobian = jacobian_is_stale(cache.jacobian_reuse_cache)
     return nothing
 end
 
@@ -605,45 +585,42 @@ function _perform_first_order_step!(
                 fu_new = InternalAPI.solve!(
                 cache.trustregion_cache, J, cache.fu, cache.u, δu, descent_intermediates
             )
-            if ReactantCore.within_compile()
-                if NonlinearSolveBase.get_postcondition(cache) === nothing
+            compiling = ReactantCore.within_compile()
+            if NonlinearSolveBase.get_postcondition(cache) === nothing
+                if compiling
                     cache.u = _accept_trial!!(cache.u, u_new, tr_accepted)
                     cache.fu = _accept_trial!!(cache.fu, fu_new, tr_accepted)
-                else
-                    _apply_accepted_trial_traced!(cache, u_new, tr_accepted)
+                elseif tr_accepted
+                    @bb copyto!(cache.u, u_new)
+                    @bb copyto!(cache.fu, fu_new)
                 end
+            elseif compiling
+                _apply_accepted_trial_traced!(cache, u_new, tr_accepted)
+            elseif tr_accepted
+                @bb copyto!(cache.u, u_new)
+                cache.u = NonlinearSolveBase.apply_postcondition!!(
+                    cache.u, cache.u_cache, cache
+                )
+                Utils.evaluate_f!(cache, cache.u, cache.p)
+            end
+            if compiling
                 α = tr_accepted
                 # Jacobian reuse is disabled under compile; treat the step as accepted.
                 accepted_step = true
-                if hasfield(typeof(cache.trustregion_cache), :shrink_counter) &&
-                        cache.max_shrink_times < typemax(Int)
-                    exceeded = cache.trustregion_cache.shrink_counter > cache.max_shrink_times
-                    cache.retcode = ifelse(
-                        exceeded, ReturnCode.ShrinkThresholdExceeded, cache.retcode
-                    )
-                    cache.force_stop = exceeded | cache.force_stop
-                end
             elseif tr_accepted
-                @bb copyto!(cache.u, u_new)
-                if NonlinearSolveBase.get_postcondition(cache) === nothing
-                    @bb copyto!(cache.fu, fu_new)
-                else
-                    cache.u = NonlinearSolveBase.apply_postcondition!!(
-                        cache.u, cache.u_cache, cache
-                    )
-                    Utils.evaluate_f!(cache, cache.u, cache.p)
-                end
                 α = true
                 accepted_step = true
             else
                 α = false
                 cache.make_new_jacobian = jacobian_is_stale(cache.jacobian_reuse_cache)
             end
-            if !ReactantCore.within_compile() &&
-                    hasfield(typeof(cache.trustregion_cache), :shrink_counter) &&
-                    cache.trustregion_cache.shrink_counter > cache.max_shrink_times
-                cache.retcode = ReturnCode.ShrinkThresholdExceeded
-                cache.force_stop = true
+            if hasfield(typeof(cache.trustregion_cache), :shrink_counter) &&
+                    cache.max_shrink_times < typemax(Int)
+                exceeded = cache.trustregion_cache.shrink_counter > cache.max_shrink_times
+                cache.retcode = ifelse(
+                    exceeded, ReturnCode.ShrinkThresholdExceeded, cache.retcode
+                )
+                cache.force_stop = exceeded | cache.force_stop
             end
         end
     elseif cache.globalization isa Val{:None}

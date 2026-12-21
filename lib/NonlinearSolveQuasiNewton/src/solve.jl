@@ -318,90 +318,19 @@ end
 function InternalAPI.step!(
         cache::QuasiNewtonCache; recompute_jacobian::Union{Nothing, Bool} = nothing
     )
+    compiling = ReactantCore.within_compile()
     new_jacobian = true
-    @static_timeit cache.timer "jacobian init/reinit" begin
-        # `nsteps` is traced under Reactant; keep host early-returns and isolate
-        # the compile path so Trim/JET does not see `@trace if` boxing.
-        J = if ReactantCore.within_compile()
+    J = @static_timeit cache.timer "jacobian init/reinit" begin
+        if compiling
             _quasi_newton_jacobian_traced!(cache, recompute_jacobian)
-        elseif cache.nsteps == 0  # The first step always uses the initialization cache
-            # A polyalgorithm with `alias_u0 = true` shares `u` between its subcaches.
-            force_refresh = recompute_jacobian === true ||
-                !all(isequal.(cache.u, cache.u_cache))
-            validate_initial_jacobian!(
-                cache.initialization_cache, cache.p, force_refresh, recompute_jacobian === nothing
-            )
-            J_init = InternalAPI.solve!(
-                cache.initialization_cache, cache.fu, cache.u, Val(false)
-            )
-            if Utils.unwrap_val(NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache))
-                if NonlinearSolveBase.jacobian_initialized_preinverted(
-                        cache.initialization_cache.alg
-                    )
-                    cache.J = J_init
-                else
-                    cache.J = Utils.linsolve_identity!!(cache.linsolve_workspace, J_init)
-                end
-            else
-                if NonlinearSolveBase.jacobian_initialized_preinverted(
-                        cache.initialization_cache.alg
-                    )
-                    cache.J = Utils.linsolve_identity!!(cache.linsolve_workspace, J_init)
-                else
-                    cache.J = J_init
-                end
-            end
-            cache.steps_since_last_reset += 1
-            cache.J
         else
-            countable_reinit = false
-            if cache.force_reinit
-                reinit, countable_reinit = true, true
-                cache.force_reinit = false
-            elseif recompute_jacobian === nothing
-                # Standard Step
-                reinit = InternalAPI.solve!(
-                    cache.reinit_rule_cache, cache.J, cache.fu, cache.u, SciMLBase.get_du(cache)
-                )
-                reinit && (countable_reinit = true)
-            elseif recompute_jacobian
-                reinit = true  # Force ReInitialization: Don't count towards resetting
-            else
-                new_jacobian = false # Jacobian won't be updated in this step
-                reinit = false       # Override Checks: Unsafe operation
-            end
-
-            if countable_reinit
-                cache.nresets += 1
-                if cache.nresets ≥ cache.max_resets
-                    cache.retcode = ReturnCode.ConvergenceFailure
-                    cache.force_stop = true
-                    return
-                end
-            end
-
-            if reinit
-                J_init = InternalAPI.solve!(
-                    cache.initialization_cache, cache.fu, cache.u, Val(true)
-                )
-                cache.J = Utils.unwrap_val(NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache)) ?
-                    Utils.linsolve_identity!!(cache.linsolve_workspace, J_init) : J_init
-                cache.steps_since_last_reset = 0
-                cache.J
-            else
-                cache.steps_since_last_reset += 1
-                cache.J
-            end
+            _j, new_jacobian, stop = _quasi_newton_jacobian_host!(cache, recompute_jacobian)
+            stop && return nothing
+            _j
         end
     end
 
-    if ReactantCore.within_compile()
-        # Do not wrap descent/update in `@trace if`: Reactant would try to
-        # `set_mlir_data!` on `Diagonal` / `BroydenLowRankJacobian` wrappers.
-        _quasi_newton_descent_and_update_traced!(cache, J, new_jacobian)
-        return nothing
-    end
-
+    already_stopped = cache.force_stop
     @static_timeit cache.timer "descent" begin
         if cache.trustregion_cache !== nothing &&
                 hasfield(typeof(cache.trustregion_cache), :trust_region)
@@ -416,11 +345,9 @@ function InternalAPI.step!(
         end
     end
 
-    if !descent_result.linsolve_success
+    linsolve_fail = !descent_result.linsolve_success
+    if !compiling && linsolve_fail
         if (new_jacobian && cache.steps_since_last_reset == 0) || cache.nsteps == 0
-            # Extremely pathological case. Jacobian was just initialized/reset and linear
-            # solve failed. Should ideally never happen in practice unless true jacobian init
-            # is used.
             cache.retcode = if hasfield(typeof(descent_result), :linsolve_retcode) &&
                     descent_result.linsolve_retcode === SINGULAR_RETCODE
                 descent_result.linsolve_retcode
@@ -428,25 +355,43 @@ function InternalAPI.step!(
                 ReturnCode.InternalLinearSolveFailed
             end
             cache.force_stop = true
-            return
-        else
-            # Force a reinit because the problem is currently un-solvable
-
-            @SciMLMessage("Linear Solve Failed but Jacobian information is not current. Retrying with updated Jacobian. \
-                Retrying with updated Jacobian.", cache.verbose, :linsolve_failed_noncurrent)
-
-            cache.force_reinit = true
-            InternalAPI.step!(cache; recompute_jacobian = true)
-            return
+            return nothing
         end
+        @SciMLMessage("Linear Solve Failed but Jacobian information is not current. Retrying with updated Jacobian. \
+            Retrying with updated Jacobian.", cache.verbose, :linsolve_failed_noncurrent)
+        cache.force_reinit = true
+        InternalAPI.step!(cache; recompute_jacobian = true)
+        return nothing
+    elseif compiling
+        pathology = (!already_stopped) & linsolve_fail & new_jacobian &
+            (cache.steps_since_last_reset == 0)
+        cache.retcode = NonlinearSolveBase.select(
+            pathology, ReturnCode.InternalLinearSolveFailed, cache.retcode
+        )
+        cache.force_stop = cache.force_stop | pathology
+        cache.force_reinit = cache.force_reinit |
+            NonlinearSolveBase.select(
+            (!already_stopped) & linsolve_fail & !pathology, true, false
+        )
     end
 
     δu, descent_intermediates = descent_result.δu, descent_result.extras
-
-    α = if descent_result.success
-        α_host = _quasi_newton_apply_descent!(cache, J, δu, descent_intermediates)
+    can_apply = (!cache.force_stop) & descent_result.success & !linsolve_fail
+    α = if compiling
+        # Do not wrap descent/update in `@trace if`: Reactant would try to
+        # `set_mlir_data!` on `Diagonal` / `BroydenLowRankJacobian` wrappers.
+        _α = _quasi_newton_after_descent_traced!(
+            cache, J, δu, descent_intermediates, can_apply
+        )
+        cache.force_reinit = cache.force_reinit |
+            NonlinearSolveBase.select(
+            !can_apply & !cache.force_stop & !linsolve_fail, true, false
+        )
+        _α
+    elseif descent_result.success
+        _α = _quasi_newton_apply_descent!(cache, J, δu, descent_intermediates)
         NonlinearSolveBase.check_and_update!(cache, cache.fu, cache.u, cache.u_cache)
-        α_host
+        _α
     else
         cache.force_reinit = true
         false
@@ -458,7 +403,7 @@ function InternalAPI.step!(
     )
     @bb copyto!(cache.u_cache, cache.u)
 
-    if (
+    if !compiling && (
             cache.force_stop || cache.force_reinit ||
                 (recompute_jacobian !== nothing && !recompute_jacobian)
         )
@@ -467,51 +412,87 @@ function InternalAPI.step!(
     end
 
     @static_timeit cache.timer "jacobian update" begin
-        cache.J = InternalAPI.solve!(
+        J_new = InternalAPI.solve!(
             cache.update_rule_cache, cache.J, cache.fu, cache.u, δu
         )
+        if compiling
+            _quasi_newton_install_jacobian!(cache, J_new)
+        else
+            cache.J = J_new
+        end
         NonlinearSolveBase.callback_into_cache!(cache)
     end
 
     return nothing
 end
 
-function _quasi_newton_prepared_jacobian(cache, J_init)
-    return if Utils.unwrap_val(NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache))
-        if NonlinearSolveBase.jacobian_initialized_preinverted(
-                cache.initialization_cache.alg
-            )
-            return J_init
-        else
-            return Utils.linsolve_identity!!(cache.linsolve_workspace, J_init)
-        end
+function _quasi_newton_jacobian_host!(cache, recompute_jacobian)
+    new_jacobian = true
+    if cache.nsteps == 0  # The first step always uses the initialization cache
+        # A polyalgorithm with `alias_u0 = true` shares `u` between its subcaches.
+        force_refresh = recompute_jacobian === true ||
+            !all(isequal.(cache.u, cache.u_cache))
+        validate_initial_jacobian!(
+            cache.initialization_cache, cache.p, force_refresh, recompute_jacobian === nothing
+        )
+        J_init = InternalAPI.solve!(
+            cache.initialization_cache, cache.fu, cache.u, Val(false)
+        )
+        cache.J = _quasi_newton_prepared_jacobian(cache, J_init)
+        cache.steps_since_last_reset += 1
+        return cache.J, new_jacobian, false
+    end
+
+    countable_reinit = false
+    if cache.force_reinit
+        reinit, countable_reinit = true, true
+        cache.force_reinit = false
+    elseif recompute_jacobian === nothing
+        reinit = InternalAPI.solve!(
+            cache.reinit_rule_cache, cache.J, cache.fu, cache.u, SciMLBase.get_du(cache)
+        )
+        reinit && (countable_reinit = true)
+    elseif recompute_jacobian
+        reinit = true  # Force ReInitialization: Don't count towards resetting
     else
-        if NonlinearSolveBase.jacobian_initialized_preinverted(
-                cache.initialization_cache.alg
-            )
-            return Utils.linsolve_identity!!(cache.linsolve_workspace, J_init)
-        else
-            return J_init
+        new_jacobian = false # Jacobian won't be updated in this step
+        reinit = false       # Override Checks: Unsafe operation
+    end
+
+    if countable_reinit
+        cache.nresets += 1
+        if cache.nresets ≥ cache.max_resets
+            cache.retcode = ReturnCode.ConvergenceFailure
+            cache.force_stop = true
+            return cache.J, new_jacobian, true
         end
     end
+
+    if reinit
+        J_init = InternalAPI.solve!(
+            cache.initialization_cache, cache.fu, cache.u, Val(true)
+        )
+        cache.J = Utils.unwrap_val(NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache)) ?
+            Utils.linsolve_identity!!(cache.linsolve_workspace, J_init) : J_init
+        cache.steps_since_last_reset = 0
+    else
+        cache.steps_since_last_reset += 1
+    end
+    return cache.J, new_jacobian, false
 end
 
-function _quasi_newton_set_initialized_jacobian!(cache, J_init)
-    cache.J = _quasi_newton_prepared_jacobian(cache, J_init)
-    return cache.J
-end
-
-function _quasi_newton_unwrap_diag_jacobian(J)
-    return J isa Diagonal ? J.diag : J
+function _quasi_newton_prepared_jacobian(cache, J_init)
+    store_inv = Utils.unwrap_val(NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache))
+    init_preinv = NonlinearSolveBase.jacobian_initialized_preinverted(cache.initialization_cache.alg)
+    return store_inv != init_preinv ?
+        Utils.linsolve_identity!!(cache.linsolve_workspace, J_init) : J_init
 end
 
 function _quasi_newton_install_jacobian!(cache, J_set)
     if cache.J isa Diagonal && J_set isa Diagonal && cache.J !== J_set
         copyto!(cache.J.diag, J_set.diag)
-    elseif cache.J isa BroydenLowRankJacobian
+    elseif cache.J isa BroydenLowRankJacobian || cache.J === J_set
         nothing  # Low-rank reinit mutates cache.J in place via initialization
-    elseif cache.J === J_set
-        nothing
     elseif !(cache.J isa Number) && ArrayInterface.can_setindex(cache.J)
         copyto!(cache.J, J_set)
     else
@@ -544,16 +525,22 @@ function _quasi_newton_jacobian_traced!(cache, recompute_jacobian)
     cache.force_stop = cache.force_stop | exceeded
 
     do_reinit = should_reinit & !exceeded
-    # First step must install (and invert) the initialized Jacobian: store-inverse
-    # descent treats `J` as J⁻¹, so leaving `αI` / `J(u0)` uninverted scales δu wrong.
-    # Later-step reinit is gated by `do_reinit` (already false when `is_first`).
-    _quasi_newton_maybe_reinit_traced!(cache, is_first, do_reinit)
-    return cache.J
-end
-
-function _quasi_newton_maybe_reinit_traced!(cache, is_first, do_reinit)
     if cache.J isa BroydenLowRankJacobian
-        _quasi_newton_reinit_lbroyden_traced!(cache, is_first, do_reinit)
+        J = cache.J
+        α = Utils.initial_jacobian_scaling_alpha(
+            cache.initialization_cache.alg.alpha, cache.u, cache.fu,
+            cache.initialization_cache.internalnorm
+        )
+        inv_α = oftype(J.alpha, inv(α))
+        do_reset = (!is_first) & do_reinit
+        J.idx = ifelse(do_reset, zero(J.idx), J.idx)
+        J.alpha = ifelse(do_reset, inv_α, J.alpha)
+        zU, zV = zero(eltype(J.U)), zero(eltype(J.Vᵀ))
+        @. J.U = ifelse(do_reset, zU, J.U)
+        @. J.Vᵀ = ifelse(do_reset, zV, J.Vᵀ)
+        cache.steps_since_last_reset = ifelse(
+            do_reset, zero(cache.steps_since_last_reset), cache.steps_since_last_reset + 1
+        )
     else
         ReactantCore.@trace track_numbers = false if is_first
             _quasi_newton_initialize_traced!(cache, Val(false))
@@ -565,87 +552,13 @@ function _quasi_newton_maybe_reinit_traced!(cache, is_first, do_reinit)
             cache.steps_since_last_reset = cache.steps_since_last_reset + 1
         end
     end
-    return nothing
+    return cache.J
 end
 
-function _quasi_newton_reinit_lbroyden_traced!(cache, is_first, do_reinit)
-    J = cache.J
-    α = Utils.initial_jacobian_scaling_alpha(
-        cache.initialization_cache.alg.alpha, cache.u, cache.fu,
-        cache.initialization_cache.internalnorm
-    )
-    inv_α = oftype(J.alpha, inv(α))
-    # Low-rank caches seed the inverse scaling at construction; first-step install
-    # would be a no-op via `_quasi_newton_install_jacobian!`.
-    zero_idx = zero(J.idx)
-    do_reset = (!is_first) & do_reinit
-    J.idx = ifelse(do_reset, zero_idx, J.idx)
-    J.alpha = ifelse(do_reset, inv_α, J.alpha)
-    zU = zero(eltype(J.U))
-    zV = zero(eltype(J.Vᵀ))
-    @. J.U = ifelse(do_reset, zU, J.U)
-    @. J.Vᵀ = ifelse(do_reset, zV, J.Vᵀ)
-    cache.steps_since_last_reset = ifelse(
-        do_reset, zero(cache.steps_since_last_reset), cache.steps_since_last_reset + 1
-    )
-    return nothing
-end
-
+# Keep `J_init` out of `@trace if` captures so Reactant does not call `set_mlir_data!` on `Diagonal`.
 function _quasi_newton_initialize_traced!(cache, reinit)
     J_init = InternalAPI.solve!(cache.initialization_cache, cache.fu, cache.u, reinit)
-    J_set = _quasi_newton_prepared_jacobian(cache, J_init)
-    _quasi_newton_install_jacobian!(cache, J_set)
-    return nothing
-end
-
-function _quasi_newton_descent_and_update_traced!(cache, J, new_jacobian)
-    already_stopped = cache.force_stop
-    @static_timeit cache.timer "descent" begin
-        if cache.trustregion_cache !== nothing &&
-                hasfield(typeof(cache.trustregion_cache), :trust_region)
-            descent_result = InternalAPI.solve!(
-                cache.descent_cache, J, cache.fu, cache.u; new_jacobian,
-                cache.trustregion_cache.trust_region, cache.kwargs...
-            )
-        else
-            descent_result = InternalAPI.solve!(
-                cache.descent_cache, J, cache.fu, cache.u; new_jacobian, cache.kwargs...
-            )
-        end
-    end
-    linsolve_fail = !descent_result.linsolve_success
-    pathology = (!already_stopped) & linsolve_fail & new_jacobian &
-        (cache.steps_since_last_reset == 0)
-    cache.retcode = NonlinearSolveBase.select(
-        pathology, ReturnCode.InternalLinearSolveFailed, cache.retcode
-    )
-    cache.force_stop = cache.force_stop | pathology
-    cache.force_reinit = cache.force_reinit |
-        NonlinearSolveBase.select(
-        (!already_stopped) & linsolve_fail & !pathology, true, false
-    )
-    δu, descent_intermediates = descent_result.δu, descent_result.extras
-    can_apply = (!cache.force_stop) & descent_result.success & !linsolve_fail
-    α = _quasi_newton_after_descent_traced!(
-        cache, J, δu, descent_intermediates, can_apply
-    )
-    cache.force_reinit = cache.force_reinit |
-        NonlinearSolveBase.select(
-        !can_apply & !cache.force_stop & !linsolve_fail, true, false
-    )
-    update_trace!(
-        cache, α;
-        uses_jac_inverse = NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache)
-    )
-    @bb copyto!(cache.u_cache, cache.u)
-    NonlinearSolveBase.callback_into_cache!(cache)
-    @static_timeit cache.timer "jacobian update" begin
-        J_new = InternalAPI.solve!(
-            cache.update_rule_cache, cache.J, cache.fu, cache.u, δu
-        )
-        _quasi_newton_install_jacobian!(cache, J_new)
-        NonlinearSolveBase.callback_into_cache!(cache)
-    end
+    _quasi_newton_install_jacobian!(cache, _quasi_newton_prepared_jacobian(cache, J_init))
     return nothing
 end
 
@@ -728,8 +641,6 @@ function _quasi_newton_after_descent_traced!(cache, J, δu, descent_intermediate
     ReactantCore.@trace track_numbers = false if success
         α = _quasi_newton_apply_descent!(cache, J, δu, descent_intermediates)
         NonlinearSolveBase.check_and_update!(cache, cache.fu, cache.u, cache.u_cache)
-    else
-        α = NonlinearSolveBase.maybe_traced(false)
     end
     return α
 end

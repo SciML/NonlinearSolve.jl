@@ -56,7 +56,7 @@ NonlinearSolveBase.supports_postcondition(::GeneralizedDFSane) = true
 
     # Counters
     stats::NLStats
-    nsteps
+    nsteps::Int
     maxiters::Int
     maxtime
 
@@ -67,8 +67,8 @@ NonlinearSolveBase.supports_postcondition(::GeneralizedDFSane) = true
     # Termination & Tracking
     termination_cache
     trace
-    retcode
-    force_stop
+    retcode::ReturnCode.T
+    force_stop::Bool
     kwargs
 
     initializealg
@@ -94,11 +94,11 @@ function InternalAPI.reinit_self!(
 
     if cache.alg.σ_1 === nothing
         σ_n = Utils.safe_dot(cache.u, cache.u) / Utils.safe_dot(cache.u, cache.fu)
-        abs_σ = abs(σ_n)
-        in_bounds = (cache.alg.σ_min ≤ abs_σ) & (abs_σ ≤ cache.alg.σ_max)
-        test_norm = NonlinearSolveBase.L2_NORM(cache.fu)
-        σ_clamped = clamp(inv(test_norm), T(1), T(1.0e5))
-        σ_n = ifelse(in_bounds, σ_n, σ_clamped)
+        # Spectral parameter bounds check
+        if !(cache.alg.σ_min ≤ abs(σ_n) ≤ cache.alg.σ_max)
+            test_norm = NonlinearSolveBase.L2_NORM(cache.fu)
+            σ_n = clamp(inv(test_norm), T(1), T(1.0e5))
+        end
     else
         σ_n = T(cache.alg.σ_1)
     end
@@ -114,11 +114,11 @@ function InternalAPI.reinit_self!(
     )
 
     InternalAPI.reinit!(cache.stats)
-    cache.nsteps = NonlinearSolveBase.maybe_traced(0)
+    cache.nsteps = 0
     cache.maxiters = maxiters
     cache.maxtime = maxtime
-    cache.force_stop = NonlinearSolveBase.maybe_traced(false)
-    cache.retcode = NonlinearSolveBase.maybe_traced(ReturnCode.Default)
+    cache.force_stop = false
+    cache.retcode = ReturnCode.Default
     return
 end
 
@@ -131,6 +131,13 @@ function SciMLBase.__init(
         maxtime = nothing, verbose = NonlinearVerbosity(),
         initializealg = NonlinearSolveBase.NonlinearSolveDefaultInit(), kwargs...
     )
+    if NonlinearSolveBase.within_compile()
+        throw(
+            ArgumentError(
+                "DFSane does not yet integrate the traced non-monotone line search under Reactant compilation."
+            )
+        )
+    end
     if haskey(kwargs, :alias_u0)
         alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = kwargs[:alias_u0])
     end
@@ -167,12 +174,11 @@ function SciMLBase.__init(
 
         if alg.σ_1 === nothing
             σ_n = Utils.safe_dot(u, u) / Utils.safe_dot(u, fu)
-            # Spectral parameter bounds check (`&` / `ifelse`: σ_n may be traced)
-            abs_σ = abs(σ_n)
-            in_bounds = (alg.σ_min ≤ abs_σ) & (abs_σ ≤ alg.σ_max)
-            test_norm = NonlinearSolveBase.L2_NORM(fu)
-            σ_clamped = clamp(inv(test_norm), T(1), T(1.0e5))
-            σ_n = ifelse(in_bounds, σ_n, σ_clamped)
+            # Spectral parameter bounds check
+            if !(alg.σ_min ≤ abs(σ_n) ≤ alg.σ_max)
+                test_norm = NonlinearSolveBase.L2_NORM(fu)
+                σ_n = clamp(inv(test_norm), T(1), T(1.0e5))
+            end
         else
             σ_n = T(alg.σ_1)
         end
@@ -190,9 +196,8 @@ function SciMLBase.__init(
         cache = GeneralizedDFSaneCache(
             fu, fu_cache, u, u_cache, prob.p, du, alg, prob,
             σ_n, T(alg.σ_min), T(alg.σ_max),
-            linesearch_cache, stats, NonlinearSolveBase.maybe_traced(0), maxiters, maxtime,
-            timer, 0.0, tc_cache, trace, NonlinearSolveBase.maybe_traced(ReturnCode.Default),
-            NonlinearSolveBase.maybe_traced(false), kwargs, initializealg, verbose
+            linesearch_cache, stats, 0, maxiters, maxtime, timer, 0.0,
+            tc_cache, trace, ReturnCode.Default, false, kwargs, initializealg, verbose
         )
         NonlinearSolveBase.run_initialization!(cache)
     end
@@ -209,24 +214,14 @@ function InternalAPI.step!(
               `recompute_jacobian`"
     end
 
-    if ReactantCore.within_compile()
-        throw(
-            ArgumentError(
-                "DFSane does not yet integrate the traced non-monotone line search under Reactant compilation."
-            )
-        )
-    end
-
     @static_timeit cache.timer "descent" begin
         @bb @. cache.du = -cache.σ_n * cache.fu
     end
 
     @static_timeit cache.timer "linesearch" begin
         linesearch_sol = CommonSolve.solve!(cache.linesearch_cache, cache.u, cache.du)
-        α, linesearch_failed = (
-            linesearch_sol.step_size,
-            !SciMLBase.successful_retcode(linesearch_sol.retcode),
-        )
+        linesearch_failed = !SciMLBase.successful_retcode(linesearch_sol.retcode)
+        α = linesearch_sol.step_size
     end
 
     if linesearch_failed
@@ -253,6 +248,7 @@ function InternalAPI.step!(
         cache.σ_n = Utils.safe_dot(cache.u_cache, cache.u_cache) /
             Utils.safe_dot(cache.u_cache, cache.fu_cache)
 
+        # Spectral parameter bounds check
         if !(cache.σ_min ≤ abs(cache.σ_n) ≤ cache.σ_max)
             test_norm = NonlinearSolveBase.L2_NORM(cache.fu)
             T = eltype(cache.σ_n)

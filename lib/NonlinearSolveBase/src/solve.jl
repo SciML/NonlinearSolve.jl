@@ -376,19 +376,10 @@ function _run_cache_to_completion!(
         _observe_nonlinear_step!(step_observer, cache)
     end
 
-    if ReactantCore.within_compile()
-        _finalize_initialized_cache!(cache, initialized)
-    elseif initialized
-        _finalize_cache!(cache)
-    end
-    return cache
-end
-
-function _finalize_initialized_cache!(cache, initialized)
     ReactantCore.@trace track_numbers = false if initialized
         _finalize_cache!(cache)
     end
-    return nothing
+    return cache
 end
 
 function _finalize_cache!(cache)

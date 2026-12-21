@@ -258,119 +258,65 @@ function InternalAPI.solve!(
         LinearAlgebra.norm(v, Inf)
     end
 
-    if ReactantCore.within_compile()
-        return _solve_levenberg_marquardt_trust_region_traced!(
-            cache, fu, u, δu, v, velocity_scale
-        )
-    end
-
-    cache.last_step_accepted = false
-    @bb @. cache.u_cache = u + δu
-    finite_iterate = cache.u_cache isa Number ? isfinite(cache.u_cache) :
-        all(isfinite, cache.u_cache)
-    if !finite_iterate || !isfinite(velocity_scale)
-        return false, cache.u_cache, fu
-    end
-
-    cache.fu_cache = Utils.evaluate_f!!(cache.f, cache.fu_cache, cache.u_cache, cache.p)
-    cache.stats.nf += 1
-    finite_residual = cache.fu_cache isa Number ? isfinite(cache.fu_cache) :
-        all(isfinite, cache.fu_cache)
-    finite_residual || return false, cache.u_cache, cache.fu_cache
-
-    loss = cache.internalnorm(cache.fu_cache)
-    loss_old = cache.internalnorm(fu)
-
-    cache.last_step_accepted = if !isfinite(loss)
-        false
-    elseif loss < loss_old
-        true
-    else
-        velocity_scale_old = cache.velocity_scale_old
-        β = if iszero(velocity_scale_old) || iszero(velocity_scale)
-            zero(velocity_scale)
-        else
-            # Scale first so the Euclidean lengths are representable before normalization.
-            v_unit = v ./ velocity_scale
-            v_old_unit = cache.v_cache ./ velocity_scale_old
-            norm_v = LinearAlgebra.norm(v_unit)
-            norm_v_old = LinearAlgebra.norm(v_old_unit)
-            @bb @. v_unit = v_unit / norm_v
-            @bb @. v_old_unit = v_old_unit / norm_v_old
-            clamp(real(dot(v_unit, v_old_unit)), -1, 1)
-        end
-        if loss == loss_old
-            β ≥ 0 && cache.u_cache != u
-        else
-            β > 0 && cache.β_uphill > 0 && (1 - β)^cache.β_uphill * loss < loss_old
-        end
-    end
-    if cache.last_step_accepted
-        cache.velocity_scale_old = velocity_scale
-        @bb copyto!(cache.v_cache, v)
-    end
-
-    return cache.last_step_accepted, cache.u_cache, cache.fu_cache
-end
-
-function _solve_levenberg_marquardt_trust_region_traced!(
-        cache::LevenbergMarquardtTrustRegionCache, fu, u, δu, v, velocity_scale
-    )
+    compiling = ReactantCore.within_compile()
     cache.u_cache = _trial_iterate!!(cache.u_cache, u, δu)
     finite_iterate = cache.u_cache isa Number ? isfinite(cache.u_cache) :
         all(isfinite, cache.u_cache)
     finite_velocity = isfinite(velocity_scale)
+    if !compiling && (!finite_iterate || !finite_velocity)
+        cache.last_step_accepted = false
+        return false, cache.u_cache, fu
+    end
+
     cache.fu_cache = Utils.evaluate_f!!(cache.f, cache.fu_cache, cache.u_cache, cache.p)
+    compiling || (cache.stats.nf += 1)
     finite_residual = cache.fu_cache isa Number ? isfinite(cache.fu_cache) :
         all(isfinite, cache.fu_cache)
+    if !compiling && !finite_residual
+        cache.last_step_accepted = false
+        return false, cache.u_cache, cache.fu_cache
+    end
+
     loss = cache.internalnorm(cache.fu_cache)
     loss_old = cache.internalnorm(fu)
-    accepted = _lm_traced_step_accepted(
-        cache, v, velocity_scale, u, loss, loss_old,
-        finite_iterate & finite_velocity & finite_residual
-    )
+    finite_trial = finite_iterate & finite_velocity & finite_residual & isfinite(loss)
+    downhill = loss < loss_old
+    accepted = if !compiling && (!finite_trial || downhill)
+        finite_trial
+    else
+        velocity_scale_old = cache.velocity_scale_old
+        scales_nonzero = !iszero(velocity_scale_old) & !iszero(velocity_scale)
+        β = _lm_alignment(v, cache.v_cache, velocity_scale, velocity_scale_old, scales_nonzero)
+        moved = cache.u_cache isa Number ? (cache.u_cache != u) : !all(cache.u_cache .== u)
+        equal_ok = (β ≥ 0) & moved
+        uphill_ok = (β > 0) & (cache.β_uphill > 0) &
+            ((1 - β)^cache.β_uphill * loss < loss_old)
+        finite_trial & (downhill | ifelse(loss == loss_old, equal_ok, uphill_ok))
+    end
     cache.last_step_accepted = accepted
-    cache.velocity_scale_old = ifelse(accepted, velocity_scale, cache.velocity_scale_old)
-    cache.v_cache = _accept_trial!!(cache.v_cache, v, accepted)
+    if compiling
+        cache.velocity_scale_old = ifelse(accepted, velocity_scale, cache.velocity_scale_old)
+        cache.v_cache = _accept_trial!!(cache.v_cache, v, accepted)
+    elseif accepted
+        cache.velocity_scale_old = velocity_scale
+        @bb copyto!(cache.v_cache, v)
+    end
     return accepted, cache.u_cache, cache.fu_cache
 end
 
-function _lm_traced_step_accepted(
-        cache, v, velocity_scale, u, loss, loss_old, finite_trial
-    )
-    velocity_scale_old = cache.velocity_scale_old
-    scales_nonzero = !iszero(velocity_scale_old) & !iszero(velocity_scale)
-    β = _lm_traced_alignment(v, cache.v_cache, velocity_scale, velocity_scale_old, scales_nonzero)
-    moved = _lm_iterate_moved(cache.u_cache, u)
-    downhill = loss < loss_old
-    equal_cost = loss == loss_old
-    equal_ok = (β ≥ 0) & moved
-    uphill_ok = (β > 0) & (cache.β_uphill > 0) &
-        ((1 - β)^cache.β_uphill * loss < loss_old)
-    return finite_trial & isfinite(loss) & (downhill | ifelse(equal_cost, equal_ok, uphill_ok))
-end
-
 # Scale before normalizing so the Euclidean lengths stay representable.
-function _lm_traced_alignment(v, v_old, velocity_scale, velocity_scale_old, scales_nonzero)
-    safe_scale = ifelse(scales_nonzero, velocity_scale, one(velocity_scale))
-    safe_scale_old = ifelse(scales_nonzero, velocity_scale_old, one(velocity_scale))
-    v_unit = _lm_unit_velocity(v, safe_scale)
-    v_old_unit = _lm_unit_velocity(v_old, safe_scale_old)
-    β = clamp(real(dot(v_unit, v_old_unit)), -1, 1)
-    return ifelse(scales_nonzero, β, zero(velocity_scale))
+function _lm_alignment(v, v_old, scale, scale_old, scales_nonzero)
+    safe_s = ifelse(scales_nonzero, scale, one(scale))
+    safe_s_old = ifelse(scales_nonzero, scale_old, one(scale))
+    u1 = v ./ safe_s
+    u2 = v_old ./ safe_s_old
+    n1 = LinearAlgebra.norm(u1)
+    n2 = LinearAlgebra.norm(u2)
+    u1 = u1 ./ ifelse(iszero(n1), one(n1), n1)
+    u2 = u2 ./ ifelse(iszero(n2), one(n2), n2)
+    β = clamp(real(dot(u1, u2)), -1, 1)
+    return ifelse(scales_nonzero, β, zero(scale))
 end
-
-function _lm_unit_velocity(v, scale)
-    scaled = _lm_divide_velocity(v, scale)
-    magnitude = LinearAlgebra.norm(scaled)
-    return _lm_divide_velocity(scaled, ifelse(iszero(magnitude), one(magnitude), magnitude))
-end
-
-_lm_divide_velocity(v::Number, scale) = v / scale
-_lm_divide_velocity(v, scale) = v ./ scale
-
-_lm_iterate_moved(u_new::Number, u) = u_new != u
-_lm_iterate_moved(u_new, u) = !all(u_new .== u)
 
 update_levenberg_marquardt_diagonal!!(y::Number, x::Number) = max(y, x)
 function update_levenberg_marquardt_diagonal!!(y::Diagonal, x::AbstractVecOrMat)
