@@ -51,7 +51,10 @@ end
 function _clamp_to_bounds(u, lb, ub)
     has_lb = isfinite(lb)
     has_ub = isfinite(ub)
-    eps_frac = eps(typeof(u))^(3 / 4)
+
+    # Note that this a Rational rather than `3 / 4` so that Float32 doesn't
+    # promote to Float64.
+    eps_frac = eps(typeof(u))^(3 // 4)
     if has_lb && has_ub
         # Margin scales with interval width
         margin = (ub - lb) * eps_frac

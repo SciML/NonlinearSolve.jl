@@ -11,12 +11,16 @@ alg = LevenbergMarquardt()
 
 @test !SciMLBase.allowsbounds(alg)
 
-@testset "solution within bounds" begin
-    prob = NonlinearLeastSquaresProblem(nf, u0, p; lb = [0.0, 0.0], ub = [10.0, 10.0])
+@testset "solution within bounds ($T)" for T in (Float64, Float32)
+    nf_T = NonlinearFunction(f; resid_prototype = zeros(T, 2))
+    prob = NonlinearLeastSquaresProblem(
+        nf_T, T.(u0), T.(p); lb = T[0.0, 0.0], ub = T[10.0, 10.0]
+    )
     sol = solve(prob, alg)
 
     @test SciMLBase.successful_retcode(sol)
-    @test sol.u ≈ [1.0, 2.0] atol = 1.0e-6
+    @test eltype(sol.u) == T
+    @test sol.u ≈ [1.0, 2.0] atol = (T == Float64 ? 1.0e-6 : 1.0e-4)
     @test all(sol.u .>= 0.0)
     @test all(sol.u .<= 10.0)
 end
