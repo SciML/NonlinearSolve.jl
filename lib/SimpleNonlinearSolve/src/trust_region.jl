@@ -154,30 +154,7 @@ function SciMLBase.__solve(
         prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
     )
 
-    # Set default trust region radius if not specified by user (lazy on host so
-    # explicit radii do not compute unused norms or extrema; traced select under compile).
-    if compiling
-        Δₘₐₓ = ifelse(iszero(Δₘₐₓ), max(L2_NORM(fx), maximum(x) - minimum(x)), Δₘₐₓ)
-        default_radius = if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
-            norm_x = L2_NORM(x)
-            ifelse(norm_x > 0, norm_x, one(T))
-        else
-            Δₘₐₓ / T(11)
-        end
-        Δ = ifelse(iszero(Δ), default_radius, Δ)
-    else
-        if iszero(Δₘₐₓ)
-            Δₘₐₓ = max(L2_NORM(fx), maximum(x) - minimum(x))
-        end
-        if iszero(Δ)
-            if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
-                norm_x = L2_NORM(x)
-                Δ = norm_x > 0 ? norm_x : one(T)
-            else
-                Δ = Δₘₐₓ / T(11)
-            end
-        end
-    end
+    Δ, Δₘₐₓ = _init_trust_radii(alg, fx, x, Δ, Δₘₐₓ, T)
 
     fₖ = norm_fx^2 / T(2)
     H = transpose(J) * J
@@ -252,10 +229,7 @@ function SciMLBase.__solve(
         end
 
         if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
-            expanded = t₂ * L2_NORM(δ)
-            if compiling
-                expanded = oftype(Δ, expanded)
-            end
+            expanded = Utils._typed_update(Δ, t₂ * L2_NORM(δ))
             Δ = ifelse(r > η₃, expanded, ifelse(r > T(0.5), max(Δ, expanded), Δ))
         end
         iterations += 1
@@ -270,21 +244,33 @@ function SciMLBase.__solve(
     )
 end
 
+function _init_trust_radii(alg, fx, x, Δ, Δₘₐₓ, ::Type{T}) where {T}
+    compiling = ReactantCore.within_compile()
+    if compiling || iszero(Δₘₐₓ)
+        default_max = max(L2_NORM(fx), maximum(x) - minimum(x))
+        Δₘₐₓ = ifelse(iszero(Δₘₐₓ), default_max, Δₘₐₓ)
+    end
+    if compiling || iszero(Δ)
+        default_r = if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
+            norm_x = L2_NORM(x)
+            ifelse(norm_x > 0, norm_x, one(T))
+        else
+            Δₘₐₓ / T(11)
+        end
+        Δ = ifelse(iszero(Δ), default_r, Δ)
+    end
+    return Δ, Δₘₐₓ
+end
+
 function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
     (; δsd, δN_δsd, δN) = cache
     compiling = ReactantCore.within_compile()
 
     # Reactant tests triangularity on a materialized matrix during the linear solve.
-    if compiling && J isa AbstractMatrix && !(J isa DenseMatrix)
-        J = copy(J)
-    end
+    compiling && J isa AbstractMatrix && !(J isa DenseMatrix) && (J = copy(J))
 
-    # Compute the Newton step
-    δN_dir = if compiling
-        Utils.compiled_linear_solve(J, NLBUtils.safe_vec(f))
-    else
+    δN_dir = compiling ? Utils.compiled_linear_solve(J, NLBUtils.safe_vec(f)) :
         J \ NLBUtils.safe_vec(f)
-    end
     if compiling
         δN = oftype(δN, -NLBUtils.restructure(δN, δN_dir))
     else
@@ -292,13 +278,9 @@ function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
         @bb δN .*= -1
     end
 
-    # Under Reactant no branch can be taken on the traced norms, so every candidate step is
-    # formed and the result selected at the end; on the ordinary path the early returns
-    # avoid the extra work.
     newton_step = L2_NORM(δN) ≤ Δ
     !compiling && newton_step && return δN
 
-    # Calculate Cauchy point, optimum along the steepest descent direction
     if compiling
         δsd = oftype(δsd, -g)
     else
@@ -311,7 +293,6 @@ function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
         return δsd
     end
 
-    # Find the intersection point on the boundary
     @bb @. δN_δsd = δN - δsd
     dot_δN_δsd = dot(δN_δsd, δN_δsd)
     dot_δsd_δN_δsd = dot(δsd, δN_δsd)

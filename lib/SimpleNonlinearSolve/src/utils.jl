@@ -29,19 +29,7 @@ function identity_jacobian(u::Number, fu::Number, α = true)
 end
 function identity_jacobian(u, fu, α = true)
     J = NLBUtils.safe_similar(u, promote_type(eltype(u), eltype(fu)), length(fu), length(u))
-    if ReactantCore.within_compile()
-        J .= ifelse.(axes(J, 1) .== axes(J, 2)', α, zero(α))
-        return J
-    end
-    fill!(J, false)
-    if ArrayInterface.fast_scalar_indexing(J)
-        @simd ivdep for i in axes(J, 1)
-            @inbounds J[i, i] = α
-        end
-    else
-        J[diagind(J)] .= α
-    end
-    return J
+    return NLBUtils.make_identity!!(J, α)
 end
 function identity_jacobian(u::StaticArray, fu, α = true)
     return SMatrix{length(fu), length(u), promote_type(eltype(fu), eltype(u))}(I * α)
@@ -268,6 +256,8 @@ function compiled_linear_solve(J, b)
     J isa DenseMatrix || return J \ b
     return NLBUtils.traced_matrix_solve(J, b)
 end
+
+_typed_update(old, new) = ReactantCore.within_compile() ? oftype(old, new) : new
 
 compiled_model_buffer(::Number, ::Type{T}) where {T} = zero(T)
 compiled_model_buffer(x, ::Type{T}) where {T} = NLBUtils.safe_similar(x, T)
