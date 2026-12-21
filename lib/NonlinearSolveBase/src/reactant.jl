@@ -16,6 +16,8 @@ itself otherwise. Loop-carried scalars (`nsteps`, `force_stop`, `retcode`, ...) 
 traced before a `ReactantCore.@trace while` loop for their final values to be visible after
 it, and since solver caches are `@concrete`, at the point the cache is constructed.
 """
+within_compile() = ReactantCore.within_compile()
+
 maybe_traced(x) = ReactantCore.within_compile() ? ReactantCore.promote_to_traced(x) : x
 
 """

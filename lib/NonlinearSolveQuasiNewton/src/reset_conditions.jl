@@ -56,42 +56,7 @@ function InternalAPI.reinit!(cache::NoChangeInStateResetCache; u0 = nothing, kwa
 end
 
 function InternalAPI.solve!(cache::NoChangeInStateResetCache, J, fu, u, du; kwargs...)
-    ReactantCore.within_compile() && return _no_change_reset_traced!(cache, fu, du)
-
-    cond = ≤(cache.reset_tolerance) ∘ abs
-    if cache.condition.check_du
-        if all(cond, du)
-            cache.steps_since_change_du += 1
-            if cache.steps_since_change_du ≥ cache.condition.nsteps
-                cache.steps_since_change_du = 0
-                cache.steps_since_change_dfu = 0
-                return true
-            end
-        else
-            cache.steps_since_change_du = 0
-            cache.steps_since_change_dfu = 0
-        end
-    end
-    if cache.condition.check_dfu
-        @bb @. cache.dfu = fu - cache.dfu
-        if all(cond, cache.dfu)
-            cache.steps_since_change_dfu += 1
-            if cache.steps_since_change_dfu ≥ cache.condition.nsteps
-                cache.steps_since_change_dfu = 0
-                cache.steps_since_change_du = 0
-                @bb copyto!(cache.dfu, fu)
-                return true
-            end
-        else
-            cache.steps_since_change_dfu = 0
-            cache.steps_since_change_du = 0
-        end
-        @bb copyto!(cache.dfu, fu)
-    end
-    return false
-end
-
-function _no_change_reset_traced!(cache::NoChangeInStateResetCache, fu, du)
+    compiling = ReactantCore.within_compile()
     cond = ≤(cache.reset_tolerance) ∘ abs
     reset = NonlinearSolveBase.maybe_traced(false)
     nsteps = cache.condition.nsteps
@@ -104,6 +69,7 @@ function _no_change_reset_traced!(cache::NoChangeInStateResetCache, fu, du)
         cache.steps_since_change_dfu = ifelse(
             du_stalled & !reset_du, cache.steps_since_change_dfu, 0
         )
+        !compiling && reset_du && return true
         reset = reset | reset_du
     end
 
@@ -117,7 +83,7 @@ function _no_change_reset_traced!(cache::NoChangeInStateResetCache, fu, du)
         steps_dfu = ifelse(dfu_stalled, cache.steps_since_change_dfu + 1, 0)
         reset_dfu = (!reset) & dfu_stalled & (steps_dfu ≥ nsteps)
         cache.steps_since_change_dfu = ifelse(
-            reset, 0, ifelse(reset_dfu, 0, ifelse(dfu_stalled, steps_dfu, 0))
+            reset | reset_dfu | !dfu_stalled, 0, steps_dfu
         )
         cache.steps_since_change_du = ifelse(
             reset | reset_dfu | !dfu_stalled, 0, cache.steps_since_change_du

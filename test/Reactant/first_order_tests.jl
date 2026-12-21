@@ -376,7 +376,7 @@ end
 @testset "Compiled Levenberg–Marquardt scalar velocity alignment" begin
     function alignment(v, v_old)
         scale, scale_old = abs(v), abs(v_old)
-        return NonlinearSolveFirstOrder._lm_traced_alignment(
+        return NonlinearSolveFirstOrder._lm_alignment(
             v, v_old, scale, scale_old, !iszero(scale) & !iszero(scale_old)
         )
     end
