@@ -243,16 +243,36 @@ end
 end
 
 @testset "Step a Newton cache with structured Dual parameters" begin
-    a = ForwardDiff.Dual{:testtag}(4.0, 1.0)
+    tag = ForwardDiff.Tag(identity, Float64)
+    a = ForwardDiff.Dual{typeof(tag)}(4.0, 1.0)
     prob = NonlinearProblem((u, p) -> u .^ 2 .- p.a, [1.0], (; a))
     cache = init(prob, NewtonRaphson())
     SciMLBase.step!(cache)
+    u = only(NonlinearSolveBase.get_u(cache))
+    fu = only(NonlinearSolveBase.get_fu(cache))
     @test NonlinearSolveBase.get_nsteps(cache) == 1
-    @test only(NonlinearSolveBase.get_u(cache)) ≈ 2.5
+    @test ForwardDiff.value(u) ≈ 2.5
+    @test ForwardDiff.partials(u, 1) ≈ 0.5
+    @test ForwardDiff.value(fu) ≈ 2.25
+    @test ForwardDiff.partials(fu, 1) ≈ 1.5
+
+    observed = Float64[]
+    obs(u, fu, n) = push!(observed, ForwardDiff.partials(only(u), 1))
+    retcode = NonlinearSolveBase.solve_cache!(cache; step_observer = obs)
+    @test SciMLBase.successful_retcode(retcode)
+    @test !isempty(observed)
+
     sol = solve!(cache)
     @test SciMLBase.successful_retcode(sol)
     @test ForwardDiff.value(only(sol.u)) ≈ 2.0
     @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.25
+
+    a9 = ForwardDiff.Dual{typeof(tag)}(9.0, 1.0)
+    SciMLBase.reinit!(cache, [1.0]; p = (; a = a9))
+    sol9 = solve!(cache)
+    @test SciMLBase.successful_retcode(sol9)
+    @test ForwardDiff.value(only(sol9.u)) ≈ 3.0
+    @test ForwardDiff.partials(only(sol9.u), 1) ≈ 1 / 6
 end
 
 struct VisitedParameterTable <: AbstractDict{Symbol, Float64}
@@ -530,6 +550,52 @@ end
     @test ForwardDiff.partials(only(sol_nc.u), 1) ≈ 0.18460049422892552 rtol = PARTIAL_TOL
 end
 
+struct InitialsParams{T}
+    initials::T
+end
+SciMLStructures.isscimlstructure(::InitialsParams) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::InitialsParams) =
+    Float64[], _ -> p, true
+SciMLStructures.canonicalize(::SciMLStructures.Initials, p::InitialsParams) =
+    p.initials, InitialsParams, true
+SciMLStructures.replace(::SciMLStructures.Initials, ::InitialsParams, vals) =
+    InitialsParams(vals)
+
+@testset "SciMLStructures Initials portion" begin
+    d = ForwardDiff.Dual{:testtag}(3.0, 1.0)
+    prob = NonlinearProblem(
+        (u, p) -> u .^ 3 .+ u .- p.initials, [1.0], InitialsParams([d])
+    )
+    sol = solve(prob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.18460049422892552 rtol = PARTIAL_TOL
+end
+
+@testset "Shared parameter DAGs preserve sharing without exponential expansion" begin
+    firstvalue(x) = x isa AbstractVector ? firstvalue(first(x)) : x
+    d = ForwardDiff.Dual{typeof(ForwardDiff.Tag(firstvalue, Float64))}(2.0, 1.0)
+    for (p0, make) in ((Any[d], x -> Any[x, x]), ([d], x -> [x, x]))
+        p = p0
+        for _ in 1:15
+            p = make(p)
+        end
+        stripped = NonlinearSolveBase.nodual_value(p)
+        @test stripped[1] === stripped[2]
+        @test firstvalue(stripped) == 2.0
+        alloc_strip = @allocated NonlinearSolveBase.nodual_value(p)
+        @test alloc_strip < 100_000
+
+        f(u, p) = u - firstvalue(p)
+        fn = NonlinearFunction{false}(f; jac = (u, p) -> one(u))
+        run(q) = solve(NonlinearProblem{false}(fn, 1.0, q), SimpleNewtonRaphson()).u
+        r = run(p)
+        @test ForwardDiff.value(r) ≈ 2.0
+        @test ForwardDiff.partials(r, 1) ≈ 1.0
+        alloc_solve = @allocated run(p)
+        @test alloc_solve < 200_000
+    end
+end
+
 struct OpaqueParams{T}
     a::T
 end
@@ -550,6 +616,13 @@ end
             @test ForwardDiff.derivative(g, 2.0) ≈ slope
         end
     end
+
+    d = ForwardDiff.Dual{:testtag}(3.0, 1.0)
+    cache = init(NonlinearProblem((u, p) -> u .^ 3 .+ u .- p.a, [1.0], (; a = [d])), Broyden())
+    @test_throws ArgumentError(
+        "cannot strip ForwardDiff Duals from parameters of type $(OpaqueParams{typeof(d)})"
+    ) SciMLBase.reinit!(cache; p = OpaqueParams(d))
+    @test cache.p isa NamedTuple
 end
 
 @testset "Dual-free non-numeric p ($(repr(p)))" for p in (:mode, "label", (:mode, 1.0))

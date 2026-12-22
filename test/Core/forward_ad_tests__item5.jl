@@ -102,6 +102,13 @@ end
     inner(x, y) = only(solve(NonlinearProblem(g, [1.0], (; x, y)), NewtonRaphson()).u)
     mixed = ForwardDiff.derivative(x -> ForwardDiff.derivative(y -> inner(x, y), 5.0), 2.0)
     @test mixed ≈ 1
+
+    gd(u, p) = u .- p[:x] .* p[:y]
+    innerd(x, y) = only(
+        solve(NonlinearProblem(gd, [1.0], Dict{Symbol, Real}(:x => x, :y => y)), NewtonRaphson()).u
+    )
+    mixedd = ForwardDiff.derivative(x -> ForwardDiff.derivative(y -> innerd(x, y), 5.0), 2.0)
+    @test mixedd ≈ 1
 end
 
 @testset "Initialization that depends on p: $(nameof(typeof(alg)))" for alg in (

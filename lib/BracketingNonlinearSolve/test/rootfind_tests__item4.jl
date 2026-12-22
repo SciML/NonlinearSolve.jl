@@ -97,3 +97,41 @@ end
     @test abs(ForwardDiff.value(sol_stored.u) - sqrt(2)) > eps(Float64)
     @test ForwardDiff.value(sol_stored.u) == ForwardDiff.value(sol_passed.u)
 end
+
+@testset "captured Duals with real and Dual endpoints" begin
+    for alg in (Bisection(), Brent(), ModAB()),
+            (dualspan, capture) in ((false, true), (true, true), (true, false))
+        local last_sol = nothing
+        deriv = ForwardDiff.derivative(2.0) do x
+            shift = capture ? x : 1.0
+            f(t, p) = t - p - (shift > 0 ? 1.0 : -1.0)
+            span = dualspan ? (zero(x), 5 * one(x)) : (0.0, 5.0)
+            sol = solve(IntervalNonlinearProblem{false}(f, span, x), alg; abstol = 1.0e-13)
+            @test sol !== nothing
+            last_sol = sol
+            return sol.u
+        end
+        @test ForwardDiff.value(last_sol.u) ≈ 3.0 atol = 1.0e-10
+        @test deriv ≈ 1.0 atol = 1.0e-6
+        @test partials(last_sol.left, 1) ≈ 1.0 atol = 1.0e-6
+        @test partials(last_sol.right, 1) ≈ 1.0 atol = 1.0e-6
+    end
+
+    for alg in (Bisection(), Brent(), ModAB())
+        local last_sol = nothing
+        deriv = ForwardDiff.derivative(2.0) do x
+            f(t, p) = t - p.a - (x > 0 ? 1.0 : -1.0)
+            sol = solve(
+                IntervalNonlinearProblem{false}(f, (0.0, 5.0), (; a = x)), alg;
+                abstol = 1.0e-13
+            )
+            @test sol !== nothing
+            last_sol = sol
+            return sol.u
+        end
+        @test ForwardDiff.value(last_sol.u) ≈ 3.0 atol = 1.0e-10
+        @test deriv ≈ 1.0 atol = 1.0e-6
+        @test partials(last_sol.left, 1) ≈ 1.0 atol = 1.0e-6
+        @test partials(last_sol.right, 1) ≈ 1.0 atol = 1.0e-6
+    end
+end

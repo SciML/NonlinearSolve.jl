@@ -7,6 +7,11 @@
     partials_p
     # Zero of the solution's Dual type.
     dual
+    native <: Union{Val{false}, Val{true}}
+end
+
+function NonlinearSolveForwardDiffCache(cache, prob, alg, p, values_p, partials_p, dual)
+    return NonlinearSolveForwardDiffCache(cache, prob, alg, p, values_p, partials_p, dual, Val(false))
 end
 
 _dual_prototype(p::AbstractArray) = zero(eltype(p))
@@ -24,6 +29,9 @@ get_nsteps(cache::NonlinearSolveForwardDiffCache) = get_nsteps(cache.cache)
 not_terminated(cache::NonlinearSolveForwardDiffCache) = not_terminated(cache.cache)
 function CommonSolve.step!(cache::NonlinearSolveForwardDiffCache, args...; kwargs...)
     return CommonSolve.step!(cache.cache, args...; kwargs...)
+end
+function solve_cache!(cache::NonlinearSolveForwardDiffCache; step_observer = nothing)
+    return solve_cache!(cache.cache; step_observer)
 end
 set_fu!(cache::NonlinearSolveForwardDiffCache, fu) = set_fu!(cache.cache, fu)
 SciMLBase.set_u!(cache::NonlinearSolveForwardDiffCache, u) = SciMLBase.set_u!(cache.cache, u)
