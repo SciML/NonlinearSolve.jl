@@ -129,7 +129,13 @@ function construct_jacobian_cache(
     end
 
     J_destination = jacobian_destination(J, autodiff)
-    return JacobianCache(J, J_destination, f, fu_cache, p, stats, autodiff, di_extras)
+    computed_at_construction = op_jac === nothing && needs_jac &&
+        f.jac_prototype === nothing && !has_analytic_jac
+    construction_parameters = snapshot_construction_parameters(p, computed_at_construction)
+    return JacobianCache(
+        J, J_destination, f, fu_cache, p, stats, autodiff, di_extras,
+        computed_at_construction, construction_parameters
+    )
 end
 
 function construct_jacobian_cache(
@@ -138,7 +144,7 @@ function construct_jacobian_cache(
         linsolve = missing
     )
     if SciMLBase.has_jac(f) || SciMLBase.has_vjp(f) || SciMLBase.has_jvp(f)
-        return JacobianCache(fu, fu, f, fu, p, stats, autodiff, nothing)
+        return JacobianCache(fu, fu, f, fu, p, stats, autodiff, nothing, false, nothing)
     end
     if autodiff === nothing
         throw(ArgumentError("`autodiff` argument to `construct_jacobian_cache` must be \
@@ -149,7 +155,7 @@ function construct_jacobian_cache(
     @assert !(autodiff isa AutoSparse) "`autodiff` cannot be `AutoSparse` for scalar \
                                         nonlinear problems."
     di_extras = DI.prepare_derivative(f, autodiff, u, Constant(prob.p))
-    return JacobianCache(u, u, f, fu, p, stats, autodiff, di_extras)
+    return JacobianCache(u, u, f, fu, p, stats, autodiff, di_extras, false, nothing)
 end
 
 struct FixedShapeJacobianDestination{T, A <: Matrix{T}} <: AbstractMatrix{T}
@@ -182,6 +188,8 @@ jacobian_destination(J, autodiff) = J
     stats::NLStats
     autodiff
     di_extras
+    computed_at_construction::Bool
+    construction_parameters
 end
 
 function InternalAPI.reinit!(cache::JacobianCache; p = cache.p, kwargs...)
@@ -217,6 +225,73 @@ reused_jacobian(cache::JacobianCache, u) = cache.J
 reused_jacobian(cache::JacobianCache{<:JacobianOperator}, u) = StatefulJacobianOperator(cache.J, u, cache.p)
 # A reused operator Jacobian is returned as-is (the generic `reused_jacobian` returns
 # `cache.J`); no special method is needed.
+
+"""
+    jacobian_computed_at_construction(cache)
+    jacobian_computed_at_construction(cache, p)
+
+Whether constructing the Jacobian cache `cache` evaluated the Jacobian, so that
+[`reused_jacobian`](@ref)`(cache, u0)` already holds the Jacobian at the `u0` and `p` it was
+constructed with and a solver may use it in its first step instead of evaluating it again.
+
+This is `false` when construction only allocated the Jacobian (an analytic `jac`, a
+`jac_prototype`, a matrix-free operator Jacobian, or a scalar problem) and for any `cache`
+that is not from [`construct_jacobian_cache`](@ref). It describes construction only: once
+`u` or `p` change, or after `reinit!`, the solver must evaluate the Jacobian itself.
+
+The two-argument form also requires `p` to match a parameter value snapshot taken at
+construction. It returns `false` when the parameter representation does not support
+such a snapshot, and for array parameters that are too large to snapshot affordably, so
+the first Jacobian is recomputed instead of reused. The caller must still check the
+state and cache lifecycle.
+"""
+jacobian_computed_at_construction(cache) = false
+jacobian_computed_at_construction(cache::JacobianCache) = cache.computed_at_construction
+
+jacobian_computed_at_construction(cache, p) = false
+function jacobian_computed_at_construction(cache::JacobianCache, p)
+    return construction_parameters_match(p, cache.construction_parameters)
+end
+
+# A snapshot is only worth keeping when it is small: copying a large parameter
+# table at construction costs more than the first-step Jacobian reuse saves.
+const MAX_SNAPSHOT_BYTES = 1024
+
+# The snapshot type depends only on `typeof(p)`, so the `JacobianCache` type is inferable
+# and reading the snapshot in the first step neither boxes nor dispatches dynamically.
+struct ParameterSnapshot{P}
+    value::Union{Nothing, P}
+end
+
+function snapshot_construction_parameters(p::P, computed::Bool) where {P}
+    return ParameterSnapshot{P}(computed && is_parameter_value_type(P) ? p : nothing)
+end
+function snapshot_construction_parameters(p::P, computed::Bool) where {P <: Array}
+    keep = computed && is_parameter_value_type(eltype(p)) && sizeof(p) <= MAX_SNAPSHOT_BYTES
+    return ParameterSnapshot{P}(keep ? copy(p) : nothing)
+end
+
+function _is_parameter_value_type(T)
+    return isbitstype(T) && !(T <: Ptr) && all(_is_parameter_value_type, fieldtypes(T))
+end
+# Walking `fieldtypes` at runtime costs hundreds of nanoseconds for a struct parameter such
+# as an `SVector`, so the check is resolved once per type when the method is compiled.
+@generated function is_parameter_value_type(::Type{T}) where {T}
+    return _is_parameter_value_type(T)
+end
+
+construction_parameters_match(p, ::Nothing) = false
+function construction_parameters_match(p, snapshot::ParameterSnapshot)
+    original = snapshot.value
+    return original !== nothing && p === original
+end
+function construction_parameters_match(
+        p::Array{T, N}, snapshot::ParameterSnapshot{Array{T, N}}
+    ) where {T, N}
+    original = snapshot.value
+    original === nothing && return false
+    return size(p) == size(original) && all(i -> p[i] === original[i], eachindex(p))
+end
 
 # Core Computation
 ## Numbers

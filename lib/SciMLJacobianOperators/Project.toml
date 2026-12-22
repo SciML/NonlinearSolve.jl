@@ -1,6 +1,6 @@
 name = "SciMLJacobianOperators"
 uuid = "19f34311-ddf3-4b8b-af20-060888a46c0e"
-version = "0.1.20"
+version = "0.1.21"
 authors = ["Avik Pal <avikpal@mit.edu> and contributors"]
 
 [deps]
@@ -15,11 +15,11 @@ SciMLBase = "0bca4576-84f4-4d90-8ffe-ffa030f20462"
 SciMLOperators = "c0aeaf25-5076-4817-a8d5-81caf7dfa961"
 
 [compat]
-ADTypes = "1.8.1"
-ArrayInterface = "7.16"
+ADTypes = "1.22"
+ArrayInterface = "7.25"
 ConcreteStructs = "0.2.3"
-ConstructionBase = "1.5"
-DifferentiationInterface = "0.7.3"
+ConstructionBase = "1.6"
+DifferentiationInterface = "0.7.18"
 Enzyme = "0.13.11"
 FastClosures = "0.3.2"
 FiniteDiff = "2.24"
@@ -29,7 +29,7 @@ LinearAlgebra = "1.10"
 RecursiveArrayTools = "3.27, 4"
 ReverseDiff = "1.15"
 StaticArrays = "1.9.8"
-SciMLBase = "3"
+SciMLBase = "3.21"
 SciMLOperators = "1.24"
 Test = "1.10"
 Tracker = "0.2.35"

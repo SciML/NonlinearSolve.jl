@@ -1,8 +1,6 @@
 module SCCNonlinearSolveEnzymeCoreExt
 
-using EnzymeCore: Annotation, Const, within_autodiff
-using EnzymeCore.EnzymeRules: AugmentedReturn, RevConfig, runtime_activity
-import EnzymeCore
+using EnzymeCore: Annotation, Const, EnzymeRules, within_autodiff
 import SCCNonlinearSolve: SCCNonlinearSolve, SCCNonlinearCache
 
 function SCCNonlinearSolve._check_step_ad(::SCCNonlinearCache)
@@ -10,24 +8,37 @@ function SCCNonlinearSolve._check_step_ad(::SCCNonlinearCache)
     return nothing
 end
 
-function EnzymeCore.EnzymeRules.augmented_primal(
-        config::RevConfig, ::Const{typeof(SCCNonlinearSolve._check_scc_resume_ad)},
-        ::Type{<:Const}, cache::Annotation{<:SCCNonlinearCache}
-    )
-    if !(cache isa Const)
-        shadow = cache.dval
-        # A dynamically inactive cache uses its primal as the shadow in every lane.
-        inactive = runtime_activity(config) &&
-            (shadow isa Tuple ? all(s -> s === cache.val, shadow) : shadow === cache.val)
-        inactive || throw(ArgumentError("Enzyme reverse-mode differentiation of solve! on an active SCCNonlinearCache with unfinished blocks and recorded solutions is unsupported. Call reinit!(cache) first."))
-    end
-    return AugmentedReturn(nothing, nothing, nothing)
+# With runtime activity, a constant is annotated with itself as its shadow.
+function is_active(config, cache)
+    cache isa Const && return false
+    EnzymeRules.runtime_activity(config) || return true
+    shadows = EnzymeRules.width(config) == 1 ? (cache.dval,) : cache.dval
+    return any(shadow -> shadow !== cache.val, shadows)
 end
 
-function EnzymeCore.EnzymeRules.reverse(
-        ::RevConfig, ::Const{typeof(SCCNonlinearSolve._check_scc_resume_ad)},
-        ::Type{<:Const}, ::Nothing, ::Annotation{<:SCCNonlinearCache}
+# In forward mode the shadow holds the tangents of the recorded solutions.
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(SCCNonlinearSolve._check_solve_ad)},
+        ::Type{<:Annotation}, cache::Annotation{<:SCCNonlinearCache}
     )
+    is_active(config, cache) && SCCNonlinearSolve._check_solve_ad(cache.val, cache.dval)
+    return nothing
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(SCCNonlinearSolve._check_solve_ad)},
+        ::Type{<:Annotation}, cache::Annotation{<:SCCNonlinearCache}
+    )
+    is_active(config, cache) && SCCNonlinearSolve._check_solve_ad(cache.val, :reverse)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+
+# The reverse pass ends the trace, so later traces reject the solutions it recorded.
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfig, ::Const{typeof(SCCNonlinearSolve._check_solve_ad)},
+        ::Type{<:Annotation}, tape, cache::Annotation{<:SCCNonlinearCache}
+    )
+    cache.val.ad_trace = nothing
     return (nothing,)
 end
 

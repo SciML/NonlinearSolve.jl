@@ -30,6 +30,23 @@ const step_error = ArgumentError(
     "Differentiating step! on an SCCNonlinearCache is unsupported. Differentiate solve! on a fresh or reinitialized cache instead."
 )
 
+@testset "AD rejects a vector-backed first SCC step before mutation" begin
+    @testset "$differentiate" for differentiate in (ForwardDiff.derivative, Zygote.gradient)
+        p = [1.0]
+        block = NonlinearProblem((u, target) -> u .- first(target), SVector(0.0), p)
+        increment!(p, sols) = (p[1] += 1.0; nothing)
+        prob = SCCNonlinearProblem([block], [increment!])
+        cache = init(prob, SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+        root(x) = only(step!(cache; target = x).sols[1].u)
+
+        @test_throws step_error differentiate(root, 3.0)
+        @test p == [1.0]
+        @test cache.idx == 1
+        @test isempty(cache.sols)
+        @test only(step!(cache).sols[1].u) == 2.0
+    end
+end
+
 @testset "SCC step differentiation ($container)" for container in (Tuple, collect)
     for (steps, reset) in ((0, false), (1, false), (2, false), (2, true))
         cache = init(coupled_problem([2.0], container), SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
@@ -37,19 +54,33 @@ const step_error = ArgumentError(
         reset && reinit!(cache)
         block_count = reset ? 0 : steps
         recorded_sols = cache.sols
-        @test_throws step_error rrule(step!, cache)
-        @test_throws step_error rrule(step!, cache, :ignored; abstol = 1.0e-8)
-        @test_throws step_error frule((NoTangent(), NoTangent()), step!, cache)
-        @test_throws step_error Zygote.pullback(step!, cache)
-        @test_throws step_error Zygote.pullback(c -> step!(c, :ignored; abstol = 1.0e-8), cache)
+        if iszero(block_count) && container === Tuple
+            @test rrule(step!, cache) === nothing
+            @test rrule(step!, cache, :ignored; abstol = 1.0e-8) === nothing
+            @test frule((NoTangent(), NoTangent()), step!, cache) === nothing
+        else
+            @test_throws step_error rrule(step!, cache)
+            @test_throws step_error rrule(step!, cache, :ignored; abstol = 1.0e-8)
+            @test_throws step_error frule((NoTangent(), NoTangent()), step!, cache)
+            @test_throws step_error Zygote.pullback(step!, cache)
+            @test_throws step_error Zygote.pullback(c -> step!(c, :ignored; abstol = 1.0e-8), cache)
+        end
         @test cache.idx == block_count + 1
         @test length(cache.sols) == block_count
         @test cache.sols === recorded_sols
+        if iszero(block_count) && container === Tuple
+            for advance! in (step!, c -> step!(c, :ignored; abstol = 1.0e-8))
+                result, _ = Zygote.pullback(advance!, cache)
+                @test result === cache
+                @test only(cache.sols[1].u) == 2.0
+                reinit!(cache)
+            end
+        end
     end
 end
 
 const progressed_solve_error = ArgumentError(
-    "Reverse-mode differentiation of solve! on an SCCNonlinearCache with recorded block solutions is unsupported, including a completed cache. Call reinit!(cache) and differentiate solve! on the fresh cache."
+    "Differentiating solve! on an SCCNonlinearCache with recorded block solutions is unsupported, including a completed cache. Call reinit!(cache) and differentiate solve! on the fresh cache."
 )
 
 @testset "Bare solve! rule on fresh and progressed SCC caches ($container)" for container in (Tuple, collect)
@@ -96,11 +127,21 @@ end
     keyword_root(p) = only(step!(single_block_cache(0.0); target = p).sols[1].u)
     for root in (step_root, keyword_root)
         @test root(2.0) == 2.0
-        @test_throws step_error Zygote.gradient(root, 2.0)
-        @test_throws step_error ForwardDiff.derivative(root, 2.0)
+        @test Zygote.gradient(root, 2.0) == (1.0,)
+        @test ForwardDiff.derivative(root, 2.0) == 1.0
     end
     p = [2.0]
-    @test_throws step_error Zygote.gradient(() -> keyword_root(p[1]), Zygote.Params([p]))
+    @test Zygote.gradient(() -> keyword_root(p[1]), Zygote.Params([p]))[p] == [1.0]
+end
+
+@testset "ForwardDiff rejects a step on a partly stepped SCC cache" begin
+    cache = init(coupled_problem([2.0]), SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+    step!(cache)
+    recorded_sols = cache.sols
+    next_root(p) = only(step!(cache; target = p).sols[2].u)
+    @test_throws step_error ForwardDiff.derivative(next_root, 2.0)
+    @test cache.idx == 2
+    @test cache.sols === recorded_sols
 end
 
 @testset "step! on a completed cache is a no-op for $(typeof(p))" for p in (2.0, ForwardDiff.Dual(2.0, 1.0))
@@ -136,7 +177,7 @@ end
                 return only(cache.sols[1].u) + only(cache.sols[2].u)
             end
             @test recorded_roots(2.0) == 6.0
-            if (first!, second!) === (solve!, solve!)
+            if second! === solve!
                 @test Zygote.gradient(recorded_roots, 2.0) == (3.0,)
             else
                 @test_throws step_error Zygote.gradient(recorded_roots, 2.0)
@@ -151,8 +192,21 @@ end
     cache = init(prob, analytic_alg)
     for _ in 1:2
         @test first(Zygote.pullback(solve!, cache)).u == [2.0, 6.0]
-        @test first(Zygote.pullback(solve!, cache)).u == [2.0, 6.0]
+        @test_throws progressed_solve_error Zygote.pullback(solve!, cache)
         reinit!(cache)
+    end
+end
+
+@testset "Zygote rejects solve! on blocks recorded before the trace ($container)" for container in (Tuple, collect)
+    cache = init(coupled_problem([2.0], container), SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+    for steps in 1:2
+        step!(cache)
+        recorded_sols = cache.sols
+        @test_throws progressed_solve_error Zygote.gradient(c -> sum(solve!(c).u), cache)
+        @test cache.idx == steps + 1
+        @test cache.sols === recorded_sols
+        constant_solve(x) = x * sum(ChainRulesCore.ignore_derivatives(() -> solve!(deepcopy(cache))).u)
+        @test Zygote.gradient(constant_solve, 1.0) == (8.0,)
     end
 end
 
@@ -160,6 +214,21 @@ struct CustomRuleBlockAlgorithm <: SciMLBase.AbstractNonlinearAlgorithm end
 
 function SciMLBase.solve(prob::NonlinearProblem, ::CustomRuleBlockAlgorithm; kwargs...)
     return SciMLBase.solve(prob, AnalyticBlockAlgorithm(); kwargs...)
+end
+
+function ChainRulesCore.rrule(
+        ::typeof(step!), cache::SCCNonlinearCache{<:SCCAlg{CustomRuleBlockAlgorithm}}
+    )
+    return step!(cache), _ -> (NoTangent(), NoTangent())
+end
+
+@testset "Zygote uses a downstream step! rule on a vector-backed cache" begin
+    block = NonlinearProblem((u, p) -> u .- p, SVector(0.0), 2.0)
+    prob = SCCNonlinearProblem([block], [Returns(nothing)])
+    cache = init(prob, SCCAlg(; nlalg = CustomRuleBlockAlgorithm()))
+    result, back = Zygote.pullback(c -> only(step!(c).sols[1].u), cache)
+    @test result == 2.0
+    @test back(1.0) == (nothing,)
 end
 
 function ChainRulesCore.rrule(
@@ -212,25 +281,67 @@ end
     @test only(shadow.prob.probs[1].p) == 3.0
 end
 
-@testset "Enzyme differentiates a repeated SCC solve on the same tape" begin
-    twice(cache) = (solve!(cache); whole_root(cache))
+@testset "Enzyme rejects solve! on blocks recorded before the trace" begin
+    cache = init(coupled_problem([2.0]), alg)
+    for steps in 1:2
+        step!(cache)
+        recorded_sols = cache.sols
+        @test_throws progressed_solve_error autodiff(
+            reverse_mode, whole_root, Active, Duplicated(cache, make_zero(cache))
+        )
+        @test cache.idx == steps + 1
+        @test cache.sols === recorded_sols
+    end
+
+    reinit!(cache)
+    for _ in 1:2
+        shadow = make_zero(cache)
+        autodiff(reverse_mode, whole_root, Active, Duplicated(cache, shadow))
+        @test only(shadow.prob.probs[1].p) == 3.0
+        @test_throws progressed_solve_error autodiff(
+            reverse_mode, whole_root, Active, Duplicated(cache, make_zero(cache))
+        )
+        reinit!(cache)
+    end
+end
+
+@testset "Enzyme forward mode requires the tangents of recorded blocks" begin
+    function seeded_shadow(cache)
+        shadow = make_zero(cache)
+        shadow.prob.probs[1].p[1] = 1.0
+        return shadow
+    end
+    cache = init(coupled_problem([2.0]), alg)
+    for steps in 1:2
+        step!(cache)
+        @test_throws progressed_solve_error autodiff(Forward, whole_root, Duplicated(cache, seeded_shadow(cache)))
+        @test cache.idx == steps + 1
+    end
+
+    reinit!(cache)
+    shadow = seeded_shadow(cache)
+    for _ in 1:2
+        @test only(autodiff(Forward, whole_root, Duplicated(cache, shadow))) == 3.0
+    end
+    @test_throws progressed_solve_error autodiff(Forward, whole_root, Duplicated(cache, seeded_shadow(cache)))
+end
+
+@testset "Enzyme differentiates repeated solves within one trace" begin
+    function repeated_root(cache)
+        solve!(cache)
+        return last(solve!(cache).u)
+    end
     cache = init(coupled_problem([2.0]), alg)
     shadow = make_zero(cache)
-    autodiff(reverse_mode, twice, Active, Duplicated(cache, shadow))
+    autodiff(reverse_mode, repeated_root, Active, Duplicated(cache, shadow))
     @test only(shadow.prob.probs[1].p) == 3.0
 end
 
-@testset "Enzyme differentiates through a constant SCC cache with $steps steps" for steps in 1:2
-    weighted(x, cache) = x * whole_root(cache)
-    cache = init(coupled_problem([2.0]), alg)
-    foreach(_ -> step!(cache), 1:steps)
-    @test autodiff(reverse_mode, weighted, Active, Active(2.0), Const(cache)) == ((6.0, nothing),)
-end
-
-@testset "Enzyme rejects resuming an active SCC cache with prior steps" begin
-    cache = init(coupled_problem([2.0]), alg)
-    step!(cache)
-    @test_throws ArgumentError("Enzyme reverse-mode differentiation of solve! on an active SCCNonlinearCache with unfinished blocks and recorded solutions is unsupported. Call reinit!(cache) first.") autodiff(
-        reverse_mode, whole_root, Active, Duplicated(cache, make_zero(cache))
-    )
+@testset "Enzyme keeps a stepped constant SCC cache as a primal solve" begin
+    scaled_root(x, cache) = x * last(solve!(cache).u)
+    for steps in 0:2
+        cache = init(coupled_problem([2.0]), alg)
+        foreach(_ -> step!(cache), 1:steps)
+        @test only(autodiff(reverse_mode, scaled_root, Active, Active(2.0), Const(cache)))[1] == 6.0
+    end
 end
