@@ -135,3 +135,24 @@ end
         @test partials(last_sol.right, 1) ≈ 1.0 atol = 1.0e-6
     end
 end
+
+@testset "captured Duals in narrow Float32 brackets" begin
+    a = 1.0f-4
+    for span in ((0.0f0, 3a), (3a, 0.0f0))
+        local last_sol = nothing
+        deriv = ForwardDiff.derivative(1.0f0) do x
+            function f(t, p)
+                0.0f0 ≤ t ≤ 3a || throw(DomainError(t))
+                return (t / a)^2 - (x > 0 ? p : -p)
+            end
+            sol = solve(IntervalNonlinearProblem{false}(f, span, x), Falsi(); abstol = eps(a))
+            last_sol = sol
+            return sol.u
+        end
+        expected_deriv = a / (2 * sqrt(1.0f0))
+        @test ForwardDiff.value(last_sol.u) ≈ a rtol = 1.0f-4
+        @test deriv ≈ expected_deriv rtol = 1.0f-2
+        @test partials(last_sol.left, 1) ≈ expected_deriv rtol = 1.0f-2
+        @test partials(last_sol.right, 1) ≈ expected_deriv rtol = 1.0f-2
+    end
+end

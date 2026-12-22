@@ -352,13 +352,21 @@ end
 function _map_duals(g::G, x::AbstractDict, memo = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     memo !== nothing && haskey(memo, x) && return memo[x]
-    m = memo === nothing ? Base.IdDict{Any, Any}() : memo
-    raw_vals = collect(values(x))
-    vals = _map_duals(g, raw_vals, m)
-    if vals === raw_vals && !(eltype(raw_vals) <: Dual)
-        m[x] = x
+    if !_has_duals(x)
+        memo === nothing || (memo[x] = x)
         return x
     end
+    m = memo === nothing ? Base.IdDict{Any, Any}() : memo
+    if Real <: valtype(x)
+        out = empty(x)
+        m[x] = out
+        for (k, v) in x
+            out[k] = _map_duals(g, v, m)
+        end
+        return out
+    end
+    raw_vals = collect(values(x))
+    vals = _map_duals(g, raw_vals, m)
     out = empty(x, keytype(x), eltype(vals))
     m[x] = out
     for (k, v) in zip(keys(x), vals)
@@ -657,12 +665,12 @@ function InternalAPI.forwarddiff_solve(
     return _build_dual_solution(ad_prob, alg, sol, ad_prob.p, newprob.p, d)
 end
 
-_secant_dual(x, ::Dual{T}, zp) where {T} = Dual{T}(x, zp)
-
 function _interval_secant_solve(
         primal::F, prob::IntervalNonlinearProblem, d, args...; kwargs...
     ) where {F}
     tspan = (ForwardDiff.value(prob.tspan[1]), ForwardDiff.value(prob.tspan[2]))
+    t_lo, t_hi = minmax(tspan[1], tspan[2])
+    span_w = t_hi - t_lo
     f_orig = prob.f
     # `p` may hold Duals, so it is captured instead of passed as a parameter.
     f_stripped(t, _) = ForwardDiff.value(f_orig(t, prob.p))
@@ -670,27 +678,45 @@ function _interval_secant_solve(
         IntervalNonlinearFunction{false}(f_stripped), tspan; prob.kwargs...
     )
     sol = primal(newprob, args...; kwargs...)
-    f_at_root = f_orig(sol.u, prob.p)
+    u = sol.u
+    f_at_root = f_orig(u, prob.p)
     if f_at_root isa Dual
-        V = typeof(ForwardDiff.value(f_at_root))
-        delta = sqrt(eps(V)) * max(one(V), abs(sol.u))
-        t_other = sol.u + delta ≤ tspan[2] ? sol.u + delta : sol.u - delta
-        f_at_other = f_orig(t_other, prob.p)
-        zp = zero(ForwardDiff.partials(f_at_root))
-        a = _secant_dual(sol.u, f_at_root, zp)
-        b = _secant_dual(t_other, f_at_root, zp)
-        root_dual = a - f_at_root * (b - a) / (f_at_other - f_at_root)
-        partials = ForwardDiff.partials(root_dual)
+        U = float(typeof(u))
+        scale = max(abs(U(u)), U(span_w))
+        h_c = min(cbrt(eps(U)) * scale, U(span_w) / 4)
+        dfdt = if h_c > 0 && u - h_c ≥ t_lo && u + h_c ≤ t_hi && (u + h_c) > (u - h_c)
+            t_m, t_p = u - h_c, u + h_c
+            ForwardDiff.value(f_orig(t_p, prob.p) - f_orig(t_m, prob.p)) / (t_p - t_m)
+        else
+            h_1 = min(sqrt(eps(U)) * scale, U(span_w) / 2)
+            step = max(h_1, eps(U(u)))
+            t_other = if u + step ≤ t_hi
+                u + step
+            elseif u - step ≥ t_lo
+                u - step
+            elseif (t_hi - u) ≥ (u - t_lo)
+                t_hi
+            else
+                t_lo
+            end
+            if t_other != u
+                ForwardDiff.value(f_orig(t_other, prob.p) - f_at_root) / (t_other - u)
+            else
+                zero(ForwardDiff.value(f_at_root))
+            end
+        end
+        partials = (!iszero(dfdt) && isfinite(dfdt)) ?
+            -ForwardDiff.partials(f_at_root) / dfdt : zero(ForwardDiff.partials(f_at_root))
         proto = f_at_root
     else
         partials = zero(ForwardDiff.partials(d))
         proto = d
     end
     alg = length(args) > 0 ? args[1] : sol.alg
-    to_dual(u) = NonlinearSolveBase.nonlinearsolve_dual_solution(u, partials, proto)
+    to_dual(x) = NonlinearSolveBase.nonlinearsolve_dual_solution(x, partials, proto)
     to_dual(::Nothing) = nothing
     return SciMLBase.build_solution(
-        prob, alg, to_dual(sol.u), sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
+        prob, alg, to_dual(u), sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
         left = to_dual(sol.left), right = to_dual(sol.right)
     )
 end
@@ -718,9 +744,15 @@ _supports_native_dual_stepping(::Nothing) = false
 _supports_native_dual_stepping(::NonlinearSolvePolyAlgorithm) = false
 _supports_native_dual_stepping(alg) = !hasfield(typeof(alg), :update_rule)
 
+function _effective_alg(prob, args, kwargs)
+    length(args) > 0 && return args[1]
+    haskey(kwargs, :alg) && return kwargs[:alg]
+    return get(prob.kwargs, :alg, nothing)
+end
+
 # `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`. Duals only in
 # `u0` keep the native cache, whose iterates `step!` exposes. Non-quasi-Newton solvers with
-# ordered `NamedTuple` parameter tags also retain native Dual stepping.
+# ordered tuple or `NamedTuple` parameter tags also retain native Dual stepping.
 function InternalAPI.forwarddiff_init(
         prob::InterceptedProblem, args...; primal::F = init, u0 = prob.u0, p = prob.p,
         initializealg = get(prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()),
@@ -730,8 +762,8 @@ function InternalAPI.forwarddiff_init(
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     ad_prob, newprob = probs
-    alg_in = length(args) > 0 ? args[1] : nothing
-    native = primal !== init && prob isa NonlinearProblem && p isa NamedTuple &&
+    alg_in = _effective_alg(prob, args, kwargs)
+    native = primal !== init && prob isa NonlinearProblem && p isa Union{NamedTuple, Tuple} &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
         _supports_native_dual_stepping(alg_in)
@@ -740,7 +772,7 @@ function InternalAPI.forwarddiff_init(
     else
         _run_primal(primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
     end
-    alg = length(args) > 0 ? args[1] : cache.alg
+    alg = alg_in === nothing ? cache.alg : alg_in
     return NonlinearSolveForwardDiffCache(
         cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d, Val(native)
     )

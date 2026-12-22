@@ -245,34 +245,45 @@ end
 @testset "Step a Newton cache with structured Dual parameters" begin
     tag = ForwardDiff.Tag(identity, Float64)
     a = ForwardDiff.Dual{typeof(tag)}(4.0, 1.0)
-    prob = NonlinearProblem((u, p) -> u .^ 2 .- p.a, [1.0], (; a))
-    cache = init(prob, NewtonRaphson())
-    SciMLBase.step!(cache)
-    u = only(NonlinearSolveBase.get_u(cache))
-    fu = only(NonlinearSolveBase.get_fu(cache))
-    @test NonlinearSolveBase.get_nsteps(cache) == 1
-    @test ForwardDiff.value(u) ≈ 2.5
-    @test ForwardDiff.partials(u, 1) ≈ 0.5
-    @test ForwardDiff.value(fu) ≈ 2.25
-    @test ForwardDiff.partials(fu, 1) ≈ 1.5
-
-    observed = Float64[]
-    obs(u, fu, n) = push!(observed, ForwardDiff.partials(only(u), 1))
-    retcode = NonlinearSolveBase.solve_cache!(cache; step_observer = obs)
-    @test SciMLBase.successful_retcode(retcode)
-    @test !isempty(observed)
-
-    sol = solve!(cache)
-    @test SciMLBase.successful_retcode(sol)
-    @test ForwardDiff.value(only(sol.u)) ≈ 2.0
-    @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.25
-
     a9 = ForwardDiff.Dual{typeof(tag)}(9.0, 1.0)
-    SciMLBase.reinit!(cache, [1.0]; p = (; a = a9))
-    sol9 = solve!(cache)
-    @test SciMLBase.successful_retcode(sol9)
-    @test ForwardDiff.value(only(sol9.u)) ≈ 3.0
-    @test ForwardDiff.partials(only(sol9.u), 1) ≈ 1 / 6
+    for (name, p_of, getp) in (
+                ("NamedTuple", x -> (; a = x), p -> p.a),
+                ("Tuple", x -> (x,), only),
+            ), (call_name, make_cache) in (
+                ("positional", prob -> init(prob, NewtonRaphson())),
+                ("keyword", prob -> init(prob; alg = NewtonRaphson())),
+            )
+        @testset "$name ($call_name)" begin
+            prob = NonlinearProblem((u, p) -> u .^ 2 .- getp(p), [1.0], p_of(a))
+            cache = make_cache(prob)
+            SciMLBase.step!(cache)
+            u = only(NonlinearSolveBase.get_u(cache))
+            fu = only(NonlinearSolveBase.get_fu(cache))
+            @test NonlinearSolveBase.get_nsteps(cache) == 1
+            @test ForwardDiff.value(u) ≈ 2.5
+            @test ForwardDiff.partials(u, 1) ≈ 0.5
+            @test ForwardDiff.value(fu) ≈ 2.25
+            @test ForwardDiff.partials(fu, 1) ≈ 1.5
+
+            observed = Float64[]
+            obs(u, fu, n) = push!(observed, ForwardDiff.partials(only(u), 1))
+            retcode = NonlinearSolveBase.solve_cache!(cache; step_observer = obs)
+            @test SciMLBase.successful_retcode(retcode)
+            @test !isempty(observed)
+            @test first(observed) ≈ 0.29
+
+            sol = solve!(cache)
+            @test SciMLBase.successful_retcode(sol)
+            @test ForwardDiff.value(only(sol.u)) ≈ 2.0
+            @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.25
+
+            SciMLBase.reinit!(cache, [1.0]; p = p_of(a9))
+            sol9 = solve!(cache)
+            @test SciMLBase.successful_retcode(sol9)
+            @test ForwardDiff.value(only(sol9.u)) ≈ 3.0
+            @test ForwardDiff.partials(only(sol9.u), 1) ≈ 1 / 6
+        end
+    end
 end
 
 struct VisitedParameterTable <: AbstractDict{Symbol, Float64}
@@ -594,6 +605,36 @@ end
         alloc_solve = @allocated run(p)
         @test alloc_solve < 200_000
     end
+end
+
+@testset "Cyclic parameter dictionaries terminate and preserve cycles" begin
+    parent_free = Dict{Symbol, Any}()
+    child_free = Dict{Symbol, Any}(:parent => parent_free)
+    parent_free[:child] = child_free
+    d = ForwardDiff.Dual{:cyclic}(1.5, 1.0)
+    p_free = (; a = d, graph = parent_free)
+    stripped_free = NonlinearSolveBase.nodual_value(p_free)
+    @test stripped_free.graph === parent_free
+    @test parent_free[:child][:parent] === parent_free
+    sol_free = solve(
+        NonlinearProblem{false}((u, p) -> u - 2 * p.a, 1.0, p_free), SimpleNewtonRaphson()
+    )
+    @test SciMLBase.successful_retcode(sol_free)
+    @test ForwardDiff.value(sol_free.u) ≈ 3.0
+    @test ForwardDiff.partials(sol_free.u, 1) ≈ 2.0
+
+    parent_dual = Dict{Symbol, Any}(:a => d)
+    child_dual = Dict{Symbol, Any}(:parent => parent_dual)
+    parent_dual[:child] = child_dual
+    stripped_dual = NonlinearSolveBase.nodual_value(parent_dual)
+    @test stripped_dual[:child][:parent] === stripped_dual
+    @test stripped_dual[:a] == 1.5
+    sol_dual = solve(
+        NonlinearProblem{false}((u, p) -> u - 2 * p[:a], 1.0, parent_dual), SimpleNewtonRaphson()
+    )
+    @test SciMLBase.successful_retcode(sol_dual)
+    @test ForwardDiff.value(sol_dual.u) ≈ 3.0
+    @test ForwardDiff.partials(sol_dual.u, 1) ≈ 2.0
 end
 
 struct OpaqueParams{T}
