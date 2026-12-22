@@ -77,9 +77,7 @@ module InternalAPI
     `init`-path counterpart of [`forwarddiff_solve`](@ref). Extensions return a cache for
     `solve!` (e.g. `NonlinearSolveForwardDiffCache`), or `nothing` to fall through to standard
     dispatch. With ForwardDiff Duals only in `u0`, standard dispatch preserves Dual-valued
-    iterates for `step!`. For nonlinear problems with named-tuple parameters carrying a
-    single ordered ForwardDiff tag and the state's precision, the wrapper also preserves
-    native Dual-valued steps while computing implicit sensitivities in `solve!`.
+    iterates for `step!`.
     """
     forwarddiff_init(args...; kwargs...) = nothing
 

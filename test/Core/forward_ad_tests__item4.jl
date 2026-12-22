@@ -242,16 +242,13 @@ end
     end
 end
 
-@testset "Step a native Newton cache with structured Dual parameters" begin
-    tag = ForwardDiff.Tag(identity, Float64)
-    a = ForwardDiff.Dual{typeof(tag)}(4.0, 1.0)
+@testset "Step a Newton cache with structured Dual parameters" begin
+    a = ForwardDiff.Dual{:testtag}(4.0, 1.0)
     prob = NonlinearProblem((u, p) -> u .^ 2 .- p.a, [1.0], (; a))
     cache = init(prob, NewtonRaphson())
     SciMLBase.step!(cache)
-    u = only(NonlinearSolveBase.get_u(cache))
     @test NonlinearSolveBase.get_nsteps(cache) == 1
-    @test ForwardDiff.value(u) ≈ 2.5
-    @test ForwardDiff.partials(u, 1) ≈ 0.5
+    @test only(NonlinearSolveBase.get_u(cache)) ≈ 2.5
     sol = solve!(cache)
     @test SciMLBase.successful_retcode(sol)
     @test ForwardDiff.value(only(sol.u)) ≈ 2.0
@@ -498,6 +495,39 @@ end
     @test ForwardDiff.value.(sol.u) ≈ [3.0, 6.0] atol = 1.0e-8
     @test ForwardDiff.partials(sol.u[1])[1] ≈ 1.0 atol = 1.0e-8
     @test ForwardDiff.partials(sol.u[2])[1] ≈ 2.0 atol = 1.0e-8
+
+    function fnlls!(r, u, p)
+        r[1] = u[1] - p.tunable[1]
+        r[2] = u[2] - 2p.tunable[1]
+        return nothing
+    end
+    prob_iip = NonlinearLeastSquaresProblem(
+        NonlinearFunction(fnlls!, resid_prototype = zeros(2)), [1.0, 1.0], p
+    )
+    for sol_iip in (solve(prob_iip, GaussNewton()), solve!(init(prob_iip, GaussNewton())))
+        @test sol_iip.retcode == ReturnCode.Success
+        @test ForwardDiff.value.(sol_iip.u) ≈ [3.0, 6.0] atol = 1.0e-8
+        @test ForwardDiff.partials(sol_iip.u[1])[1] ≈ 1.0 atol = 1.0e-8
+        @test ForwardDiff.partials(sol_iip.u[2])[1] ≈ 2.0 atol = 1.0e-8
+    end
+end
+
+@testset "Union and non-concrete Dual element types in structured p" begin
+    d = ForwardDiff.Dual{:testtag}(3.0, 1.0)
+    opt = (; a = d, extra = Union{Nothing, Float64}[nothing, 1.0])
+    prob_union = NonlinearProblem((u, p) -> u .^ 3 .+ u .- p.a, [1.0], opt)
+    sol = solve(prob_union, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(only(sol.u)) ≈ 1.2134116627622296 rtol = 1.0e-8
+    @test ForwardDiff.partials(only(sol.u), 1) ≈ 0.18460049422892552 rtol = PARTIAL_TOL
+
+    prob_nonconcrete = NonlinearProblem(
+        (u, p) -> u .^ 3 .+ u .- only(p.tunable), [1.0], (; tunable = ForwardDiff.Dual[d])
+    )
+    sol_nc = solve(prob_nonconcrete, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_nc)
+    @test ForwardDiff.value(only(sol_nc.u)) ≈ 1.2134116627622296 rtol = 1.0e-8
+    @test ForwardDiff.partials(only(sol_nc.u), 1) ≈ 0.18460049422892552 rtol = PARTIAL_TOL
 end
 
 struct OpaqueParams{T}

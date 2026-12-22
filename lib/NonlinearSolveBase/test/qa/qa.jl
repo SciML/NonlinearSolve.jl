@@ -46,8 +46,9 @@ run_qa(
         #     NonConcreteEltypeError, NonNumberEltypeError, OverrideInitData, Void,
         #     get_root_indp, has_colorvec,
         #     isdualtype, set_mooncakeoriginator_if_mooncake, specialization
-        #   ForwardDiff: Dual, Partials, Tag, can_dual, derivative, gradient, jacobian,
-        #     partials, pickchunksize, value
+        #   ForwardDiff: AbstractConfig, Dual, Partials, Tag, can_dual, derivative, gradient,
+        #     jacobian, partials, pickchunksize, value
+        #   DiffResults: DiffResult
         #   ForwardDiff.Chunk is documented and computes the configured default batch width.
         #   Base: add_sum;  Core(.Compiler): Compiler, return_type;  LinearAlgebra: inv!
         #   FunctionWrappers: FunctionWrapper
@@ -63,7 +64,8 @@ run_qa(
                 :NonConcreteEltypeError, :NonNumberEltypeError, :OverrideInitData, :Void,
                 :get_root_indp, :has_colorvec, :isdualtype,
                 :set_mooncakeoriginator_if_mooncake, :specialization,
-                :Chunk, :Dual, :Partials, :Tag, :can_dual, :derivative, :gradient, :jacobian,
+                :AbstractConfig, :Chunk, :DiffResult, :Dual, :Partials, :Tag, :can_dual,
+                :derivative, :gradient, :jacobian,
                 :partials, :pickchunksize, :value, :add_sum, :Compiler, :return_type, :inv!,
                 :FunctionWrapper, :additional_incompatible_backend_check, :condition_number,
                 :get_raw_f, :get_u, :linsolve_workspace, :is_extension_loaded,

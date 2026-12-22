@@ -7,11 +7,6 @@
     partials_p
     # Zero of the solution's Dual type.
     dual
-    native <: Union{Val{false}, Val{true}}
-end
-
-function NonlinearSolveForwardDiffCache(cache, prob, alg, p, values_p, partials_p, dual)
-    return NonlinearSolveForwardDiffCache(cache, prob, alg, p, values_p, partials_p, dual, Val(false))
 end
 
 _dual_prototype(p::AbstractArray) = zero(eltype(p))

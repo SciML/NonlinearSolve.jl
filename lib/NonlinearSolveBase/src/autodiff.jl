@@ -283,7 +283,7 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
             if SciMLBase.isinplace(prob)
                 return @closure (du, u, p) -> begin
                     ff = @closure uu -> begin
-                        T = promote_type(eltype(uu), eltype(p))
+                        T = promote_type(eltype(uu), eltype(du))
                         r = Utils.safe_similar(uu, T, length(sol.resid))
                         raw_f(r, uu, p)
                         return r
