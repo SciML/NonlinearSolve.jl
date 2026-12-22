@@ -20,3 +20,13 @@ using NonlinearSolveFirstOrder, NonlinearSolveBase, SciMLBase
     @test SciMLBase.allowsbounds(NonlinearSolveBase.initialization_alg(prob, nothing))
     @test !SciMLBase.allowsbounds(init(SciMLBase.remake(prob; lb = nothing, ub = nothing)).alg)
 end
+
+@testset "Roots outside one-sided bounds are rejected" begin
+    alg = SobolMultistart(FastShortcutBoundedPolyalg())
+    for (root, lb, ub) in ((-1.0, 0.0, Inf), (1.0, -Inf, 0.0))
+        prob = NonlinearProblem((u, p) -> u .- p, [-root / 2], root; lb, ub)
+        sol = solve(prob, alg)
+        @test sol.retcode == ReturnCode.Stalled
+        @test sol.u ≈ [0.0] atol = 1.0e-6
+    end
+end
