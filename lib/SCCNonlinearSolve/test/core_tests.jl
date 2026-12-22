@@ -8,3 +8,4 @@
 @safetestset "init/step!/solve!/reinit! for SCCNonlinearProblem" include("core_tests__item8.jl")
 @safetestset "SCC cache reverse-mode AD" include("core_tests__item9.jl")
 @safetestset "Residual of a refreshed linear SCC block" include("core_tests__item10.jl")
+@safetestset "Initialization algorithm of each SCC block" include("core_tests__item11.jl")

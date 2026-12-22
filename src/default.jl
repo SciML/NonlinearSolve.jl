@@ -77,7 +77,14 @@ function NonlinearSolveBase.initialization_alg(prob::AbstractNonlinearProblem, a
             )
         )
     end
-    return FastShortcutNonlinearPolyalg(; autodiff)
+    prob isa NonlinearProblem && prob.u0 !== nothing ||
+        return FastShortcutNonlinearPolyalg(; autodiff)
+    return FastShortcutNonlinearPolyalg(
+        eltype(prob.u0);
+        autodiff,
+        must_use_jacobian = Val(SciMLBase.has_jac(prob.f)),
+        u0_len = length(prob.u0)
+    )
 end
 
 # A `HomotopyProblem` initialization system (e.g. a Modelica `homotopy` operator) must be

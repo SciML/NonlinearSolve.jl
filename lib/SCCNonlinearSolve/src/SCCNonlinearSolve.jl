@@ -32,6 +32,36 @@ function SCCAlg(; nlalg = nothing, linalg = nothing, store_original = Val(false)
     return SCCAlg(nlalg, linalg, store_original)
 end
 
+# The `nlalg` of an initialization problem: each block gets the initialization algorithm for
+# its own problem type, size, Jacobian and bounds.
+struct InitializationBlockAlg{AD}
+    autodiff::AD
+end
+
+# As for a single problem, `nothing` means that no package choosing initialization algorithms
+# is loaded, and the initialization falls back to the algorithm of the main solve.
+function NonlinearSolveBase.initialization_alg(prob::SciMLBase.SCCNonlinearProblem, autodiff)
+    for block in prob.probs
+        block isa LinearProblem && continue
+        NonlinearSolveBase.initialization_alg(block, autodiff) === nothing && return nothing
+    end
+    return SCCAlg(; nlalg = InitializationBlockAlg(autodiff))
+end
+
+# A `HomotopyProblem` block (e.g. a Modelica `homotopy` operator block from ModelingToolkit)
+# is solved by continuation, not by the SCC's nonlinear algorithm directly: that algorithm
+# would only solve the block's target-λ system (see
+# `solve(::HomotopyProblem, ::AbstractNonlinearSolveAlgorithm)`). It is threaded in as the
+# *inner corrector* instead, so its autodiff / linear-solver choices are honored while the
+# block is swept from `simplified` to `actual`.
+function __block_alg(nlalg, prob)
+    nlalg isa InitializationBlockAlg &&
+        return NonlinearSolveBase.initialization_alg(prob, nlalg.autodiff)
+    prob isa SciMLBase.HomotopyProblem &&
+        return NonlinearSolveBase.HomotopyPolyAlgorithm(; inner = nlalg)
+    return nlalg
+end
+
 function CommonSolve.solve(
         prob::SciMLBase.SCCNonlinearProblem;
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
@@ -147,18 +177,7 @@ function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
             SciMLBase.build_solution(nlprob, nothing, sol.u, resid; sol.retcode)
         )
     else
-        # A `HomotopyProblem` block (e.g. a Modelica `homotopy` operator block from
-        # ModelingToolkit) is solved by continuation, not by the SCC's nonlinear algorithm
-        # directly: that algorithm would only solve the block's target-λ system (see
-        # `solve(::HomotopyProblem, ::AbstractNonlinearSolveAlgorithm)`). It is threaded in
-        # as the *inner corrector* instead, so its autodiff / linear-solver choices are
-        # honored while the block is swept from `simplified` to `actual`.
-        blockalg = if prob isa SciMLBase.HomotopyProblem
-            NonlinearSolveBase.HomotopyPolyAlgorithm(; inner = alg.nlalg)
-        else
-            alg.nlalg
-        end
-        sol = SciMLBase.solve(prob, blockalg; kwargs...)
+        sol = SciMLBase.solve(prob, __block_alg(alg.nlalg, prob); kwargs...)
         SciMLBase.strip_solution(
             SciMLBase.build_solution(
                 prob, nothing, sol.u, sol.resid; sol.retcode
@@ -222,7 +241,7 @@ function iteratively_build_sols(alg, sols, (prob, explicitfun), args...; kwargs.
             alg.linalg, sol.u, resid, nothing; sol.retcode
         )
     else
-        sol = SciMLBase.solve(prob, alg.nlalg; kwargs...)
+        sol = SciMLBase.solve(prob, __block_alg(alg.nlalg, prob); kwargs...)
         SciMLBase.build_solution(prob, nothing, sol.u, sol.resid; sol.retcode)
     end
 
