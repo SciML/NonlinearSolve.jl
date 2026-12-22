@@ -80,7 +80,7 @@ end
 end
 
 const progressed_solve_error = ArgumentError(
-    "Reverse-mode differentiation of solve! on an SCCNonlinearCache with recorded block solutions is unsupported, including a completed cache. Call reinit!(cache) and differentiate solve! on the fresh cache."
+    "Differentiating solve! on an SCCNonlinearCache with recorded block solutions is unsupported, including a completed cache. Call reinit!(cache) and differentiate solve! on the fresh cache."
 )
 
 @testset "Bare solve! rule on fresh and progressed SCC caches ($container)" for container in (Tuple, collect)
@@ -192,8 +192,21 @@ end
     cache = init(prob, analytic_alg)
     for _ in 1:2
         @test first(Zygote.pullback(solve!, cache)).u == [2.0, 6.0]
-        @test first(Zygote.pullback(solve!, cache)).u == [2.0, 6.0]
+        @test_throws progressed_solve_error Zygote.pullback(solve!, cache)
         reinit!(cache)
+    end
+end
+
+@testset "Zygote rejects solve! on blocks recorded before the trace ($container)" for container in (Tuple, collect)
+    cache = init(coupled_problem([2.0], container), SCCAlg(; nlalg = AnalyticBlockAlgorithm()))
+    for steps in 1:2
+        step!(cache)
+        recorded_sols = cache.sols
+        @test_throws progressed_solve_error Zygote.gradient(c -> sum(solve!(c).u), cache)
+        @test cache.idx == steps + 1
+        @test cache.sols === recorded_sols
+        constant_solve(x) = x * sum(ChainRulesCore.ignore_derivatives(() -> solve!(deepcopy(cache))).u)
+        @test Zygote.gradient(constant_solve, 1.0) == (8.0,)
     end
 end
 
@@ -266,4 +279,69 @@ end
     autodiff(reverse_mode, whole_root, Active, Duplicated(cache, shadow))
     @test cache.sols[2].u[1] == 6.0
     @test only(shadow.prob.probs[1].p) == 3.0
+end
+
+@testset "Enzyme rejects solve! on blocks recorded before the trace" begin
+    cache = init(coupled_problem([2.0]), alg)
+    for steps in 1:2
+        step!(cache)
+        recorded_sols = cache.sols
+        @test_throws progressed_solve_error autodiff(
+            reverse_mode, whole_root, Active, Duplicated(cache, make_zero(cache))
+        )
+        @test cache.idx == steps + 1
+        @test cache.sols === recorded_sols
+    end
+
+    reinit!(cache)
+    for _ in 1:2
+        shadow = make_zero(cache)
+        autodiff(reverse_mode, whole_root, Active, Duplicated(cache, shadow))
+        @test only(shadow.prob.probs[1].p) == 3.0
+        @test_throws progressed_solve_error autodiff(
+            reverse_mode, whole_root, Active, Duplicated(cache, make_zero(cache))
+        )
+        reinit!(cache)
+    end
+end
+
+@testset "Enzyme forward mode requires the tangents of recorded blocks" begin
+    function seeded_shadow(cache)
+        shadow = make_zero(cache)
+        shadow.prob.probs[1].p[1] = 1.0
+        return shadow
+    end
+    cache = init(coupled_problem([2.0]), alg)
+    for steps in 1:2
+        step!(cache)
+        @test_throws progressed_solve_error autodiff(Forward, whole_root, Duplicated(cache, seeded_shadow(cache)))
+        @test cache.idx == steps + 1
+    end
+
+    reinit!(cache)
+    shadow = seeded_shadow(cache)
+    for _ in 1:2
+        @test only(autodiff(Forward, whole_root, Duplicated(cache, shadow))) == 3.0
+    end
+    @test_throws progressed_solve_error autodiff(Forward, whole_root, Duplicated(cache, seeded_shadow(cache)))
+end
+
+@testset "Enzyme differentiates repeated solves within one trace" begin
+    function repeated_root(cache)
+        solve!(cache)
+        return last(solve!(cache).u)
+    end
+    cache = init(coupled_problem([2.0]), alg)
+    shadow = make_zero(cache)
+    autodiff(reverse_mode, repeated_root, Active, Duplicated(cache, shadow))
+    @test only(shadow.prob.probs[1].p) == 3.0
+end
+
+@testset "Enzyme keeps a stepped constant SCC cache as a primal solve" begin
+    scaled_root(x, cache) = x * last(solve!(cache).u)
+    for steps in 0:2
+        cache = init(coupled_problem([2.0]), alg)
+        foreach(_ -> step!(cache), 1:steps)
+        @test only(autodiff(reverse_mode, scaled_root, Active, Active(2.0), Const(cache)))[1] == 6.0
+    end
 end
