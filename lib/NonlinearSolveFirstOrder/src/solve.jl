@@ -531,11 +531,12 @@ function InternalAPI.step!(
                     α = false
                     cache.make_new_jacobian =
                         jacobian_is_stale(cache.jacobian_reuse_cache)
-                    if L2_NORM(δu) <= eps(real(eltype(cache.u))) * L2_NORM(cache.u)
-                        # The step is below the precision of `u`, so smaller radii can't
-                        # make progress either (MINPACK `lmder`'s `info = 7`). This
-                        # could be improved by comparing in the descent's scaled norm
-                        # (`‖D δu‖ ≤ eps ‖D u‖`) for descents that scale the radius.
+                    if mapreduce((x, d) -> x + d == x, &, cache.u, δu; init = true)
+                        # The step is below the precision of every component of `u`, so
+                        # shrinking the radius further can't be expected to make progress
+                        # (similar to MINPACK `lmder`'s `info = 7`). This is checked
+                        # per-component because with a norm a large component would hide
+                        # representable steps in the small ones.
                         cache.retcode = cache.prob isa NonlinearLeastSquaresProblem ?
                             ReturnCode.StalledSuccess : ReturnCode.Stalled
                         cache.force_stop = true
