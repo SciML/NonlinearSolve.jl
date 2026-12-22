@@ -6,11 +6,10 @@ using SciMLBase: SCCNonlinearProblem, AbstractSensitivityAlgorithm, ChainRulesOr
     _concrete_solve_adjoint, step!
 
 import ChainRulesCore
+using ChainRulesCore: HasReverseMode, NoTangent, RuleConfig
 
 function ChainRulesCore.rrule(::typeof(solve!), cache::SCCNonlinearCache)
-    if cache.idx != 1 || !isempty(cache.sols)
-        throw(ArgumentError("Reverse-mode differentiation of solve! on an SCCNonlinearCache with recorded block solutions is unsupported, including a completed cache. Call reinit!(cache) and differentiate solve! on the fresh cache."))
-    end
+    SCCNonlinearSolve._has_recorded_sols(cache) && SCCNonlinearSolve._solve_ad_error()
     return nothing
 end
 
@@ -19,8 +18,17 @@ end
 # used: it also defines an `rrule` returning `nothing` that would replace the diagnostic.
 ChainRulesCore.no_rrule(::typeof(solve!), ::SCCNonlinearCache) = nothing
 
+# `config` holds the engine's context, which is unique to each trace.
+function ChainRulesCore.rrule(
+        config::RuleConfig{>:HasReverseMode}, ::typeof(SCCNonlinearSolve._check_solve_ad),
+        cache::SCCNonlinearCache
+    )
+    SCCNonlinearSolve._check_solve_ad(cache, config)
+    return nothing, _ -> (NoTangent(), NoTangent())
+end
+
 function check_step_ad(cache)
-    if cache.prob.probs isa AbstractVector || cache.idx != 1 || !isempty(cache.sols)
+    if cache.prob.probs isa AbstractVector || SCCNonlinearSolve._has_recorded_sols(cache)
         SCCNonlinearSolve._step_ad_error()
     end
     return nothing
@@ -33,9 +41,13 @@ end
 # Run the cache check at the internal hook when tracing step!.
 ChainRulesCore.no_rrule(::typeof(step!), ::SCCNonlinearCache, args...) = nothing
 
-function ChainRulesCore.rrule(::typeof(SCCNonlinearSolve._check_step_ad), cache::SCCNonlinearCache)
+function ChainRulesCore.rrule(
+        config::RuleConfig{>:HasReverseMode}, ::typeof(SCCNonlinearSolve._check_step_ad),
+        cache::SCCNonlinearCache
+    )
     check_step_ad(cache)
-    return nothing, _ -> (ChainRulesCore.NoTangent(), ChainRulesCore.NoTangent())
+    cache.ad_trace = config
+    return nothing, _ -> (NoTangent(), NoTangent())
 end
 
 function ChainRulesCore.frule(::Tuple, ::typeof(step!), cache::SCCNonlinearCache, args...; kwargs...)
