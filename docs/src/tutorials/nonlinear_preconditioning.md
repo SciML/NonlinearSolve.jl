@@ -276,10 +276,11 @@ contract:
     `λ` is left at its proposed value so the next Newton iteration restores the
     pseudo-arclength constraint without dividing by a vanishing `λ` tangent at folds.
   - The inner solver corrects accepted updates and its initial guess. Fresh anchor, retry,
-    and landing solves can therefore call the corrector again with `cache === nothing`.
-    Reused tracking steps start directly from their predictors: predictor extrapolations
-    between continuation steps are not clipped, and each step's first Newton update sees
-    the predicted warm start as `u_prev`.
+    and landing solves — as well as cached sweep starts with opaque mutable parameter
+    containers that cannot be snapshotted — can therefore call the corrector again with
+    `cache === nothing`. Reused tracking steps start directly from their predictors:
+    predictor extrapolations between continuation steps are not clipped, and each step's
+    first Newton update sees the predicted warm start as `u_prev`.
   - Use `NonlinearSolveBase.get_homotopy_lambda(cache)` to inspect the active `λ`
     (returning `nothing` outside homotopy solves or during the initial-guess call) — for
     example, to disable a limiter at `λ == 0` when the simplified problem is linear.

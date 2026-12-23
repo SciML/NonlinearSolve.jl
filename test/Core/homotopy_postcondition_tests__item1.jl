@@ -2,6 +2,7 @@ using NonlinearSolve
 using NonlinearSolveBase
 using SciMLBase
 using SciMLLogging
+using StaticArrays
 using Test
 
 # Regression for SciML/NonlinearSolve.jl#1511: `postcondition` limiters in the homotopy
@@ -616,7 +617,8 @@ end
     @test SciMLBase.successful_retcode(sol_arc_ov)
     @test sol_arc_ov.u ≈ [sqrt(2.0)] atol = 1.0e-8
     @test !isempty(seen_p) && all(==(1.0), seen_p)
-    @test sol_arc_ov.prob.p == -1.0
+    @test sol_arc_ov.prob.p == 1.0
+    @test f_arc_ov(sol_arc_ov.u, sol_arc_ov.prob.p, 1.0) ≈ sol_arc_ov.resid atol = 1.0e-10
 
     # Domain-guarded log with solve-time `p` override: stored p = 0.0, override p = 3.0.
     f_arc_log(u, p, λ) = [log(u[1] - p) - λ]
@@ -668,5 +670,23 @@ end
         @test sol_int_oop.u ≈ [exp(1.0)] atol = 1.0e-8
         @test !isempty(seen_T_oop) && all(T -> T <: AbstractFloat, seen_T_oop)
         @test u0_int_oop == [-1]
+    end
+
+    # Static integer start `SA[-1]` must preserve Float64 state on initial solve, repeat
+    # solve, and keyword `reinit!` for both cached sweep drivers.
+    f_int_sa(u, p, λ) = log.(u) .- λ
+    guard_sa(u::SVector{1, Float64}, v::SVector{1, Float64}, p, c) = SA[max(u[1], 0.5)]
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), nsteps = 2),
+            KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 2, strict = false),
+        )
+        c_sa = init(
+            SciMLBase.HomotopyProblem(f_int_sa, SA[-1]), alg;
+            postcondition = guard_sa, abstol = 1.0e-10,
+        )
+        @test solve!(c_sa).u ≈ SA[exp(1.0)] atol = 1.0e-8
+        @test solve!(c_sa).u ≈ SA[exp(1.0)] atol = 1.0e-8
+        reinit!(c_sa, SA[-1]; abstol = 1.0e-9)
+        @test solve!(c_sa).u ≈ SA[exp(1.0)] atol = 1.0e-8
     end
 end

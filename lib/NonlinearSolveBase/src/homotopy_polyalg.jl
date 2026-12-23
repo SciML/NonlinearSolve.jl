@@ -172,11 +172,7 @@ function CommonSolve.solve(
     ) where {uType, iip}
     isempty(alg.algs) &&
         throw(ArgumentError("HomotopyPolyAlgorithm requires at least one algorithm"))
-    _u0 = u0 === nothing ? prob.u0 : u0
-    _p = p === nothing ? prob.p : p
-    if _u0 !== prob.u0 || _p !== prob.p
-        prob = SciMLBase.remake(prob; u0 = _u0, p = _p)
-    end
+    prob = _remake_homotopy_overrides(prob, u0, p)
     nstages = length(alg.algs)
     λ0, λ1 = prob.λspan
     # Handoff seed `(u_last, λ_h)` from the most recent partway-failed natural-parameter
@@ -261,14 +257,11 @@ function CommonSolve.solve(
         alg::AbstractNonlinearSolveAlgorithm, args...;
         u0 = nothing, p = nothing, kwargs...
     ) where {uType, iip}
-    _u0 = u0 === nothing ? prob.u0 : u0
-    _p = p === nothing ? prob.p : p
-    _prob = _u0 === prob.u0 && _p === prob.p ? prob :
-        SciMLBase.remake(prob; u0 = _u0, p = _p)
+    _prob = _remake_homotopy_overrides(prob, u0, p)
     sol = _sweep_exempt_solve(
         _prob, alg, _prob.u0, _prob.λspan[2], args...; kwargs...
     )
     return build_solution_less_specialize(
-        prob, alg, sol.u, sol.resid; sol.retcode, sol.stats
+        _prob, alg, sol.u, sol.resid; sol.retcode, sol.stats
     )
 end

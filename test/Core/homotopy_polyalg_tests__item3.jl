@@ -144,7 +144,8 @@ let
     @test sh_ov_oop.u ≈ sn_ov_oop.u atol = 1.0e-8
     @test seen_p_oop == [1.0]
     @test u0_ov_oop == [3.0]
-    @test sh_ov_oop.prob.p == -1.0
+    @test sh_ov_oop.prob.p == 1.0
+    @test f_ov_oop(sh_ov_oop.u, sh_ov_oop.prob.p, 1.0) ≈ sh_ov_oop.resid atol = 1.0e-10
 
     u0_ov_iip = [3.0]
     seen_p_iip = Float64[]
@@ -172,7 +173,10 @@ let
     @test sh_ov_iip.u ≈ sn_ov_iip.u atol = 1.0e-8
     @test seen_p_iip == [1.0]
     @test u0_ov_iip == [3.0]
-    @test sh_ov_iip.prob.p == -1.0
+    @test sh_ov_iip.prob.p == 1.0
+    r_ov_check = similar(sh_ov_iip.u)
+    f_ov_iip!(r_ov_check, sh_ov_iip.u, sh_ov_iip.prob.p, 1.0)
+    @test r_ov_check ≈ sh_ov_iip.resid atol = 1.0e-10
 
     # Solve-time `u0` override on log residual: overriding negative u0 must still be guarded
     for alg in (NewtonRaphson(), TrustRegion())

@@ -124,12 +124,23 @@ let
             solve(hp_obs; p = [3.0]),
             solve(hp_obs, nothing; p = [3.0]),
             solve(hp_obs, HomotopyPolyAlgorithm(); p = [3.0]),
+            solve(hp_obs, NewtonRaphson(); p = [3.0]),
+            solve(hp_obs, ArcLengthContinuation(; inner = NewtonRaphson()); p = [3.0]),
         )
         @test SciMLBase.successful_retcode(s)
         @test s.u ≈ [4.0] atol = 1.0e-8
         @test parameter_values(s) == [3.0]
         @test SciMLBase.observed(s, :power) ≈ 12.0 atol = 1.0e-8
         @test f_obs(s.u, parameter_values(s), 1.0) ≈ s.resid atol = 1.0e-10
+    end
+
+    # Without solve-time overrides, the unchanged problem identity is preserved.
+    for alg_id in (
+            HomotopyPolyAlgorithm(),
+            NewtonRaphson(),
+            ArcLengthContinuation(; inner = NewtonRaphson()),
+        )
+        @test solve(hp_obs, alg_id).prob === hp_obs
     end
 
     # Failing single stage with store_original=Val(true) preserves its attached original

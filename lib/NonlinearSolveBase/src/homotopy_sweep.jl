@@ -303,42 +303,85 @@ function _sweep_apply_initial_post!(dst, u0, p, post, ::Val{iip}) where {iip}
     end
 end
 
+struct _OpaqueAnchor end
+
 struct _RecordSnapshot{T, F <: Tuple}
     fields::F
+end
+
+struct _DictSnapshot{D <: AbstractDict}
+    entries::D
+    valid::Bool
+end
+
+function _is_immutable_anchor_type(T)
+    return _is_parameter_value_type(T) || T === Symbol || T === String ||
+        T === Nothing || T === Missing || T === SciMLBase.NullParameters
+end
+
+@generated function _is_immutable_anchor_value(::Type{T}) where {T}
+    return _is_immutable_anchor_type(T)
 end
 
 @generated function _is_plain_value_record(::Type{T}) where {T}
     ok = isstructtype(T) && !isabstracttype(T) && !(T <: Tuple) && !(T <: NamedTuple) &&
         !(T <: AbstractArray) && !(T <: AbstractDict) && !(T <: Ptr) &&
-        all(_is_parameter_value_type, fieldtypes(T))
+        all(_is_immutable_anchor_type, fieldtypes(T))
     return ok
 end
 
 function _anchor_snapshot(x::T) where {T}
-    (x === SciMLBase.NullParameters() || is_parameter_value_type(T)) && return x
-    if x isa AbstractArray && is_parameter_value_type(eltype(T))
+    _is_immutable_anchor_value(T) && return x
+    if x isa AbstractArray && _is_immutable_anchor_value(eltype(T))
         return copy(x)
     end
     if x isa Union{Tuple, NamedTuple}
         return map(_anchor_snapshot, x)
     end
+    if x isa AbstractDict
+        if _is_immutable_anchor_value(keytype(T)) && _is_immutable_anchor_value(valtype(T))
+            return _DictSnapshot(copy(x), true)
+        end
+        snapped = Dict{Any, Any}()
+        sizehint!(snapped, length(x))
+        for (k, v) in pairs(x)
+            _is_immutable_anchor_value(typeof(k)) ||
+                return _DictSnapshot(Dict{Any, Any}(), false)
+            sv = _anchor_snapshot(v)
+            sv isa _OpaqueAnchor && return _DictSnapshot(Dict{Any, Any}(), false)
+            snapped[k] = sv
+        end
+        return _DictSnapshot(snapped, true)
+    end
     if _is_plain_value_record(T)
         fields = ntuple(i -> getfield(x, i), Val(fieldcount(T)))
         return _RecordSnapshot{T, typeof(fields)}(fields)
     end
-    return nothing
+    return _OpaqueAnchor()
 end
 
 function _anchor_snapshot!(dst::A, src::A) where {A <: AbstractArray}
-    if is_parameter_value_type(eltype(A)) && Utils.can_setindex(dst) &&
+    if _is_immutable_anchor_value(eltype(A)) && Utils.can_setindex(dst) &&
             dst !== src && axes(dst) == axes(src)
         copyto!(dst, src)
         return dst
     end
     return _anchor_snapshot(src)
 end
+function _anchor_snapshot!(dst::_DictSnapshot{D}, src::D) where {D <: AbstractDict}
+    if _is_immutable_anchor_value(keytype(D)) && _is_immutable_anchor_value(valtype(D)) &&
+            dst.entries !== src
+        empty!(dst.entries)
+        for (k, v) in pairs(src)
+            dst.entries[k] = v
+        end
+        return dst
+    end
+    return _anchor_snapshot(src)
+end
 _anchor_snapshot!(dst, src) = _anchor_snapshot(src)
 
+_anchor_matches(::_OpaqueAnchor, live) = false
 _anchor_matches(::Nothing, live) = live === nothing
 function _anchor_matches(snap::AbstractArray, live::AbstractArray)
     return axes(snap) == axes(live) && isequal(snap, live)
@@ -350,6 +393,17 @@ end
 function _anchor_matches(snap::NamedTuple{K}, live::NamedTuple{K}) where {K}
     return _anchor_matches(values(snap), values(live))
 end
+function _anchor_matches(snap::_DictSnapshot, live::AbstractDict)
+    snap.valid || return false
+    entries = snap.entries
+    length(entries) == length(live) || return false
+    for (k, sv) in pairs(entries)
+        haskey(live, k) || return false
+        _anchor_matches(sv, live[k]) || return false
+    end
+    return true
+end
+_anchor_matches(::_DictSnapshot, live) = false
 function _anchor_matches(snap::_RecordSnapshot{T}, live::T) where {T}
     return isequal(snap.fields, ntuple(i -> getfield(live, i), Val(fieldcount(T))))
 end
@@ -423,9 +477,16 @@ function _sweep_extrapolate!(dst, u, u_prev, s)
 end
 
 # Constant warm start: a copy of `u` into the reused `dst` buffer (mutable) or `u`
-# itself (immutable — the inner solver cannot mutate it in place, so aliasing is
-# harmless).
-_sweep_warmstart!(dst, u) = Utils.can_setindex(u) ? (copyto!(dst, u); dst) : u
+# converted to the prepared state type `typeof(dst)` when non-narrowing (immutable —
+# the inner solver cannot mutate it in place, so aliasing is harmless, and converting
+# preserves e.g. Float64 concrete state when `prob.u0` is an integer StaticArray).
+function _sweep_warmstart!(dst, u)
+    if Utils.can_setindex(dst) && promote_type(eltype(dst), eltype(u)) <: eltype(dst)
+        dst === u || copyto!(dst, u)
+        return dst
+    end
+    return promote_type(eltype(dst), eltype(u)) <: eltype(dst) ? oftype(dst, u) : u
+end
 
 # Accept `sol_u` as the new current iterate, shifting the old current into `u_prev`. For
 # mutable arrays this swaps the two buffers and copies in place (no allocation); for
@@ -649,10 +710,18 @@ function _sweep_exempt_solve(
     return solve(inner_prob, inner, args...; prob.kwargs..., kwargs..., overrides...)
 end
 
+function _remake_homotopy_overrides(prob::SciMLBase.HomotopyProblem, u0, p)
+    _u0 = u0 === nothing ? prob.u0 : u0
+    _p = p === nothing ? prob.p : p
+    return _u0 === prob.u0 && _p === prob.p ? prob :
+        SciMLBase.remake(prob; u0 = _u0, p = _p)
+end
+
 function _build_sweep_inner_cache(
         prob::SciMLBase.HomotopyProblem{uType, iip},
         alg::Union{HomotopySweep, KantorovichHomotopy}, args, kwargs,
-        fixλ, guess, u0_buf, budget, cap_active, tol_active
+        fixλ, guess, u0_buf, budget, cap_active, tol_active,
+        fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     ) where {uType, iip}
     post = get_postcondition(prob, kwargs)
     if post !== nothing
@@ -662,7 +731,6 @@ function _build_sweep_inner_cache(
             guess, u0_buf, SciMLBase.unwrap_parameters(prob.p), post, Val(iip)
         )
     end
-    fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
     overrides = merge(
         _fixed_postcondition_override(prob, kwargs, fixλ),
@@ -700,11 +768,11 @@ function _homotopy_sweep_init(
     guess = copy(u)
     virtual = Utils.safe_similar(u)
     inner_cache, guess = _build_sweep_inner_cache(
-        prob, alg, args, kwargs, fixλ, guess, u, budget, cap_active, tol_active
+        prob, alg, args, kwargs, fixλ, guess, u, budget, cap_active, tol_active, fλ
     )
     has_post = get_postcondition(prob, kwargs) !== nothing
-    anchor_u0 = has_post ? _anchor_snapshot(prob.u0) : nothing
-    anchor_p = has_post ? _anchor_snapshot(prob.p) : nothing
+    anchor_u0 = has_post ? _anchor_snapshot(prob.u0) : _OpaqueAnchor()
+    anchor_p = has_post ? _anchor_snapshot(prob.p) : _OpaqueAnchor()
 
     return HomotopySweepCache(
         prob, alg, args, (; kwargs...), fixλ, inner_cache,
@@ -718,10 +786,9 @@ function SciMLBase.init(
         alg::Union{HomotopySweep, KantorovichHomotopy}, args...;
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
     )
-    _u0 = u0 === nothing ? prob.u0 : u0
-    _p = p === nothing ? prob.p : p
-    _prob = _u0 === prob.u0 && _p === prob.p ? prob : SciMLBase.remake(prob; u0 = _u0, p = _p)
-    return _homotopy_sweep_init(_prob, alg, args...; kwargs...)
+    return _homotopy_sweep_init(
+        _remake_homotopy_overrides(prob, u0, p), alg, args...; kwargs...
+    )
 end
 
 function SciMLBase.reinit!(
@@ -743,8 +810,15 @@ function SciMLBase.reinit!(
         )
         old_λ = cache.fixλ.λ
         cache.fixλ.λ = float(first(prob.λspan))
-        u_buf = _sweep_warmstart!(cache.u, u0)
         try
+            # Stage mutable candidate starts in private `cache.virtual` scratch so a
+            # rejected restart never overwrites `cache.u` (which aliases `cache.prob.u0`
+            # when the caller previously warm-started with `solve!(cache).u`). Immutable
+            # starts cannot alias mutable storage and convert against `cache.u` so
+            # StaticArrays keep their immutable type instead of widening to `MVector`.
+            u_buf = Utils.can_setindex(cache.u) ?
+                _sweep_warmstart!(cache.virtual, u0) :
+                _sweep_warmstart!(cache.u, u0)
             if new_post !== old_post
                 guess = _sweep_warmstart!(copy(cache.guess), u_buf)
                 new_inner_cache, new_guess = _build_sweep_inner_cache(
@@ -769,14 +843,12 @@ function SciMLBase.reinit!(
                         Val(SciMLBase.isinplace(prob))
                     )
                 end
-                new_anchor_u0 = new_post === nothing ? cache.anchor_u0 :
-                    _anchor_snapshot!(cache.anchor_u0, u0)
-                new_anchor_p = new_post === nothing ? cache.anchor_p :
-                    _anchor_snapshot!(cache.anchor_p, p)
-                cache.guess = guess
                 SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
-                cache.anchor_u0 = new_anchor_u0
-                cache.anchor_p = new_anchor_p
+                cache.guess = guess
+                if new_post !== nothing
+                    cache.anchor_u0 = _anchor_snapshot!(cache.anchor_u0, u0)
+                    cache.anchor_p = _anchor_snapshot!(cache.anchor_p, p)
+                end
             end
         catch
             cache.fixλ.λ = old_λ

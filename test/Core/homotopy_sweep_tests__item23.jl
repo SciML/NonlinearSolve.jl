@@ -263,6 +263,31 @@ let
     @test_throws ErrorException reinit!(c_rec, [-1.0]; p = -1.0, abstol = 1.0e-9)
     @test copy(solve!(c_rec).u) ≈ [sqrt(2.0)] atol = 1.0e-8
     @test copy(solve!(c_rec).u) ≈ [sqrt(2.0)] atol = 1.0e-8
+
+    # Aliased warm-start (`solve!(c).u` passed back into `reinit!`): a later rejected
+    # `reinit!` must not overwrite `cache.u === cache.prob.u0` or switch branches on
+    # recovery for either sweep driver (tested both with aliased seed and `copy(seed)`).
+    h_alias!(r, u, p, λ) = (r[1] = u[1]^2 - 1 - λ * sqrt(p); nothing)
+    noop_guard! = (u, v, p, c) -> nothing
+    for alg in (
+                HomotopySweep(; inner = NewtonRaphson(), adaptive = false, nsteps = 2),
+                KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 2, strict = false),
+            ),
+            copy_seed in (false, true)
+        c_al = init(
+            HomotopyProblem(h_alias!, [1.0], 0.0), alg;
+            postcondition = noop_guard!, abstol = 1.0e-10,
+        )
+        seed = solve!(c_al).u
+        reinit!(c_al, copy_seed ? copy(seed) : seed; p = 4.0)
+        @test_throws DomainError reinit!(c_al, [-1.0]; p = -1.0, abstol = 1.0e-10)
+        @test c_al.prob.u0 == [1.0]
+        for _ in 1:2
+            s_al = solve!(c_al)
+            @test SciMLBase.successful_retcode(s_al)
+            @test s_al.u ≈ [sqrt(3.0)] atol = 1.0e-8
+        end
+    end
 end
 
 struct SweepRates
@@ -273,6 +298,7 @@ end
 # with tolerance updates must work cleanly for both sweep drivers.
 let
     id_post = (u, v, p, c) -> u
+    alias_p = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = false, alias_p = true)
     for alg in (
             HomotopySweep(; inner = NewtonRaphson(), nsteps = 2),
             KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 2, strict = false),
@@ -297,20 +323,41 @@ let
         @test s_rec.u ≈ s_rec_fresh.u atol = 1.0e-8
         @test u_a == [1.5] && u_b == [2.5]
 
-        # Dict parameter
+        # Dict parameter: unchanged dict calls initial guard once per start; live dict
+        # mutation before first solve still invalidates and refreshes the branch.
         H_dict(u, p, λ) = [u[1]^2 - p[:rate] - λ]
+        dict_init_calls = Ref(0)
+        dict_post = (u, v, p, c) -> begin
+            isnothing(c) && (dict_init_calls[] += 1)
+            return u
+        end
         p_d1 = Dict(:rate => 3.0)
         p_d2 = Dict(:rate => 8.0)
         c_dict = init(
             HomotopyProblem(H_dict, copy(u_a), p_d1), alg;
-            postcondition = id_post, abstol = 1.0e-10,
+            postcondition = dict_post, abstol = 1.0e-10,
         )
+        @test dict_init_calls[] == 1
         @test copy(solve!(c_dict).u) ≈ [2.0] atol = 1.0e-8
+        @test dict_init_calls[] == 1
         reinit!(c_dict, copy(u_b); p = p_d2, abstol = 1.0e-9)
+        @test dict_init_calls[] == 2
         s_dict = solve!(c_dict)
         @test SciMLBase.successful_retcode(s_dict)
         @test s_dict.u ≈ [3.0] atol = 1.0e-8
+        @test dict_init_calls[] == 2
         @test p_d1[:rate] == 3.0 && p_d2[:rate] == 8.0
+
+        H_dict_live(u, p, λ) = [u[1]^2 - (p[:rate]^2 + λ)]
+        dict_live_guard = (u, v, p, c) ->
+        isnothing(c) && u[1] > 2.9 ? [1.5 * sign(p[:rate])] : u
+        p_live = Dict(:rate => -1.0)
+        c_dlive = init(
+            HomotopyProblem(H_dict_live, [3.0], p_live), alg;
+            alias = alias_p, postcondition = dict_live_guard, abstol = 1.0e-10,
+        )
+        p_live[:rate] = 1.0
+        @test copy(solve!(c_dlive).u) ≈ [sqrt(2.0)] atol = 1.0e-8
 
         # Vector of structs
         H_vrec(u, p, λ) = [u[1]^2 - p[1].rate - λ]
