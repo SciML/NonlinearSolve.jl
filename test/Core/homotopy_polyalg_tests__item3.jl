@@ -95,9 +95,9 @@ let
     @test init_calls_iip_h[] == 1
     @test u0_iip == [-3.0]
 
-    # Guarded logarithm with initial floor of 1: converges to exp(1) and exposes target λ on updates
+    # Guarded logarithm with initial floor of 1: converges to exp(λspan[2]) and exposes target λ on updates
     f_log(u, p, λ) = log.(u) .- λ
-    for alg in (NewtonRaphson(), TrustRegion())
+    for alg in (NewtonRaphson(), TrustRegion()), λend in (1.0, 0.5)
         seen_lam = Float64[]
         log_guard = (u, v, p, c) -> begin
             if isnothing(c)
@@ -108,13 +108,13 @@ let
             return max.(u, 1.0e-8)
         end
         sol_log = solve(
-            HomotopyProblem(f_log, [-1.0]), alg;
+            HomotopyProblem(f_log, [-1.0]; λspan = (0.0, λend)), alg;
             postcondition = log_guard, abstol = 1.0e-10,
         )
         @test SciMLBase.successful_retcode(sol_log)
-        @test sol_log.u ≈ [exp(1.0)] atol = 1.0e-8
+        @test sol_log.u ≈ [exp(λend)] atol = 1.0e-8
         @test !isempty(seen_lam)
-        @test all(==(1.0), seen_lam)
+        @test all(==(λend), seen_lam)
     end
 
     # Solve-time `p` override: direct solve must correct against effective `p`, not stored `p`

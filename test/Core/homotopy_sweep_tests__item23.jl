@@ -375,3 +375,105 @@ let
         @test p_v1 == [SweepRates(3.0)] && p_v2 == [SweepRates(8.0)]
     end
 end
+
+# Widened state from an initial OOP corrector (Float32 start -> Float64 corrected guess)
+# must keep independent `u` and `u_prev` secant history across fresh solves, repeated
+# cache solves, and keyword restarts on both secant sweep drivers.
+let
+    first_target_u = Ref(NaN)
+    function h_wide(u, p, λ)
+        if λ == 1 && isnan(first_target_u[])
+            first_target_u[] = Float64(u[1])
+        end
+        d = u[1] - (1.0f0 + 4.0f0 * λ)
+        return [d * (1.0f0 + λ^3 * d / 2.0f0)]
+    end
+    guard_wide(u, v, p, c) = isnothing(c) ? max.(u, 0.0) : u
+    u0_f32 = Float32[1]
+    prob_wide = HomotopyProblem(h_wide, u0_f32; λspan = (0.0f0, 1.0f0))
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), adaptive = false, nsteps = 2),
+            KantorovichHomotopy(;
+                inner = NewtonRaphson(), nsteps = 2, strict = false, predictor = :secant
+            ),
+        )
+        first_target_u[] = NaN
+        s_fresh = solve(prob_wide, alg; postcondition = guard_wide, abstol = 1.0e-10)
+        @test SciMLBase.successful_retcode(s_fresh)
+        @test first_target_u[] ≈ 5.0 atol = 1.0e-6
+        @test s_fresh.u ≈ [5.0] atol = 1.0e-6
+        @test u0_f32 == Float32[1]
+
+        c_wide = init(prob_wide, alg; postcondition = guard_wide, abstol = 1.0e-10)
+        for _ in 1:2
+            first_target_u[] = NaN
+            s_rep = solve!(c_wide)
+            @test SciMLBase.successful_retcode(s_rep)
+            @test first_target_u[] ≈ 5.0 atol = 1.0e-6
+            @test s_rep.u ≈ [5.0] atol = 1.0e-6
+        end
+        reinit!(c_wide, u0_f32; abstol = 1.0e-9)
+        first_target_u[] = NaN
+        s_re = solve!(c_wide)
+        @test SciMLBase.successful_retcode(s_re)
+        @test first_target_u[] ≈ 5.0 atol = 1.0e-6
+        @test s_re.u ≈ [5.0] atol = 1.0e-6
+        @test u0_f32 == Float32[1]
+    end
+end
+
+# Shared nested parameter dictionaries must not expand exponentially during anchor
+# snapshotting on `init` or keyword `reinit!`, and mutating a shared leaf before `solve!`
+# must still refresh the guarded branch.
+let
+    f_dag(u, p, λ) = [u[1]^2 - p[:leaf][:rate]^2 - λ]
+    guard_dag(u, v, p, c) =
+        isnothing(c) && u[1] > 2.9 ? [1.5 * sign(p[:leaf][:rate])] : u
+    function make_dag(n, rate)
+        leaf = Dict{Symbol, Any}(:rate => rate, :coeffs => ones(8192))
+        d = Dict{Symbol, Any}(:rate => rate, :leaf => leaf)
+        for _ in 1:n
+            d = Dict{Symbol, Any}(:rate => rate, :leaf => leaf, :left => d, :right => d)
+        end
+        return d, leaf
+    end
+    alg_dag = HomotopySweep(; inner = NewtonRaphson(), nsteps = 2)
+    alias_p = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = false, alias_p = true)
+
+    # Warm up and verify bounded snapshot size & allocations at depth 10 on init and reinit!
+    p2, _ = make_dag(2, 1.0)
+    c_warm = init(
+        HomotopyProblem(f_dag, [3.0], p2), alg_dag;
+        alias = alias_p, postcondition = guard_dag, abstol = 1.0e-10,
+    )
+    solve!(c_warm)
+    reinit!(c_warm, [3.0]; p = p2, abstol = 1.0e-9)
+    solve!(c_warm)
+
+    p10, leaf10 = make_dag(10, -1.0)
+    t_init = @timed init(
+        HomotopyProblem(f_dag, [3.0], p10), alg_dag;
+        alias = alias_p, postcondition = guard_dag, abstol = 1.0e-10,
+    )
+    c10 = t_init.value
+    @test t_init.bytes < 5_000_000
+    @test Base.summarysize(c10.anchor_p) < 1024
+    # Mutating the shared leaf before first solve must invalidate and match a fresh solve
+    leaf10[:rate] = 1.0
+    s10 = solve!(c10)
+    s10_fresh = solve(
+        HomotopyProblem(f_dag, [3.0], p10), alg_dag;
+        postcondition = guard_dag, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(s10)
+    @test s10.u ≈ [sqrt(2.0)] atol = 1.0e-8
+    @test s10.u ≈ s10_fresh.u atol = 1.0e-8
+
+    p10_b, leaf10_b = make_dag(10, -1.0)
+    b_reinit = @allocated reinit!(c10, [3.0]; p = p10_b, abstol = 1.0e-9)
+    @test b_reinit < 5_000_000
+    leaf10_b[:rate] = 1.0
+    s10_b = solve!(c10)
+    @test SciMLBase.successful_retcode(s10_b)
+    @test s10_b.u ≈ [sqrt(2.0)] atol = 1.0e-8
+end

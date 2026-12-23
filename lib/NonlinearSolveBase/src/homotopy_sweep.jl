@@ -303,6 +303,8 @@ function _sweep_apply_initial_post!(dst, u0, p, post, ::Val{iip}) where {iip}
     end
 end
 
+const MAX_ANCHOR_DICT_ENTRIES = 128
+
 struct _OpaqueAnchor end
 
 struct _RecordSnapshot{T, F <: Tuple}
@@ -319,14 +321,26 @@ function _is_immutable_anchor_type(T)
         T === Nothing || T === Missing || T === SciMLBase.NullParameters
 end
 
+function _is_plain_value_record_type(T)
+    return isstructtype(T) && !isabstracttype(T) && !(T <: Tuple) && !(T <: NamedTuple) &&
+        !(T <: AbstractArray) && !(T <: AbstractDict) && !(T <: Ptr) &&
+        all(_is_immutable_anchor_type, fieldtypes(T))
+end
+
 @generated function _is_immutable_anchor_value(::Type{T}) where {T}
     return _is_immutable_anchor_type(T)
 end
 
 @generated function _is_plain_value_record(::Type{T}) where {T}
-    ok = isstructtype(T) && !isabstracttype(T) && !(T <: Tuple) && !(T <: NamedTuple) &&
-        !(T <: AbstractArray) && !(T <: AbstractDict) && !(T <: Ptr) &&
-        all(_is_immutable_anchor_type, fieldtypes(T))
+    return _is_plain_value_record_type(T)
+end
+
+@generated function _is_flat_anchor_tuple(::Type{T}) where {T}
+    ok = (T <: Tuple || T <: NamedTuple) && all(
+        F -> _is_immutable_anchor_type(F) || _is_plain_value_record_type(F) ||
+            (F <: AbstractArray && _is_immutable_anchor_type(eltype(F))),
+        fieldtypes(T),
+    )
     return ok
 end
 
@@ -335,23 +349,16 @@ function _anchor_snapshot(x::T) where {T}
     if x isa AbstractArray && _is_immutable_anchor_value(eltype(T))
         return copy(x)
     end
-    if x isa Union{Tuple, NamedTuple}
+    if _is_flat_anchor_tuple(T)
         return map(_anchor_snapshot, x)
     end
     if x isa AbstractDict
         if _is_immutable_anchor_value(keytype(T)) && _is_immutable_anchor_value(valtype(T))
-            return _DictSnapshot(copy(x), true)
+            return length(x) <= MAX_ANCHOR_DICT_ENTRIES ?
+                _DictSnapshot(copy(x), true) :
+                _DictSnapshot(empty(x), false)
         end
-        snapped = Dict{Any, Any}()
-        sizehint!(snapped, length(x))
-        for (k, v) in pairs(x)
-            _is_immutable_anchor_value(typeof(k)) ||
-                return _DictSnapshot(Dict{Any, Any}(), false)
-            sv = _anchor_snapshot(v)
-            sv isa _OpaqueAnchor && return _DictSnapshot(Dict{Any, Any}(), false)
-            snapped[k] = sv
-        end
-        return _DictSnapshot(snapped, true)
+        return _OpaqueAnchor()
     end
     if _is_plain_value_record(T)
         fields = ntuple(i -> getfield(x, i), Val(fieldcount(T)))
@@ -372,10 +379,13 @@ function _anchor_snapshot!(dst::_DictSnapshot{D}, src::D) where {D <: AbstractDi
     if _is_immutable_anchor_value(keytype(D)) && _is_immutable_anchor_value(valtype(D)) &&
             dst.entries !== src
         empty!(dst.entries)
+        if length(src) > MAX_ANCHOR_DICT_ENTRIES
+            return _DictSnapshot(dst.entries, false)
+        end
         for (k, v) in pairs(src)
             dst.entries[k] = v
         end
-        return dst
+        return dst.valid ? dst : _DictSnapshot(dst.entries, true)
     end
     return _anchor_snapshot(src)
 end
@@ -479,13 +489,18 @@ end
 # Constant warm start: a copy of `u` into the reused `dst` buffer (mutable) or `u`
 # converted to the prepared state type `typeof(dst)` when non-narrowing (immutable —
 # the inner solver cannot mutate it in place, so aliasing is harmless, and converting
-# preserves e.g. Float64 concrete state when `prob.u0` is an integer StaticArray).
+# preserves e.g. Float64 concrete state when `prob.u0` is an integer StaticArray). When
+# a wider mutable `u` cannot fit into `dst`, copy into independent storage so `u` and
+# `u_prev` never alias each other.
 function _sweep_warmstart!(dst, u)
     if Utils.can_setindex(dst) && promote_type(eltype(dst), eltype(u)) <: eltype(dst)
         dst === u || copyto!(dst, u)
         return dst
     end
-    return promote_type(eltype(dst), eltype(u)) <: eltype(dst) ? oftype(dst, u) : u
+    if promote_type(eltype(dst), eltype(u)) <: eltype(dst)
+        return oftype(dst, u)
+    end
+    return Utils.can_setindex(u) ? Utils.recursivecopy(u) : u
 end
 
 # Accept `sol_u` as the new current iterate, shifting the old current into `u_prev`. For
@@ -770,6 +785,18 @@ function _homotopy_sweep_init(
     inner_cache, guess = _build_sweep_inner_cache(
         prob, alg, args, kwargs, fixλ, guess, u, budget, cap_active, tol_active, fλ
     )
+    if typeof(guess) !== typeof(u) &&
+            promote_type(eltype(u), eltype(guess)) <: eltype(guess)
+        u = if Utils.can_setindex(guess)
+            u_wide = similar(guess)
+            copyto!(u_wide, u0_concrete)
+            u_wide
+        else
+            oftype(guess, u0_concrete)
+        end
+        u_prev = copy(u)
+        virtual = Utils.safe_similar(u)
+    end
     has_post = get_postcondition(prob, kwargs) !== nothing
     anchor_u0 = has_post ? _anchor_snapshot(prob.u0) : _OpaqueAnchor()
     anchor_p = has_post ? _anchor_snapshot(prob.p) : _OpaqueAnchor()

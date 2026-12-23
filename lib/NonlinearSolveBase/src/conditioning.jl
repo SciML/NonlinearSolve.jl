@@ -159,10 +159,8 @@ _postcondition_lambda(ap::AugmentedPostcondition, cache) = get_u(cache)[ap.n + 1
 """
     get_homotopy_lambda(cache)
 
-Return the active continuation parameter `λ` when `cache` is an inner solver cache inside
-a homotopy continuation solve (`HomotopySweep`, `KantorovichHomotopy`, or
-`ArcLengthContinuation`), and `nothing` otherwise (including when `cache === nothing` for
-initial-guess corrections).
+Return the active `λ` in a homotopy inner solver cache, including `λspan[2]` for a direct
+target solve. Return `nothing` outside homotopy solves and during initial-guess correction.
 
 A `postcondition` corrector can use this to relax or disable limiting near `λ = 0` when
 the simplified homotopy problem does not need it.
