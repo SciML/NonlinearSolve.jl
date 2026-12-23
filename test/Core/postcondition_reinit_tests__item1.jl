@@ -97,3 +97,27 @@ end
     @test !isempty(btcalls)
     @test btcalls[1] == ([5.0, 6.0], 9.0)
 end
+
+@testset "DFSane reinit! refreshes fu_cache together with u_cache" begin
+    fsqrt_oop(u, p) = sqrt.(4 .- u) .- sqrt(2.0)
+    fsqrt_iip!(fu, u, p) = (fu .= sqrt.(4 .- u) .- sqrt(2.0); nothing)
+    for (name, f) in (("oop", fsqrt_oop), ("iip", fsqrt_iip!))
+        c = init(NonlinearProblem(f, [1.0]), DFSane())
+        reinit!(c, [3.0])
+        fresh = init(NonlinearProblem(f, [3.0]), DFSane())
+        step!(c)
+        step!(fresh)
+        @test c.σ_n ≈ fresh.σ_n
+        sol = solve!(c)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ [2.0] atol = 1.0e-8
+    end
+
+    flin(u, p) = u .- 2
+    clin = init(NonlinearProblem(flin, [1.0]), DFSane())
+    @test SciMLBase.successful_retcode(solve!(clin))
+    reinit!(clin, [3.0]; maxiters = 2)
+    sol_lin = solve!(clin)
+    @test SciMLBase.successful_retcode(sol_lin)
+    @test sol_lin.u ≈ [2.0] atol = 1.0e-8
+end

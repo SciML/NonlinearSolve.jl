@@ -130,3 +130,37 @@ let sol = solve(prob_big, ArcLengthContinuation(; inner = NewtonRaphson()))
     @test SciMLBase.successful_retcode(sol)
     @test maximum(abs, sol.u .- 1.0) < 1.0e-6
 end
+
+# --- `get_homotopy_lambda` stays concretely inferred and allocation-free on real wrapped
+# caches via the typed `FixedLambdaPostcondition` / `AugmentedPostcondition` wrappers ---
+function lambda_lookup_allocs(c)
+    NLB.get_homotopy_lambda(c)
+    GC.gc()
+    return @allocated NLB.get_homotopy_lambda(c)
+end
+
+fl_live = NLB.FixLambda(prob.f, 0.25)
+fλ_live = NLB._sweep_nonlinear_function(Val(true), prob.f, fl_live)
+fp_live = NLB.FixedLambdaPostcondition((u, uprev, p, c) -> nothing, fl_live)
+c_fl = SciMLBase.init(
+    NonlinearProblem(fλ_live, [4.0], [4.0]), NewtonRaphson(); postcondition = fp_live
+)
+@test NLB.is_fw_wrapped(c_fl.prob.f.f)
+@test (@inferred NLB.get_homotopy_lambda(c_fl)) === 0.25
+fl_live.λ = 0.75
+@test (@inferred NLB.get_homotopy_lambda(c_fl)) === 0.75
+VERSION >= v"1.11" && @test lambda_lookup_allocs(c_fl) == 0
+
+aug_live = NLB.AugmentedHomotopy(prob.f, [0.0, 1.0], [4.0, 0.2], 0.1, 1, 0.5, 0.5)
+aug_f_live = NLB._arclength_augmented_function(
+    Val(true), prob.f, aug_live, nothing, nothing, nothing
+)
+ap_live = NLB.AugmentedPostcondition{true}((u, uprev, p, c) -> nothing, 1, Float64)
+c_aug = SciMLBase.init(
+    NonlinearProblem{true}(aug_f_live, [4.0, 0.3], [4.0]), NewtonRaphson();
+    postcondition = ap_live,
+)
+@test (@inferred NLB.get_homotopy_lambda(c_aug)) === 0.3
+c_aug.u[2] = 0.65
+@test (@inferred NLB.get_homotopy_lambda(c_aug)) === 0.65
+VERSION >= v"1.11" && @test lambda_lookup_allocs(c_aug) == 0

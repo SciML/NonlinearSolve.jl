@@ -12,9 +12,10 @@ using NonlinearSolveBase: needs_conditioning, transform_conditioned_problem,
     PreconditionWrapper, apply_postcondition!!, get_precondition, get_postcondition,
     PostconditionSpecifier, PostconditionSpace, postcondition_space,
     transform_bounded_problem, _to_unbounded, _from_unbounded,
-    supports_postcondition, get_homotopy_lambda, FixLambda, AugmentedHomotopy,
-    AugmentedPostcondition, AutoSpecializeCallable, ParameterDespecializationWrapper,
-    HomotopySweep, KantorovichHomotopy, ArcLengthContinuation, HomotopyPolyAlgorithm
+    supports_postcondition, get_homotopy_lambda, FixLambda, FixedLambdaPostcondition,
+    AugmentedHomotopy, AugmentedPostcondition, AutoSpecializeCallable,
+    ParameterDespecializationWrapper, HomotopySweep, KantorovichHomotopy,
+    ArcLengthContinuation, HomotopyPolyAlgorithm
 using StaticArrays: SA
 
 struct UnsupportedAlg <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
@@ -42,8 +43,15 @@ const FIIP = (du, u, p) -> (du .= u .^ 2 .- p; nothing)
     # solve-time wins over the problem's stored option, matching `alias`
     @test get_precondition(probk, (; precondition = G2)) === G2
 
+    # explicit `nothing` overrides a stored problem-level option
+    @test get_precondition(probk, (; precondition = nothing)) === nothing
+    @test !needs_conditioning(probk, (; precondition = nothing))
+
     H = (up, uprev, p, cache) -> up
-    @test get_postcondition(NonlinearProblem(F, [1.0], 2.0; postcondition = H), (;)) === H
+    probp = NonlinearProblem(F, [1.0], 2.0; postcondition = H)
+    @test get_postcondition(probp, (;)) === H
+    @test get_postcondition(probp, (; postcondition = nothing)) === nothing
+    @test !needs_conditioning(probp, (; postcondition = nothing))
 end
 
 @testset "needs_conditioning" begin
@@ -312,6 +320,12 @@ end
         FakeHomotopyCache(NonlinearProblem(asc_fl, [1.0], 2.0), [1.0])
     ) == 0.8
 
+    flp = FixedLambdaPostcondition((u, uprev, p, cache) -> u, fl)
+    fc_flp = FakeCacheWithP(plain_prob, 2.0, (; postcondition = flp))
+    @test (@inferred get_homotopy_lambda(fc_flp)) == 0.8
+    fl.λ = 0.25
+    @test get_homotopy_lambda(fc_flp) == 0.25
+
     aug = AugmentedHomotopy(hfun, [0.0, 1.0], [1.0, 0.2], 0.1, 1, 0.5, 0.5)
     @test get_homotopy_lambda(
         FakeHomotopyCache(NonlinearProblem(aug, [1.0, 0.4], 2.0), [1.0, 0.65])
@@ -334,7 +348,7 @@ end
         u .= clamp.(u, 0.0, 1.0)
         return nothing
     end
-    ap_iip = AugmentedPostcondition{true, typeof(post_iip!)}(post_iip!, 2)
+    ap_iip = AugmentedPostcondition{true}(post_iip!, 2, Float64)
     x = [2.5, -0.5, 0.42]
     xp = [0.2, 0.3, 0.1]
     @test ap_iip(x, xp, nothing, nothing) === nothing
@@ -342,16 +356,44 @@ end
     @test x == [1.0, 0.0, 0.42]
 
     post_oop_vec = (u, uprev, p, cache) -> clamp.(u, 0.0, 1.0)
-    ap_oop_vec = AugmentedPostcondition{false, typeof(post_oop_vec)}(post_oop_vec, 2)
+    ap_oop_vec = AugmentedPostcondition{false}(post_oop_vec, 2, Float64)
     res_vec = @inferred ap_oop_vec([2.5, -0.5, 0.77], [0.2, 0.3, 0.1], nothing, nothing)
     @test res_vec isa Vector{Float64}
     @test res_vec == [1.0, 0.0, 0.77]
 
     post_oop_sa = (u, uprev, p, cache) -> SA[clamp(u[1], 0.0, 1.0), clamp(u[2], 0.0, 1.0)]
-    ap_oop_sa = AugmentedPostcondition{false, typeof(post_oop_sa)}(post_oop_sa, 2)
+    ap_oop_sa = AugmentedPostcondition{false}(post_oop_sa, 2, Float64)
     res_sa = @inferred ap_oop_sa([2.5, -0.5, 0.77], [0.2, 0.3, 0.1], nothing, nothing)
     @test res_sa isa Vector{Float64}
     @test res_sa == [1.0, 0.0, 0.77]
+
+    # Vector{Float64}-typed callbacks (bare and PostconditionSpecifier-wrapped)
+    vec_iip! = (u::Vector{Float64}, v::Vector{Float64}, p, c) -> (
+        u[1] = max(u[1], 0.0); nothing
+    )
+    ap_vec_iip = AugmentedPostcondition{true}(vec_iip!, 1, Float64)
+    xv = [-0.5, 0.33]
+    @test ap_vec_iip(xv, [0.2, 0.1], nothing, nothing) === nothing
+    @test xv == [0.0, 0.33]
+
+    spec_vec_iip = PostconditionSpecifier(vec_iip!)
+    ap_spec_iip = AugmentedPostcondition{true}(spec_vec_iip, 1, Float64)
+    xvs = [-0.5, 0.33]
+    @test ap_spec_iip(xvs, [0.2, 0.1], nothing, nothing) === nothing
+    @test xvs == [0.0, 0.33]
+
+    vec_oop = (u::Vector{Float64}, v::Vector{Float64}, p, c) -> (
+        w = copy(u); w[1] = max(w[1], 0.0); w
+    )
+    ap_vec_oop = AugmentedPostcondition{false}(vec_oop, 1, Float64)
+    res_typed = @inferred ap_vec_oop([-0.5, 0.88], [0.2, 0.1], nothing, nothing)
+    @test res_typed isa Vector{Float64}
+    @test res_typed == [0.0, 0.88]
+
+    # Errors thrown from inside the callback must propagate, not be swallowed.
+    boom! = (u::Vector{Float64}, v::Vector{Float64}, p, c) -> error("callback boom")
+    ap_boom = AugmentedPostcondition{true}(boom!, 1, Float64)
+    @test_throws ErrorException("callback boom") ap_boom([1.0, 0.5], [1.0, 0.5], nothing, nothing)
 end
 
 end

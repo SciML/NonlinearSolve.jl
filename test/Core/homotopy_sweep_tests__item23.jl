@@ -31,3 +31,35 @@ for alg in algs
     @test sol.prob.u0 === u0
     @test sol.prob.p === p
 end
+
+mutable struct CountingPostcondition
+    init_calls::Int
+    step_calls::Int
+end
+function (cp::CountingPostcondition)(u, uprev, p, cache)
+    if cache === nothing
+        cp.init_calls += 1
+    else
+        cp.step_calls += 1
+    end
+    return nothing
+end
+
+for inner in (NewtonRaphson(), nothing)
+    p1 = CountingPostcondition(0, 0)
+    p2 = CountingPostcondition(0, 0)
+    alg = HomotopySweep(; inner, adaptive = false, nsteps = 4)
+    cache = init(prob, alg; postcondition = p1)
+    @test SciMLBase.successful_retcode(solve!(cache))
+    @test p1.init_calls == 1
+    @test p1.step_calls > 0
+
+    p1.init_calls = 0
+    p1.step_calls = 0
+    reinit!(cache, [9.0]; p = [9.0], postcondition = p2)
+    @test SciMLBase.successful_retcode(solve!(cache))
+    @test p1.init_calls == 0
+    @test p1.step_calls == 0
+    @test p2.init_calls == 1
+    @test p2.step_calls > 0
+end

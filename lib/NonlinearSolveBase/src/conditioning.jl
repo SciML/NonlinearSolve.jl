@@ -26,9 +26,9 @@ end
 SciMLBase.isinplace(w::PreconditionWrapper{iip}) where {iip} = iip
 
 # Solve keywords take precedence over the problem's stored keywords, matching `alias`.
+# Key presence is checked so an explicit `nothing` overrides a stored problem option.
 function _conditioning_option(prob, kwargs, key::Symbol)
-    val = get(kwargs, key, nothing)
-    val === nothing || return val
+    haskey(kwargs, key) && return kwargs[key]
     has_kwargs(prob) || return nothing
     return get(prob.kwargs, key, nothing)
 end
@@ -101,8 +101,12 @@ end
 
 # Bare correctors are Original: with no bounds the two spaces coincide, and with
 # bounds the original variable is the one the corrector was written for.
+_unwrap_postcondition(post) = post
+_unwrap_postcondition(spec::PostconditionSpecifier) = spec.corrector
 postcondition_space(_) = PostconditionSpace.Original
 postcondition_space(::PostconditionSpecifier{space}) where {space} = space
+postcondition_space(fp::FixedLambdaPostcondition) = postcondition_space(fp.post)
+postcondition_space(ap::AugmentedPostcondition) = postcondition_space(ap.post)
 
 """
     get_postcondition(prob, kwargs)
@@ -146,6 +150,10 @@ _homotopy_lambda(::Any, cache) = nothing
 _homotopy_lambda(f::FixLambda, cache) = f.λ
 _homotopy_lambda(f::AugmentedHomotopy, cache) = get_u(cache)[f.n + 1]
 
+_postcondition_lambda(::Any, cache) = nothing
+_postcondition_lambda(fp::FixedLambdaPostcondition, cache) = fp.fixλ.λ
+_postcondition_lambda(ap::AugmentedPostcondition, cache) = get_u(cache)[ap.n + 1]
+
 """
     get_homotopy_lambda(cache)
 
@@ -159,6 +167,10 @@ the simplified homotopy problem does not need it.
 """
 get_homotopy_lambda(::Nothing) = nothing
 function get_homotopy_lambda(cache)
+    if hasfield(typeof(cache), :kwargs)
+        lam = _postcondition_lambda(get_postcondition(cache), cache)
+        lam === nothing || return lam
+    end
     hasfield(typeof(cache), :prob) || return nothing
     f = cache.prob.f
     hasfield(typeof(f), :f) || return nothing

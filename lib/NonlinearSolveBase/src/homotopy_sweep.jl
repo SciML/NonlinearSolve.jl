@@ -269,6 +269,32 @@ mutable struct FixLambda{F, T}
 end
 (fl::FixLambda)(args...) = fl.f(args..., fl.λ)
 
+# Carries a live typed reference to `FixLambda` alongside the user's `postcondition`
+# so `get_homotopy_lambda(cache)` stays concretely inferred even when the residual is
+# wrapped by `AutoSpecializeCallable`.
+struct FixedLambdaPostcondition{F, FL <: FixLambda}
+    post::F
+    fixλ::FL
+end
+(fp::FixedLambdaPostcondition)(u, u_prev, p, cache) = fp.post(u, u_prev, p, cache)
+
+function _fixed_postcondition_override(prob, kwargs, fixλ)
+    post = get_postcondition(prob, kwargs)
+    return post === nothing ? (;) : (; postcondition = FixedLambdaPostcondition(post, fixλ))
+end
+
+# Apply the initial-guess `postcondition` without letting an OOP corrector alias caller
+# inputs (such as `p` or `u0`) into the sweep's writable `guess` buffer.
+function _sweep_apply_initial_post!(dst, u0, p, post, ::Val{iip}) where {iip}
+    if iip
+        guess = _sweep_warmstart!(dst, u0)
+        return _apply_postcondition!!(post, guess, u0, p, nothing, Val(true))
+    else
+        corrected = _apply_postcondition!!(post, u0, u0, p, nothing, Val(false))
+        return Utils.can_setindex(dst) ? (copyto!(dst, corrected); dst) : corrected
+    end
+end
+
 @concrete mutable struct HomotopySweepCache
     prob <: SciMLBase.HomotopyProblem
     alg
@@ -283,6 +309,7 @@ end
     budget::Int
     cap_active::Bool
     tol_active::Bool
+    anchor_ready::Bool
 end
 
 # λ-fixing wrapper for the user's analytic Jacobian `jac(u, p, λ)` / `jac(J, u, p, λ)`,
@@ -545,9 +572,26 @@ function _sweep_exempt_solve(
         prob::SciMLBase.HomotopyProblem{uType, iip}, inner, uguess, λfix,
         args...; kwargs...
     ) where {uType, iip}
-    fλ = _sweep_nonlinear_function(Val(iip), prob.f, FixLambda(prob.f, λfix))
+    fixλ = FixLambda(prob.f, λfix)
+    fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     inner_prob = NonlinearProblem{iip}(fλ, copy(uguess), prob.p)
-    return solve(inner_prob, inner, args...; prob.kwargs..., kwargs...)
+    overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
+    return solve(inner_prob, inner, args...; prob.kwargs..., kwargs..., overrides...)
+end
+
+function _build_sweep_inner_cache(
+        prob::SciMLBase.HomotopyProblem{uType, iip},
+        alg::Union{HomotopySweep, KantorovichHomotopy}, args, kwargs,
+        fixλ, guess, budget, cap_active, tol_active
+    ) where {uType, iip}
+    fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
+    inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
+    overrides = merge(
+        _fixed_postcondition_override(prob, kwargs, fixλ),
+        cap_active ? (; maxiters = budget) : (;),
+        tol_active ? (; abstol = alg.tracking_abstol) : (;),
+    )
+    return init(inner_prob, alg.inner, args...; prob.kwargs..., kwargs..., overrides...)
 end
 
 function CommonSolve.solve(
@@ -563,39 +607,20 @@ function _homotopy_sweep_init(
     ) where {uType, iip}
     λ = float(first(prob.λspan))
     budget, cap_active = _tracking_budget(alg.tracking_maxiters, prob.kwargs, kwargs)
-    track_abstol, tol_active = _tracking_tolerance(
-        alg.tracking_abstol, prob.kwargs, kwargs
-    )
+    _, tol_active = _tracking_tolerance(alg.tracking_abstol, prob.kwargs, kwargs)
 
     u = copy(prob.u0)
     u_prev = copy(u)
     guess = copy(u)
     virtual = Utils.safe_similar(u)
     fixλ = FixLambda(prob.f, λ)
-    fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
-    inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
-    inner_cache = if cap_active && tol_active
-        init(
-            inner_prob, alg.inner, args...;
-            prob.kwargs..., kwargs..., maxiters = budget, abstol = track_abstol
-        )
-    elseif cap_active
-        init(
-            inner_prob, alg.inner, args...;
-            prob.kwargs..., kwargs..., maxiters = budget
-        )
-    elseif tol_active
-        init(
-            inner_prob, alg.inner, args...;
-            prob.kwargs..., kwargs..., abstol = track_abstol
-        )
-    else
-        init(inner_prob, alg.inner, args...; prob.kwargs..., kwargs...)
-    end
+    inner_cache = _build_sweep_inner_cache(
+        prob, alg, args, kwargs, fixλ, guess, budget, cap_active, tol_active
+    )
 
     return HomotopySweepCache(
         prob, alg, args, (; kwargs...), fixλ, inner_cache,
-        u, u_prev, guess, virtual, budget, cap_active, tol_active
+        u, u_prev, guess, virtual, budget, cap_active, tol_active, true
     )
 end
 
@@ -613,6 +638,7 @@ end
 function SciMLBase.reinit!(
         cache::HomotopySweepCache, u0 = cache.prob.u0; p = cache.prob.p, kwargs...
     )
+    prob = SciMLBase.remake(cache.prob; u0, p)
     if !isempty(kwargs)
         merged_kwargs = merge(cache.kwargs, (; kwargs...))
         typeof(merged_kwargs) === typeof(cache.kwargs) || throw(
@@ -621,20 +647,31 @@ function SciMLBase.reinit!(
                     "changing their types; pass every option that will be updated to `init`."
             )
         )
+        old_post = get_postcondition(cache.prob, cache.kwargs)
+        new_post = get_postcondition(prob, merged_kwargs)
         cache.kwargs = merged_kwargs
         cache.budget = first(
-            _tracking_budget(cache.alg.tracking_maxiters, cache.prob.kwargs, merged_kwargs)
+            _tracking_budget(cache.alg.tracking_maxiters, prob.kwargs, merged_kwargs)
         )
-        guess = _sweep_warmstart!(cache.guess, u0)
-        post = get_postcondition(cache.prob, merged_kwargs)
-        if post !== nothing
-            guess = _apply_postcondition!!(
-                post, guess, u0, p, nothing, Val(SciMLBase.isinplace(cache.prob))
+        cache.fixλ.λ = float(first(prob.λspan))
+        if new_post !== old_post
+            guess = _sweep_warmstart!(cache.guess, u0)
+            cache.inner_cache = _build_sweep_inner_cache(
+                prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
+                guess, cache.budget, cache.cap_active, cache.tol_active
             )
+        else
+            guess = new_post === nothing ? _sweep_warmstart!(cache.guess, u0) :
+                _sweep_apply_initial_post!(
+                    cache.guess, u0, p, new_post, Val(SciMLBase.isinplace(prob))
+                )
+            SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
         end
-        SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
+        cache.anchor_ready = true
+    else
+        cache.anchor_ready = false
     end
-    cache.prob = SciMLBase.remake(cache.prob; u0, p)
+    cache.prob = prob
     return cache
 end
 
@@ -683,16 +720,21 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
     abs(dλ) > abs(max_dλ) && (dλ = max_dλ)
     u = _sweep_warmstart!(sweep_cache.u, prob.u0)
     u_prev = _sweep_warmstart!(sweep_cache.u_prev, prob.u0)
-    guess = _sweep_warmstart!(sweep_cache.guess, prob.u0)
-    post = get_postcondition(prob, kwargs)
-    if post !== nothing
-        guess = _apply_postcondition!!(
-            post, guess, prob.u0, prob.p, nothing, Val(SciMLBase.isinplace(prob))
-        )
-    end
     virtual = sweep_cache.virtual
     fixλ.λ = λ
-    SciMLBase.reinit!(inner_cache, guess; prob.p)
+    ready = sweep_cache.anchor_ready
+    sweep_cache.anchor_ready = false
+    guess = if ready
+        sweep_cache.guess
+    else
+        post = get_postcondition(prob, kwargs)
+        g = post === nothing ? _sweep_warmstart!(sweep_cache.guess, prob.u0) :
+            _sweep_apply_initial_post!(
+                sweep_cache.guess, prob.u0, prob.p, post, Val(SciMLBase.isinplace(prob))
+            )
+        SciMLBase.reinit!(inner_cache, g; prob.p)
+        g
+    end
 
     # Anchor: solve the system at λ = λspan[1] from u0 BEFORE stepping. For the
     # canonical (0, 1) span this is the pure `simplified` system — the one the

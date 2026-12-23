@@ -90,6 +90,7 @@ function InternalAPI.reinit_self!(
         maxtime = hasproperty(cache, :maxtime) ? cache.maxtime : nothing, kwargs...
     )
     Utils.reinit_common!(cache, u0, p, alias_u0)
+    @bb copyto!(cache.fu_cache, cache.fu)
     T = eltype(u0)
 
     if cache.alg.σ_1 === nothing

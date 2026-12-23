@@ -257,7 +257,8 @@ function CommonSolve.solve(
     fixλ = FixLambda(prob.f, prob.λspan[2])
     f = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     nlprob = NonlinearProblem{iip}(f, copy(prob.u0), prob.p)
-    sol = CommonSolve.solve(nlprob, alg, args...; prob.kwargs..., kwargs...)
+    overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
+    sol = CommonSolve.solve(nlprob, alg, args...; prob.kwargs..., kwargs..., overrides...)
     return build_solution_less_specialize(
         prob, alg, sol.u, sol.resid; sol.retcode, sol.stats
     )

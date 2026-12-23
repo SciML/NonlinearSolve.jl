@@ -197,6 +197,160 @@ end
     )
     @test SciMLBase.successful_retcode(sol_arc)
     @test sol_arc.u[1] ≈ exp(1.0) atol = 1.0e-6
+
+    # Initial hook (cache === nothing) must run exactly once per start, with or without kwargs.
+    # Use `tracking_maxiters = nothing` so the anchor converges without triggering `_sweep_exempt_solve`.
+    init_calls = Ref(0)
+    count_clamp! = (u, uprev, p, cache) -> begin
+        cache === nothing && (init_calls[] += 1)
+        u .= clamp.(u, 1.0e-8, Inf)
+        return nothing
+    end
+    cc = init(
+        prob, HomotopySweep(; inner = NewtonRaphson(), tracking_maxiters = nothing);
+        postcondition = count_clamp!, abstol = 1.0e-8,
+    )
+    @test init_calls[] == 1
+    @test SciMLBase.successful_retcode(solve!(cc))
+    @test init_calls[] == 1
+
+    reinit!(cc, [-2.0])
+    @test SciMLBase.successful_retcode(solve!(cc))
+    @test init_calls[] == 2
+
+    reinit!(cc, [-3.0]; abstol = 1.0e-9)
+    @test init_calls[] == 3
+    @test SciMLBase.successful_retcode(solve!(cc))
+    @test init_calls[] == 3
+
+    # A bare second solve! without reinit! must still apply the initial hook once.
+    @test SciMLBase.successful_retcode(solve!(cc))
+    @test init_calls[] == 4
+end
+
+@testset "Sweep initial postcondition does not alias caller inputs" begin
+    h(u, p, λ) = u .- p .* (1 + λ)
+    guard_p(u, v, p, c) = u[1] < 0 ? p : u
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), nsteps = 4, adaptive = false),
+            KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 4, strict = false),
+        )
+        u0, p = [-1.0], [2.0]
+        cache = init(SciMLBase.HomotopyProblem(h, u0, p), alg; postcondition = guard_p)
+        sol1 = solve!(cache)
+        @test SciMLBase.successful_retcode(sol1)
+        @test sol1.u ≈ [4.0] atol = 1.0e-8
+        @test p == [2.0]
+        @test u0 == [-1.0]
+        sol2 = solve!(cache)
+        @test SciMLBase.successful_retcode(sol2)
+        @test sol2.u ≈ [4.0] atol = 1.0e-8
+        @test p == [2.0]
+    end
+
+    guard_v(u, v, p, c) = u[1] < 0 ? v : u
+    u0, p = [-1.0], [2.0]
+    # Use a positive-only problem so returning `v` starts from the negative guess without mutation.
+    cache_v = init(
+        SciMLBase.HomotopyProblem(h, u0, p),
+        HomotopySweep(; inner = NewtonRaphson(), nsteps = 4, adaptive = false);
+        postcondition = guard_v,
+    )
+    sol_v = solve!(cache_v)
+    @test SciMLBase.successful_retcode(sol_v)
+    @test sol_v.u ≈ [4.0] atol = 1.0e-8
+    @test u0 == [-1.0]
+    @test p == [2.0]
+end
+
+@testset "Explicit postcondition = nothing overrides stored problem limiter" begin
+    calls = Ref(0)
+    limit = (u, v, p, c) -> (calls[] += 1; isnothing(c) ? u : v .+ clamp.(u .- v, -0.01, 0.01))
+    prob_arc = SciMLBase.HomotopyProblem((u, p, λ) -> u .- 2λ, [0.0]; postcondition = limit)
+    sol_arc = solve(
+        prob_arc, ArcLengthContinuation(; inner = NewtonRaphson(), maxsteps = 10);
+        postcondition = nothing,
+    )
+    @test SciMLBase.successful_retcode(sol_arc)
+    @test sol_arc.u ≈ [2.0] atol = 1.0e-8
+    @test calls[] == 0
+
+    branch_calls = Ref(0)
+    stored_guard = (u, v, p, c) -> begin
+        branch_calls[] += 1
+        return u[1] < -1.5 ? abs.(u) : u
+    end
+    rep_calls = Ref(0)
+    rep_guard = (u, v, p, c) -> (rep_calls[] += 1; u)
+    hbranch(u, p, λ) = u .^ 2 .- (1 + 0.2λ)
+    prob_b = SciMLBase.HomotopyProblem(hbranch, [-2.0]; postcondition = stored_guard)
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson()),
+            KantorovichHomotopy(; inner = NewtonRaphson(), strict = false),
+        )
+        branch_calls[] = 0
+        sol_omit = solve(prob_b, alg)
+        @test SciMLBase.successful_retcode(sol_omit)
+        @test sol_omit.u[1] > 0
+        @test branch_calls[] > 0
+
+        branch_calls[] = 0
+        sol_none = solve(prob_b, alg; postcondition = nothing)
+        @test SciMLBase.successful_retcode(sol_none)
+        @test sol_none.u[1] < 0
+        @test branch_calls[] == 0
+
+        branch_calls[] = 0
+        rep_calls[] = 0
+        sol_rep = solve(prob_b, alg; postcondition = rep_guard)
+        @test SciMLBase.successful_retcode(sol_rep)
+        @test sol_rep.u[1] < 0
+        @test branch_calls[] == 0
+        @test rep_calls[] > 0
+    end
+end
+
+@testset "ArcLengthContinuation supports Vector-typed correctors" begin
+    hvec!(r, u, p, λ) = (r[1] = u[1]^2 - (1 + λ); nothing)
+    hvec_oop(u, p, λ) = [u[1]^2 - (1 + λ)]
+    seen_len = Int[]
+    lim_iip!(u::Vector{Float64}, v::Vector{Float64}, p, c) = (
+        push!(seen_len, length(u)); u[1] = max(u[1], 1.0e-4); nothing
+    )
+    sol_iip = solve(
+        SciMLBase.HomotopyProblem(hvec!, [0.8]),
+        ArcLengthContinuation(; inner = NewtonRaphson());
+        postcondition = lim_iip!, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_iip)
+    @test sol_iip.u ≈ [√2] atol = 1.0e-8
+    @test sort(unique(seen_len)) == [1]
+
+    seen_oop = Int[]
+    lim_oop(u::Vector{Float64}, v::Vector{Float64}, p, c) = (
+        push!(seen_oop, length(u)); w = copy(u); w[1] = max(w[1], 1.0e-4); w
+    )
+    sol_oop = solve(
+        SciMLBase.HomotopyProblem(hvec_oop, [0.8]),
+        ArcLengthContinuation(; inner = NewtonRaphson());
+        postcondition = lim_oop, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_oop)
+    @test sol_oop.u ≈ [√2] atol = 1.0e-8
+    @test sort(unique(seen_oop)) == [1]
+
+    seen_spec = Int[]
+    lim_spec!(u::Vector{Float64}, v::Vector{Float64}, p, c) = (
+        push!(seen_spec, length(u)); u[1] = max(u[1], 1.0e-4); nothing
+    )
+    sol_spec = solve(
+        SciMLBase.HomotopyProblem(hvec!, [0.8]),
+        ArcLengthContinuation(; inner = NewtonRaphson());
+        postcondition = PostconditionSpecifier(lim_spec!), abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_spec)
+    @test sol_spec.u ≈ [√2] atol = 1.0e-8
+    @test sort(unique(seen_spec)) == [1]
 end
 
 @testset "ArcLengthContinuation rounds a fold with postcondition leaving λ untouched" begin

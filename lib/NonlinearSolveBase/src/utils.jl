@@ -347,10 +347,13 @@ function reinit_common!(cache, u0, p, alias_u0::Bool)
         NonlinearSolveBase.set_fu!(cache, cache.prob.f(u0, p))
     end
     if hasfield(typeof(cache), :u_cache)
-        if SciMLBase.isinplace(cache)
+        if can_setindex(cache.u_cache) && cache.u_cache !== cache.u &&
+                axes(cache.u_cache) == axes(cache.u)
             recursivecopy!(cache.u_cache, cache.u)
-        else
+        elseif can_setindex(cache.u)
             cache.u_cache = recursivecopy(cache.u)
+        else
+            cache.u_cache = cache.u
         end
     end
     return cache.p = p

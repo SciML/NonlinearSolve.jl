@@ -281,21 +281,54 @@ end
 end
 
 # Wraps a `postcondition` corrector for the augmented (n+1) corrector solve so it always
-# sees the n-element state `u` (and `u_prev`), leaving λ at its proposed value.
-struct AugmentedPostcondition{iip, F}
+# sees the n-element state `u` (and `u_prev`), leaving λ at its proposed value. Uses
+# views when the callback accepts them, and falls back to independent length-`n` vector
+# buffers for `Vector`-typed callbacks.
+struct AugmentedPostcondition{iip, F, B}
     post::F
     n::Int
+    ubuf::B
+    uprev_buf::B
+end
+
+function AugmentedPostcondition{iip}(post::F, n::Int, ::Type{T}) where {iip, F, T}
+    return AugmentedPostcondition{iip, F, Vector{T}}(
+        post, n, Vector{T}(undef, n), Vector{T}(undef, n)
+    )
 end
 
 function (ap::AugmentedPostcondition{true})(x, x_prev, p, cache)
     n = ap.n
-    ap.post(view(x, 1:n), view(x_prev, 1:n), p, cache)
+    uview = view(x, 1:n)
+    uprev_view = view(x_prev, 1:n)
+    if applicable(_unwrap_postcondition(ap.post), uview, uprev_view, p, cache)
+        ap.post(uview, uprev_view, p, cache)
+    else
+        ub, upb = if eltype(x) === eltype(ap.ubuf) && eltype(x_prev) === eltype(ap.uprev_buf)
+            copyto!(ap.ubuf, uview), copyto!(ap.uprev_buf, uprev_view)
+        else
+            collect(uview), collect(uprev_view)
+        end
+        ap.post(ub, upb, p, cache)
+        copyto!(uview, ub)
+    end
     return nothing
 end
 
 function (ap::AugmentedPostcondition{false})(x, x_prev, p, cache)
     n = ap.n
-    u_new = ap.post(view(x, 1:n), view(x_prev, 1:n), p, cache)
+    uview = view(x, 1:n)
+    uprev_view = view(x_prev, 1:n)
+    u_new = if applicable(_unwrap_postcondition(ap.post), uview, uprev_view, p, cache)
+        ap.post(uview, uprev_view, p, cache)
+    else
+        ub, upb = if eltype(x) === eltype(ap.ubuf) && eltype(x_prev) === eltype(ap.uprev_buf)
+            copyto!(ap.ubuf, uview), copyto!(ap.uprev_buf, uprev_view)
+        else
+            collect(uview), collect(uprev_view)
+        end
+        ap.post(ub, upb, p, cache)
+    end
     x_new = similar(x)
     copyto!(view(x_new, 1:n), u_new)
     x_new[n + 1] = x[n + 1]
@@ -561,9 +594,11 @@ function _arclength_fixed_solve(
         prob::SciMLBase.HomotopyProblem{uType, iip}, inner, uguess,
         λfix, args...; kwargs...
     ) where {uType, iip}
-    fλ = _sweep_nonlinear_function(Val(iip), prob.f, FixLambda(prob.f, λfix))
+    fixλ = FixLambda(prob.f, λfix)
+    fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     inner_prob = NonlinearProblem{iip}(fλ, copy(uguess), prob.p)
-    return solve(inner_prob, inner, args...; prob.kwargs..., kwargs...)
+    overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
+    return solve(inner_prob, inner, args...; prob.kwargs..., kwargs..., overrides...)
 end
 
 # Build the reusable Jacobian cache for the `:tangent` predictor's augmented Jacobian,
@@ -809,32 +844,14 @@ function CommonSolve.solve(
     )
     xpred = copy(xcur)
     post = get_postcondition(prob, kwargs)
-    corr_cache = if post === nothing
-        if cap_active
-            init(
-                NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
-                prob.kwargs..., kwargs..., maxiters = budget
-            )
-        else
-            init(
-                NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
-                prob.kwargs..., kwargs...
-            )
-        end
-    else
-        corr_post = AugmentedPostcondition{iip, typeof(post)}(post, n)
-        if cap_active
-            init(
-                NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
-                prob.kwargs..., kwargs..., postcondition = corr_post, maxiters = budget
-            )
-        else
-            init(
-                NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
-                prob.kwargs..., kwargs..., postcondition = corr_post
-            )
-        end
-    end
+    corr_overrides = merge(
+        post === nothing ? (;) : (; postcondition = AugmentedPostcondition{iip}(post, n, Tx)),
+        cap_active ? (; maxiters = budget) : (;),
+    )
+    corr_cache = init(
+        NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
+        prob.kwargs..., kwargs..., corr_overrides...
+    )
     # Accepted-state buffers reused every step: `ubuf` receives the accepted u-block
     # (the failure returns hand it out), `uland` the interpolated warm start of the
     # λ-fixed landing solve.

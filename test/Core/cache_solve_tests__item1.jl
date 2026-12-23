@@ -1,5 +1,6 @@
 using NonlinearSolve, SciMLBase, SymbolicIndexingInterface, Test
 using ADTypes: AutoFiniteDiff
+using StaticArrays: SA
 using NonlinearSolveBase: get_fu, get_nsteps, get_u, refresh_residual!, solve_cache!,
     supports_deferred_residual
 
@@ -82,5 +83,34 @@ reinit!(cache, [1.0])
 allocations = cache_solve_allocations(cache, observer)
 @test SciMLBase.successful_retcode(cache.retcode)
 VERSION ≥ v"1.11" && @test allocations == 0
+
+# OOP restart reuses mutable `u_cache` without aliasing `cache.u` or the caller's `u0`
+function oop_reinit_allocs(c, u0)
+    reinit!(c, u0)
+    GC.gc()
+    return @allocated reinit!(c, u0)
+end
+oop_prob = NonlinearProblem((u, p) -> u .^ 2 .- p, ones(64), 4.0)
+oop_cache = init(oop_prob, NewtonRaphson())
+old_u_cache = oop_cache.u_cache
+new_u0 = fill(3.0, 64)
+oop_reinit_allocs(oop_cache, new_u0)
+@test oop_cache.u_cache === old_u_cache
+@test oop_cache.u_cache !== oop_cache.u
+@test oop_cache.u_cache !== new_u0
+@test oop_cache.u_cache == new_u0
+oop_allocs_64 = oop_reinit_allocs(oop_cache, new_u0)
+oop_prob_512 = NonlinearProblem((u, p) -> u .^ 2 .- p, ones(512), 4.0)
+oop_cache_512 = init(oop_prob_512, NewtonRaphson())
+new_u0_512 = fill(3.0, 512)
+oop_allocs_512 = oop_reinit_allocs(oop_cache_512, new_u0_512)
+# Reusing `u_cache` allocates only `u` and `fu` (16 B/element); allocating `u_cache` takes 24 B/element.
+VERSION ≥ v"1.11" && @test (oop_allocs_512 - oop_allocs_64) / (512 - 64) < 20
+
+svec_prob = NonlinearProblem((u, p) -> u .^ 2 .- p, SA[1.0, 2.0], 4.0)
+svec_cache = init(svec_prob, NewtonRaphson())
+reinit!(svec_cache, SA[3.0, 4.0])
+@test svec_cache.u_cache == SA[3.0, 4.0]
+@test SciMLBase.successful_retcode(solve!(svec_cache))
 
 @test_throws ArgumentError solve_cache!(UnsupportedCache())
