@@ -177,6 +177,8 @@ function InternalAPI.solve!(
         for j in axes(J⁻¹, 2), i in axes(J⁻¹, 1)
             J⁻¹[i, j] += cache.du_cache[i] * rmul[j]
         end
+    elseif J⁻¹ isa AbstractMatrix
+        @bb J⁻¹ .+= reshape(vec(cache.du_cache), :, 1) .* reshape(rmul, 1, :)
     else
         @bb J⁻¹ += vec(cache.du_cache) × rmul
     end

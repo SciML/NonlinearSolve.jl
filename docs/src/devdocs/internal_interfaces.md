@@ -218,6 +218,7 @@ NonlinearSolveBase.AbstractSafeNonlinearTerminationMode
 Helpers used by the solver packages so that their loops trace under `Reactant.@compile`.
 
 ```@docs
+NonlinearSolveBase.within_compile
 NonlinearSolveBase.maybe_traced
 NonlinearSolveBase.dealias_traced!
 NonlinearSolveBase.select

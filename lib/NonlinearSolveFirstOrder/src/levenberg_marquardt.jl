@@ -149,7 +149,14 @@ function InternalAPI.solve!(
     if cache.J_diag_cache isa Number
         cache.J_diag_cache = abs2(J)
     elseif ArrayInterface.can_setindex(cache.J_diag_cache)
-        sum!(abs2, Utils.safe_vec(cache.J_diag_cache), J')
+        if ReactantCore.within_compile()
+            copyto!(
+                Utils.safe_vec(cache.J_diag_cache),
+                vec(sum(abs2, J; dims = 1))
+            )
+        else
+            sum!(abs2, Utils.safe_vec(cache.J_diag_cache), J')
+        end
     else
         cache.J_diag_cache = vec(sum(abs2, J; dims = 1))
     end
@@ -308,15 +315,18 @@ end
 function _lm_alignment(v, v_old, scale, scale_old, scales_nonzero)
     safe_s = ifelse(scales_nonzero, scale, one(scale))
     safe_s_old = ifelse(scales_nonzero, scale_old, one(scale))
-    u1 = v ./ safe_s
-    u2 = v_old ./ safe_s_old
+    u1 = _lm_divide_velocity(v, safe_s)
+    u2 = _lm_divide_velocity(v_old, safe_s_old)
     n1 = LinearAlgebra.norm(u1)
     n2 = LinearAlgebra.norm(u2)
-    u1 = u1 ./ ifelse(iszero(n1), one(n1), n1)
-    u2 = u2 ./ ifelse(iszero(n2), one(n2), n2)
+    u1 = _lm_divide_velocity(u1, ifelse(iszero(n1), one(n1), n1))
+    u2 = _lm_divide_velocity(u2, ifelse(iszero(n2), one(n2), n2))
     β = clamp(real(dot(u1, u2)), -1, 1)
     return ifelse(scales_nonzero, β, zero(scale))
 end
+
+_lm_divide_velocity(v::Number, scale) = v / scale
+_lm_divide_velocity(v, scale) = v ./ scale
 
 update_levenberg_marquardt_diagonal!!(y::Number, x::Number) = max(y, x)
 function update_levenberg_marquardt_diagonal!!(y::Diagonal, x::AbstractVecOrMat)
