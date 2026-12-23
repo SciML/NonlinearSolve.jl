@@ -136,13 +136,12 @@ function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
     )
 
     _sol = if prob isa SciMLBase.LinearProblem
-        A = prob.A
-        b = prob.b
         # `remake` to recalculate `A` and `b` based on updated parameters from `explicitfun`.
         # Pass `A` and `b` to avoid unnecessarily copying them.
-        sol = SciMLBase.solve(SciMLBase.remake(prob; A, b), alg.linalg; kwargs...)
+        linprob = SciMLBase.remake(prob; prob.A, prob.b)
+        sol = SciMLBase.solve(linprob, alg.linalg; kwargs...)
         # LinearSolution may have resid=nothing, so compute it: resid = A*u - b
-        resid = isnothing(sol.resid) ? A * sol.u - b : sol.resid
+        resid = isnothing(sol.resid) ? linprob.A * sol.u - linprob.b : sol.resid
         nlprob = NonlinearProblem{true}(Returns(nothing), sol.u, prob.p)
         SciMLBase.strip_solution(
             SciMLBase.build_solution(nlprob, nothing, sol.u, resid; sol.retcode)
@@ -213,13 +212,12 @@ function iteratively_build_sols(alg, sols, (prob, explicitfun), args...; kwargs.
     )
 
     _sol = if prob isa SciMLBase.LinearProblem
-        A = prob.A
-        b = prob.b
         # `remake` to recalculate `A` and `b` based on updated parameters from `explicitfun`.
         # Pass `A` and `b` to avoid unnecessarily copying them.
-        sol = SciMLBase.solve(SciMLBase.remake(prob; A, b), alg.linalg; kwargs...)
+        linprob = SciMLBase.remake(prob; prob.A, prob.b)
+        sol = SciMLBase.solve(linprob, alg.linalg; kwargs...)
         # LinearSolution may have resid=nothing, so compute it: resid = A*u - b
-        resid = isnothing(sol.resid) ? A * sol.u - b : sol.resid
+        resid = isnothing(sol.resid) ? linprob.A * sol.u - linprob.b : sol.resid
         SciMLBase.build_linear_solution(
             alg.linalg, sol.u, resid, nothing; sol.retcode
         )
