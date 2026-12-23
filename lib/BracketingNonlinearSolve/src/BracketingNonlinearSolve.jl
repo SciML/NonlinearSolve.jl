@@ -26,7 +26,7 @@ using CommonSolve: CommonSolve, solve
 using NonlinearSolveBase: NonlinearSolveBase, AbstractNonlinearSolveAlgorithm,
     NonlinearVerbosity
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, IntervalNonlinearProblem, ReturnCode
-using SciMLLogging: @SciMLMessage, AbstractVerbosityPreset
+using SciMLLogging: @SciMLMessage, AbstractVerbosityPreset, None
 
 abstract type AbstractBracketingAlgorithm <: AbstractNonlinearSolveAlgorithm end
 
@@ -41,6 +41,7 @@ include("itp.jl")
 include("muller.jl")
 include("ridder.jl")
 include("modAB.jl")
+include("newton_bracket.jl")
 if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
     include("alg_specs.jl")
 end
@@ -108,6 +109,7 @@ end
 
 @reexport using SciMLBase, NonlinearSolveBase
 
-export Alefeld, Bisection, Brent, Falsi, ITP, Muller, Ridder, ModAB
+export Alefeld, Bisection, Brent, Falsi, ITP, Muller, Ridder, ModAB, NewtonBracket,
+    NewtonBisection
 
 end

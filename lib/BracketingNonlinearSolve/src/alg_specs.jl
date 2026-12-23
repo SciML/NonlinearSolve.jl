@@ -106,3 +106,29 @@ SciMLBase.alg_spec(::Type{<:Muller}) = SciMLBase.NonlinearAlgSpec(
     static = true,
     autodiff = false,
 )
+
+SciMLBase.alg_spec(::Type{NewtonBisection}) = SciMLBase.NonlinearAlgSpec(
+    id = :newton_bisection,
+    name = "NewtonBisection",
+    provider = :bracketingnonlinearsolve,
+    families = (:bracketing,),
+    domains = (:interval_nonlinear,),
+    coverage = :comprehensive,
+    bracketing = true,
+    inplace = false,
+    static = true,
+    autodiff = false,
+)
+
+SciMLBase.alg_spec(::Type{<:NewtonBracket}) = SciMLBase.NonlinearAlgSpec(
+    id = :newton_bracket,
+    name = "NewtonBracket",
+    provider = :bracketingnonlinearsolve,
+    families = (:bracketing,),
+    domains = (:interval_nonlinear,),
+    coverage = :comprehensive,
+    bracketing = true,
+    inplace = false,
+    static = true,
+    autodiff = false,
+)
