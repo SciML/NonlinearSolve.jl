@@ -426,6 +426,7 @@ _anchor_matches(snap, live) = isequal(snap, live)
     kwargs <: NamedTuple
     fixλ <: FixLambda
     inner_cache
+    u0_buf
     u
     u_prev
     guess
@@ -778,12 +779,13 @@ function _homotopy_sweep_init(
     _, u0_concrete, _ = _prepare_concrete_state(
         NonlinearProblem{iip}(fλ, prob.u0, prob.p), kwargs
     )
+    u0_buf = copy(u0_concrete)
     u = copy(u0_concrete)
     u_prev = copy(u)
     guess = copy(u)
     virtual = Utils.safe_similar(u)
     inner_cache, guess = _build_sweep_inner_cache(
-        prob, alg, args, kwargs, fixλ, guess, u, budget, cap_active, tol_active, fλ
+        prob, alg, args, kwargs, fixλ, guess, u0_buf, budget, cap_active, tol_active, fλ
     )
     if typeof(guess) !== typeof(u) &&
             promote_type(eltype(u), eltype(guess)) <: eltype(guess)
@@ -803,7 +805,7 @@ function _homotopy_sweep_init(
 
     return HomotopySweepCache(
         prob, alg, args, (; kwargs...), fixλ, inner_cache,
-        u, u_prev, guess, virtual, budget, cap_active, tol_active,
+        u0_buf, u, u_prev, guess, virtual, budget, cap_active, tol_active,
         has_post, anchor_u0, anchor_p
     )
 end
@@ -838,14 +840,12 @@ function SciMLBase.reinit!(
         old_λ = cache.fixλ.λ
         cache.fixλ.λ = float(first(prob.λspan))
         try
-            # Stage mutable candidate starts in private `cache.virtual` scratch so a
-            # rejected restart never overwrites `cache.u` (which aliases `cache.prob.u0`
-            # when the caller previously warm-started with `solve!(cache).u`). Immutable
-            # starts cannot alias mutable storage and convert against `cache.u` so
-            # StaticArrays keep their immutable type instead of widening to `MVector`.
-            u_buf = Utils.can_setindex(cache.u) ?
-                _sweep_warmstart!(cache.virtual, u0) :
-                _sweep_warmstart!(cache.u, u0)
+            # Stage candidate starts in private `cache.u0_buf` (which retains the
+            # pre-correction concrete start type and never aliases `cache.u` /
+            # `cache.prob.u0` or widened tracking buffers) so initial callback replay
+            # preserves input precision and a rejected restart cannot corrupt retained
+            # state.
+            u_buf = _sweep_warmstart!(cache.u0_buf, u0)
             if new_post !== old_post
                 guess = _sweep_warmstart!(copy(cache.guess), u_buf)
                 new_inner_cache, new_guess = _build_sweep_inner_cache(
@@ -935,8 +935,9 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
     max_dλ = λT(alg.max_step_factor) * span     # carries span's sign, like dλ
     expand_factor = alg isa HomotopySweep ? λT(alg.expand_factor) : one(λT)
     abs(dλ) > abs(max_dλ) && (dλ = max_dλ)
-    u = _sweep_warmstart!(sweep_cache.u, prob.u0)
-    u_prev = _sweep_warmstart!(sweep_cache.u_prev, prob.u0)
+    u0_start = _sweep_warmstart!(sweep_cache.u0_buf, prob.u0)
+    u = _sweep_warmstart!(sweep_cache.u, u0_start)
+    u_prev = _sweep_warmstart!(sweep_cache.u_prev, u0_start)
     virtual = sweep_cache.virtual
     fixλ.λ = λ
     post = get_postcondition(prob, kwargs)
@@ -947,10 +948,10 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
     guess = if guess_ready
         sweep_cache.guess
     elseif post === nothing
-        _sweep_warmstart!(sweep_cache.guess, prob.u0)
+        _sweep_warmstart!(sweep_cache.guess, u0_start)
     else
         _sweep_apply_initial_post!(
-            sweep_cache.guess, u, SciMLBase.unwrap_parameters(prob.p), post,
+            sweep_cache.guess, u0_start, SciMLBase.unwrap_parameters(prob.p), post,
             Val(SciMLBase.isinplace(prob))
         )
     end
@@ -970,7 +971,7 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
         # cold-start solve (and the returned solution when the span is zero-width),
         # so it runs standalone at the user's full tolerances (and full budget, which
         # also covers the tracking-cap exemption). A one-time cost when opting in.
-        _sweep_exempt_solve(prob, alg.inner, u, λ, args...; kwargs...)
+        _sweep_exempt_solve(prob, alg.inner, u0_start, λ, args...; kwargs...)
     else
         _solve_without_solution!(inner_cache)
     end
@@ -979,7 +980,7 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
         # the homotopy contract is designed around, so it may legitimately need many
         # more iterations than a warm-started tracking step. Rerun it with the full
         # user budget before declaring the homotopy premise broken.
-        last_sol = _sweep_exempt_solve(prob, alg.inner, u, λ, args...; kwargs...)
+        last_sol = _sweep_exempt_solve(prob, alg.inner, u0_start, λ, args...; kwargs...)
     end
     if !_solve_result_successful(last_sol)
         # the λ = λspan[1] system itself failed from u0: the homotopy premise is

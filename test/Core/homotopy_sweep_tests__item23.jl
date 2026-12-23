@@ -348,6 +348,45 @@ let
         @test dict_init_calls[] == 2
         @test p_d1[:rate] == 3.0 && p_d2[:rate] == 8.0
 
+        # Flat dictionary snapshot threshold: 128 -> 129 -> 128 entries
+        d_thresh = Dict{Symbol, Float64}(
+            Symbol(:k, i) => Float64(i) for i in 1:127
+        )
+        d_thresh[:rate] = 3.0
+        thresh_calls = Ref(0)
+        thresh_post = (u, v, p, c) -> begin
+            isnothing(c) && (thresh_calls[] += 1)
+            return u
+        end
+        c_th = init(
+            HomotopyProblem(H_dict, copy(u_a), d_thresh), alg;
+            postcondition = thresh_post, abstol = 1.0e-10,
+        )
+        @test thresh_calls[] == 1
+        @test copy(solve!(c_th).u) ≈ [2.0] atol = 1.0e-8
+        @test thresh_calls[] == 1
+
+        d_129 = copy(d_thresh)
+        d_129[:extra] = 1.0
+        d_129[:rate] = 8.0
+        reinit!(c_th, copy(u_b); p = d_129, abstol = 1.0e-9)
+        @test thresh_calls[] == 2
+        s_129 = solve!(c_th)
+        @test thresh_calls[] == 3  # +1 replay on 129-entry dict
+        s_129_fresh = solve(
+            HomotopyProblem(H_dict, copy(u_b), d_129), alg;
+            postcondition = id_post, abstol = 1.0e-9,
+        )
+        @test s_129.u ≈ [3.0] atol = 1.0e-8
+        @test s_129.u ≈ s_129_fresh.u atol = 1.0e-8
+
+        d_128_b = copy(d_thresh)
+        d_128_b[:rate] = 15.0
+        reinit!(c_th, copy(u_b); p = d_128_b, abstol = 1.0e-9)
+        @test thresh_calls[] == 4
+        @test copy(solve!(c_th).u) ≈ [4.0] atol = 1.0e-8
+        @test thresh_calls[] == 4
+
         H_dict_live(u, p, λ) = [u[1]^2 - (p[:rate]^2 + λ)]
         dict_live_guard = (u, v, p, c) ->
         isnothing(c) && u[1] > 2.9 ? [1.5 * sign(p[:rate])] : u
@@ -476,4 +515,75 @@ let
     s10_b = solve!(c10)
     @test SciMLBase.successful_retcode(s10_b)
     @test s10_b.u ≈ [sqrt(2.0)] atol = 1.0e-8
+end
+
+# Replaying an initial corrector that widens Float32 -> Float64 must keep calling the
+# initial guard with the original Float32 concrete input precision across opaque-dict
+# replays, repeated solves, bare/keyword restarts, and strictly Float32-typed guards.
+let
+    h_rep_dict(u, p, λ) = [(u[1] + 2.0e-4)^2 - p[:load][1] - λ]
+    h_rep_scal(u, p, λ) = [(u[1] + 2.0e-4)^2 - p - λ]
+    seen_init_T = DataType[]
+    function guard_rep(u, v, p, c)
+        isnothing(c) || return u
+        push!(seen_init_T, eltype(u))
+        abs(u[1]) < 0.01 || return Float64.(u)
+        return [u[1] < -sqrt(eps(eltype(u))) ? -1.0 : 1.0]
+    end
+    strict_f32_guard(u::Vector{Float32}, v::Vector{Float32}, p, ::Nothing) = max.(u, 0.0)
+    strict_f32_guard(u, v, p, c) = u
+
+    expected_root = sqrt(2.0) - 2.0e-4
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), adaptive = false, nsteps = 2),
+            KantorovichHomotopy(;
+                inner = NewtonRaphson(), strict = false, nsteps = 2, predictor = :secant
+            ),
+        )
+        # Opaque vector-valued dict (triggers immediate replay on first solve!) and scalar control
+        for (h_fn, p_val) in (
+                (h_rep_dict, Dict(:load => [1.0])),
+                (h_rep_scal, 1.0),
+            )
+            u0_f32 = Float32[-1.0e-4]
+            prob_rep = HomotopyProblem(h_fn, u0_f32, p_val; λspan = (0.0f0, 1.0f0))
+
+            empty!(seen_init_T)
+            s_fresh = solve(
+                prob_rep, alg; postcondition = guard_rep, abstol = 1.0e-9, maxiters = 80
+            )
+            @test SciMLBase.successful_retcode(s_fresh)
+            @test s_fresh.u ≈ [expected_root] atol = 1.0e-6
+            @test !isempty(seen_init_T) && all(==(Float32), seen_init_T)
+            @test u0_f32 == Float32[-1.0e-4]
+
+            empty!(seen_init_T)
+            c_rep = init(
+                prob_rep, alg; postcondition = guard_rep, abstol = 1.0e-9, maxiters = 80
+            )
+            for _ in 1:2
+                s_c = solve!(c_rep)
+                @test SciMLBase.successful_retcode(s_c)
+                @test s_c.u ≈ [expected_root] atol = 1.0e-6
+            end
+            reinit!(c_rep, u0_f32)
+            @test solve!(c_rep).u ≈ [expected_root] atol = 1.0e-6
+            reinit!(c_rep, u0_f32; abstol = 1.0e-8)
+            @test solve!(c_rep).u ≈ [expected_root] atol = 1.0e-6
+            @test !isempty(seen_init_T) && all(==(Float32), seen_init_T)
+            @test u0_f32 == Float32[-1.0e-4]
+        end
+
+        # Strictly Float32-dispatched initial method across fresh, repeated, and keyword restart
+        u0_s = Float32[-1.0e-4]
+        c_strict = init(
+            HomotopyProblem(h_rep_scal, u0_s, 1.0; λspan = (0.0f0, 1.0f0)), alg;
+            postcondition = strict_f32_guard, abstol = 1.0e-9, maxiters = 80,
+        )
+        @test solve!(c_strict).u ≈ [expected_root] atol = 1.0e-6
+        @test solve!(c_strict).u ≈ [expected_root] atol = 1.0e-6
+        reinit!(c_strict, u0_s; abstol = 1.0e-8)
+        @test solve!(c_strict).u ≈ [expected_root] atol = 1.0e-6
+        @test u0_s == Float32[-1.0e-4]
+    end
 end
