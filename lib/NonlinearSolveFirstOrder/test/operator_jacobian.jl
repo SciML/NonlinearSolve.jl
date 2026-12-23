@@ -1,4 +1,4 @@
-using NonlinearSolveFirstOrder, LinearSolve, SciMLOperators, SciMLBase
+using NonlinearSolveFirstOrder, NonlinearSolveBase, LinearSolve, SciMLOperators, SciMLBase
 using LinearAlgebra, SparseArrays, Test
 using SciMLOperators: AbstractSciMLOperator, isconvertible
 
@@ -40,6 +40,36 @@ end
     # A concrete-A solver on a non-convertible operator errors clearly at construction
     # (rather than deep in LinearSolve's `convert`).
     @test_throws ArgumentError init(prob, NewtonRaphson(linsolve = LUFactorization()))
+end
+
+@testset "the linear solver does not write into the operator" begin
+    A = [4.0 1.0; 1.0 3.0]
+    f!(F, z, p) = (mul!(F, A, z); F .-= p; nothing)
+    for ls in (nothing, LUFactorization(), QRFactorization(), KrylovJL_GMRES())
+        op = MatrixOperator(copy(A))
+        prob = NonlinearProblem(NonlinearFunction(f!; jac_prototype = op), zeros(2), 1.0)
+        for _ in 1:2
+            sol = solve(prob, NewtonRaphson(linsolve = ls))
+            @test sol.stats.nsteps == 1
+            @test A * sol.u ≈ ones(2)
+            @test op.A == A
+        end
+    end
+
+    # Switching operators must not copy one into the other.
+    gmres = LinearSolve.DefaultLinearSolver(LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES)
+    b = [1.0, 2.0]
+    for ls in (nothing, gmres)
+        op1, op2 = MatrixOperator(copy(A)), MatrixOperator(2A)
+        cache = NonlinearSolveBase.construct_linear_solver(
+            nothing, ls, op1, b, zeros(2), nothing; stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        for (op, M) in ((op1, A), (op2, 2A), (op1, A))
+            @test M * cache(; A = op, b).u ≈ b
+        end
+        @test op1.A == A
+        @test op2.A == 2A
+    end
 end
 
 @testset "operator-free problems are unaffected" begin
