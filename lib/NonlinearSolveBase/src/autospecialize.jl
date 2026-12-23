@@ -238,6 +238,34 @@ The `AutoForwardDiff`-specific dispatch is provided by the ForwardDiff extension
 """
 standardize_forwarddiff_tag(ad, prob) = ad
 
+_can_stamp_autospecialize_backend(::AutoForwardDiff{CS, Nothing}) where {CS} =
+    CS === nothing || CS == 1
+_can_stamp_autospecialize_backend(ad) = false
+
+"""
+    prepare_autospecialized_problem(prob, ad, wrap::Bool; jacobian_uses_ad = true)
+
+Return the prepared problem and Jacobian backend as `(prob, ad)`. When `wrap` is
+true, an untagged `AutoForwardDiff` backend with automatic or single-partial chunk
+size is matched to the residual wrapper. Other backends, including explicitly tagged
+`AutoForwardDiff`, are returned unchanged with the original residual.
+
+Pass `jacobian_uses_ad = false` when the solver uses an analytic Jacobian and the
+residual does not need to accept AD inputs. This allows wrapping without changing
+the backend. When `wrap` is false, the original residual is restored if wrapped.
+"""
+function prepare_autospecialized_problem(prob, ad, wrap::Bool; jacobian_uses_ad = true)
+    if wrap && (!jacobian_uses_ad || _can_stamp_autospecialize_backend(ad))
+        prob = get_concrete_problem(prob)
+        return prob, jacobian_uses_ad ? standardize_forwarddiff_tag(ad, prob) : ad
+    end
+    f = prob.f.f
+    is_fw_wrapped(f) || return prob, ad
+    raw_f = SciMLBase.unwrapped_f(prob.f, get_raw_f(f))
+    prob = SciMLBase.remake(prob; f = raw_f)
+    return prob, ad
+end
+
 """
     maybe_wrap_nonlinear_f(prob::AbstractNonlinearProblem)
 
@@ -273,7 +301,8 @@ function maybe_wrap_nonlinear_f(prob::AbstractNonlinearProblem)
     EnzymeCore.within_autodiff() && return f
 
     if is_fw_wrapped(f)
-        wrapper_accepts(f, (u0, u0, p)) && return f
+        u0 isa AbstractArray && _buffers_match_state(u0, prob.f.resid_prototype) &&
+            wrapper_accepts(f, (u0, u0, p)) && return f
         f = get_raw_f(f)
     end
 
@@ -291,6 +320,10 @@ function maybe_wrap_nonlinear_f(prob::AbstractNonlinearProblem)
     # dispatch that the forward-diff extension builds via `Utils.value` /
     # `nodual_value`.
     SciMLBase.isdualtype(eltype(u0)) && return f
+
+    # Signatures are built for `(u0, u0, p)`, but solvers call `f` on `similar`/`copy`
+    # buffers (a view becomes an `Array`) and residuals allocated from `resid_prototype`.
+    _buffers_match_state(u0, prob.f.resid_prototype) || return f
 
     # Only wrap when AutoSpecialize (the default), AutoDespecialize, or
     # AutoDePSpecialize is active.
@@ -312,6 +345,12 @@ function maybe_wrap_nonlinear_f(prob::AbstractNonlinearProblem)
     end
     inputs = (u0, u0, p)
     return AutoSpecializeCallable(wrapfun_iip(orig, inputs), orig)
+end
+
+function _buffers_match_state(u0, resid_prototype)
+    T = typeof(u0)
+    typeof(similar(u0)) === T || return false
+    return resid_prototype === nothing || typeof(similar(resid_prototype)) === T
 end
 
 # ---------------------------------------------------------------------------

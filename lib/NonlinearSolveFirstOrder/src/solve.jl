@@ -492,13 +492,10 @@ function InternalAPI.step!(
     δu, descent_intermediates = descent_result.δu, descent_result.extras
 
     α = if ReactantCore.within_compile()
-        α_traced = NonlinearSolveBase.maybe_traced(false)
-        ReactantCore.@trace track_numbers = false if descent_result.success
-            α_traced = _perform_first_order_step!(
-                cache, J, δu, descent_intermediates, has_forcing, defer_residual, policy_driven
-            )
-        end
-        α_traced
+        _step_after_descent_traced!(
+            cache, J, δu, descent_intermediates, descent_result.success,
+            has_forcing, defer_residual, policy_driven
+        )
     elseif descent_result.success
         _perform_first_order_step!(
             cache, J, δu, descent_intermediates, has_forcing, defer_residual, policy_driven
@@ -511,7 +508,11 @@ function InternalAPI.step!(
     α === nothing && return
 
     update_trace!(cache, α)
-    @bb copyto!(cache.u_cache, cache.u)
+    # A deferred step implies a residual-only termination mode, which leaves a postcondition
+    # as the only reader of the previous iterate after the first step.
+    if !defer_residual || NonlinearSolveBase.get_postcondition(cache) !== nothing
+        @bb copyto!(cache.u_cache, cache.u)
+    end
 
     if ReactantCore.within_compile()
         # The termination check inside the step runs after the linear solve and can
@@ -526,6 +527,19 @@ function InternalAPI.step!(
     NonlinearSolveBase.callback_into_cache!(cache)
 
     return nothing
+end
+
+function _step_after_descent_traced!(
+        cache, J, δu, descent_intermediates, success,
+        has_forcing, defer_residual, policy_driven
+    )
+    α = NonlinearSolveBase.maybe_traced(false)
+    ReactantCore.@trace track_numbers = false if success
+        α = _perform_first_order_step!(
+            cache, J, δu, descent_intermediates, has_forcing, defer_residual, policy_driven
+        )
+    end
+    return α
 end
 
 function _apply_accepted_trial_traced!(cache, u_new, accepted)
@@ -628,7 +642,7 @@ function _perform_first_order_step!(
             if cache.u isa Number
                 cache.u += δu
             else
-                @bb axpy!(1, δu, cache.u)
+                @bb cache.u .+= δu
             end
             cache.u = NonlinearSolveBase.apply_postcondition!!(
                 cache.u, cache.u_cache, cache
