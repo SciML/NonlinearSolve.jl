@@ -18,7 +18,10 @@ sol = solve(prob, ITP())
 """
 module BracketingNonlinearSolve
 
+using ADTypes: AbstractADType, AutoFiniteDiff, AutoForwardDiff
 using ConcreteStructs: @concrete
+using DifferentiationInterface: DifferentiationInterface
+using FiniteDiff: FiniteDiff
 using PrecompileTools: @compile_workload, @setup_workload
 using Reexport: @reexport
 

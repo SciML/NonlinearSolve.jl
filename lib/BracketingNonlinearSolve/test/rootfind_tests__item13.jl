@@ -23,10 +23,14 @@ end
     @test NewtonBisection() === NewtonBracket(Bisection())
     @test NewtonBracket() === NewtonBracket(Bisection())
     @test NewtonBracket(Bisection()) isa NewtonBisection
+    @test NewtonBisection(; autodiff = BracketingNonlinearSolve.AutoFiniteDiff()) isa NewtonBisection
     @test NewtonBracket(ModAB()) isa NewtonBracket
+    @test NewtonBracket(ModAB(); autodiff = BracketingNonlinearSolve.AutoForwardDiff()).autodiff isa BracketingNonlinearSolve.AutoForwardDiff
     @test_throws ArgumentError NewtonBracket(Muller())
     @test_throws ArgumentError NewtonBracket(NewtonBisection())
     @test_throws ArgumentError NewtonBracket(NewtonBracket(ModAB()))
+    @test_throws ArgumentError NewtonBracket(Bisection(); autodiff = :invalid)
+    @test_throws ArgumentError NewtonBisection(; autodiff = :invalid)
 end
 
 @testset "SciMLBase.alg_spec" begin
@@ -37,6 +41,8 @@ end
         @test s_nb.id === :newton_bracket
         @test s_nbis.bracketing === true
         @test s_nb.bracketing === true
+        @test s_nbis.autodiff === true
+        @test s_nb.autodiff === true
         @test s_nbis.domains == (:interval_nonlinear,)
         @test s_nb.domains == (:interval_nonlinear,)
     end
@@ -179,8 +185,116 @@ end
     end
 end
 
-@testset "Missing derivative ($(typeof(alg.alg)))" for alg in NEWTON_ALGS
-    @test_throws ArgumentError newton(quadratic_f, nothing, (1.0, 20.0), 2.0; alg)
+struct NewtonADCustomTag end
+@testset "Automatic derivative without jac ($(typeof(alg.alg)))" for alg in NEWTON_ALGS
+    # Default autodiff uses single-pass ForwardDiff when ForwardDiff is loaded.
+    prob_plain = IntervalNonlinearProblem{false}(quadratic_f, (1.0, 20.0), 2.0)
+    sol_def = solve(prob_plain, alg; abstol = 1.0e-12)
+    @test sol_def.retcode == ReturnCode.Success
+    @test abs(sol_def.u - sqrt(2.0)) < 1.0e-12
+    @test (@allocated solve(prob_plain, alg; abstol = 1.0e-12)) == 0
+
+    # Single-pass count matches analytic jac on NewtonBisection.
+    if alg isa NewtonBisection
+        calls_jac = Ref(0)
+        calls_ad = Ref(0)
+        prob_j = IntervalNonlinearProblem{false}(
+            IntervalNonlinearFunction{false}((u, p) -> (calls_jac[] += 1; u^2 - p); jac = (u, p) -> 2u),
+            (1.0, 20.0), 2.0
+        )
+        prob_a = IntervalNonlinearProblem{false}((u, p) -> (calls_ad[] += 1; u^2 - p), (1.0, 20.0), 2.0)
+        solve(prob_j, alg; abstol = 0.0)
+        solve(prob_a, alg; abstol = 0.0)
+        @test calls_ad[] == calls_jac[]
+    end
+
+    # Explicit AutoForwardDiff (default and custom tag) and AutoFiniteDiff variants.
+    inner = alg.alg
+    for ad in (
+            BracketingNonlinearSolve.AutoForwardDiff(),
+            BracketingNonlinearSolve.AutoForwardDiff(; tag = NewtonADCustomTag()),
+            BracketingNonlinearSolve.AutoFiniteDiff(),
+            BracketingNonlinearSolve.AutoFiniteDiff(; fdtype = Val(:central)),
+            BracketingNonlinearSolve.AutoFiniteDiff(; fdtype = Val(:complex)),
+            BracketingNonlinearSolve.AutoFiniteDiff(; relstep = 1.0e-6, absstep = 1.0e-7),
+        )
+        alg_ad = NewtonBracket(inner; autodiff = ad)
+        sol_ad = solve(prob_plain, alg_ad; abstol = 1.0e-12)
+        @test sol_ad.retcode == ReturnCode.Success
+        @test abs(sol_ad.u - sqrt(2.0)) < 1.0e-12
+        @test (@allocated solve(prob_plain, alg_ad; abstol = 1.0e-12)) == 0
+    end
+
+    # AutoFiniteDiff keeps all evaluations inside the bracket.
+    lo, hi = 0.01, 1.0
+    outside = Float64[]
+    function f_bounded(u, p)
+        lo ≤ u ≤ hi || push!(outside, u)
+        return u * sin(1 / u) - 0.1 - p
+    end
+    for fdtype in (Val(:forward), Val(:central))
+        empty!(outside)
+        alg_fd = NewtonBracket(inner; autodiff = BracketingNonlinearSolve.AutoFiniteDiff(; fdtype))
+        sol_b = solve(IntervalNonlinearProblem{false}(f_bounded, (lo, hi), 0.01), alg_fd; abstol = 1.0e-10)
+        @test SciMLBase.successful_retcode(sol_b)
+        @test isempty(outside)
+        @test abs(f_bounded(sol_b.u, 0.01)) < 1.0e-9
+    end
+
+    # Mixed precision and Float32/BigFloat without jac.
+    r = 1 + 33 * 2.0^-23 + 2.0^-25
+    prob_mp = IntervalNonlinearProblem{false}((u, p) -> (u - r) + 0.001 * (u - r)^2, (1.0f0, 2.0f0))
+    sol_mp = @inferred solve(prob_mp, alg; abstol = 3.0e-6)
+    @test sol_mp.retcode == ReturnCode.Success
+    @test sol_mp.left < r < sol_mp.right
+
+    for T in (Float32, BigFloat)
+        sol_t = solve(IntervalNonlinearProblem{false}(quadratic_f, T.((1, 20)), T(2)), alg; abstol = zero(T))
+        @test sol_t.retcode == ReturnCode.FloatingPointLimit
+        @test nextfloat(sol_t.left) == sol_t.right
+        @test sol_t.left ≤ sqrt(T(2)) ≤ sol_t.right
+    end
+
+    # NaN residual without jac (interval predicate works with Dual comparisons).
+    sol_nan = solve(
+        IntervalNonlinearProblem{false}((u, p) -> 1.9 < u < 2.1 ? NaN : log(u) - 1, (1.0, 4.0)), alg
+    )
+    @test sol_nan.retcode == ReturnCode.Failure
+    @test 1.9 < sol_nan.u < 2.1
+    @test sol_nan.left ≤ exp(1) ≤ sol_nan.right
+end
+
+@testset "AutoFiniteDiff floatmax and BigFloat" begin
+    s = 1.0e308
+    outside = Float64[]
+    function f_big(u, p)
+        s ≤ u ≤ 1.5s || push!(outside, u)
+        return atan(100 * (u / s - 1.25))
+    end
+    alg_fd = NewtonBisection(; autodiff = BracketingNonlinearSolve.AutoFiniteDiff())
+    sol = solve(IntervalNonlinearProblem{false}(f_big, (s, 1.5s)), alg_fd; abstol = 0.0)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ 1.25s
+    @test isempty(outside)
+
+    sol_bf = solve(IntervalNonlinearProblem{false}(quadratic_f, (BigFloat(1), BigFloat(20)), BigFloat(2)), alg_fd; abstol = zero(BigFloat))
+    @test sol_bf.retcode == ReturnCode.FloatingPointLimit
+    @test sol_bf.left ≤ sqrt(BigFloat(2)) ≤ sol_bf.right
+end
+
+struct NewtonBracketNoJacTag end
+@testset "Outer ForwardDiff without jac" begin
+    for alg in (NewtonBisection(), NewtonBracket(ModAB()))
+        # Dual in p
+        g(p) = solve(IntervalNonlinearProblem{false}(quadratic_f, (1.0, 20.0), p), alg; abstol = 1.0e-12).u
+        @test partials(g(Dual{typeof(Tag(NewtonBracketNoJacTag(), Float64))}(2.0, Partials((1.0,)))), 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-6
+
+        # Dual in tspan with closure-captured Dual (falls through to secant path when jac is absent)
+        p = Dual{typeof(Tag(NewtonBracketNoJacTag(), Float64))}(0.0, Partials((1.0,)))
+        tspan = (-0.1 + 0p, 0.2 + 0p)
+        sol = solve(IntervalNonlinearProblem{false}((u, _) -> exp(u + p) - 1, tspan), alg; abstol = 1.0e-12)
+        @test partials(sol.u, 1) ≈ -1 atol = 1.0e-6
+    end
 end
 
 struct NewtonBracketTestTag end
