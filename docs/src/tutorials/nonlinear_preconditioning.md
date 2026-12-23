@@ -275,7 +275,9 @@ contract:
     `ArcLengthContinuation`'s augmented `(u, λ)` corrector. The continuation parameter
     `λ` is left at its proposed value so the next Newton iteration restores the
     pseudo-arclength constraint without dividing by a vanishing `λ` tangent at folds.
-  - Only Newton updates and the initial guess `u0` are limited. Predictor extrapolations
+  - The inner solver corrects accepted updates and its initial guess. Fresh anchor, retry,
+    and landing solves can therefore call the corrector again with `cache === nothing`.
+    Reused tracking steps start directly from their predictors: predictor extrapolations
     between continuation steps are not clipped, and each step's first Newton update sees
     the predicted warm start as `u_prev`.
   - Use `NonlinearSolveBase.get_homotopy_lambda(cache)` to inspect the active `λ`

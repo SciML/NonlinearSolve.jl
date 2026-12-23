@@ -394,6 +394,27 @@ end
     boom! = (u::Vector{Float64}, v::Vector{Float64}, p, c) -> error("callback boom")
     ap_boom = AugmentedPostcondition{true}(boom!, 1, Float64)
     @test_throws ErrorException("callback boom") ap_boom([1.0, 0.5], [1.0, 0.5], nothing, nothing)
+
+    # Float32 input with Float64 scratch buffers: fallback passes Float32 vectors and keeps λ untouched.
+    seen_f32_iip = Ref{Any}(nothing)
+    f32_iip! = (u::Vector{Float32}, v::Vector{Float32}, p, c) -> (
+        seen_f32_iip[] = (typeof(u), typeof(v)); u[1] = max(u[1], 0.0f0); nothing
+    )
+    ap_f32_iip = AugmentedPostcondition{true}(f32_iip!, 1, Float64)
+    xf32 = Float32[-0.5, 0.33]
+    @test ap_f32_iip(xf32, Float32[0.2, 0.1], nothing, nothing) === nothing
+    @test seen_f32_iip[] == (Vector{Float32}, Vector{Float32})
+    @test xf32 == Float32[0.0, 0.33]
+
+    seen_f32_oop = Ref{Any}(nothing)
+    f32_oop = (u::Vector{Float32}, v::Vector{Float32}, p, c) -> (
+        seen_f32_oop[] = (typeof(u), typeof(v)); Float32[max(u[1], 0.0f0)]
+    )
+    ap_f32_oop = AugmentedPostcondition{false}(f32_oop, 1, Float64)
+    res_f32 = @inferred ap_f32_oop(Float32[-0.5, 0.88], Float32[0.2, 0.1], nothing, nothing)
+    @test seen_f32_oop[] == (Vector{Float32}, Vector{Float32})
+    @test res_f32 isa Vector{Float32}
+    @test res_f32 == Float32[0.0, 0.88]
 end
 
 end

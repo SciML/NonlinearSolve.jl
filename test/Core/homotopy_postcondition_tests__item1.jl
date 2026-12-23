@@ -226,6 +226,61 @@ end
     # A bare second solve! without reinit! must still apply the initial hook once.
     @test SciMLBase.successful_retcode(solve!(cc))
     @test init_calls[] == 4
+
+    # Distinguish reused predictor steps (no cache === nothing call) from fresh standalone
+    # landing/anchor solves (which do invoke cache === nothing with their starting guess).
+    h_lin(u, p, λ) = u .- (p .+ λ)
+    prob_lin = SciMLBase.HomotopyProblem(h_lin, [0.0], [1.0])
+
+    reused_inputs = Float64[]
+    rec_reused = (u, v, p, c) -> (c === nothing && push!(reused_inputs, u[1]); u)
+    sol_reused = solve(
+        prob_lin,
+        HomotopySweep(;
+            inner = NewtonRaphson(), nsteps = 4, adaptive = false,
+            tracking_maxiters = nothing, tracking_abstol = nothing,
+        );
+        postcondition = rec_reused,
+    )
+    @test SciMLBase.successful_retcode(sol_reused)
+    @test sol_reused.u ≈ [2.0] atol = 1.0e-8
+    @test reused_inputs == [0.0]
+
+    landing_inputs = Float64[]
+    rec_landing = (u, v, p, c) -> (c === nothing && push!(landing_inputs, u[1]); u)
+    sol_landing = solve(
+        prob_lin,
+        HomotopySweep(;
+            inner = NewtonRaphson(), nsteps = 4, adaptive = false,
+            tracking_maxiters = nothing, tracking_abstol = 1.0e-4,
+        );
+        postcondition = rec_landing,
+    )
+    @test SciMLBase.successful_retcode(sol_landing)
+    @test sol_landing.u ≈ [2.0] atol = 1.0e-8
+    @test any(x -> isapprox(x, 0.0; atol = 1.0e-8), landing_inputs)
+    @test any(x -> isapprox(x, 2.0; atol = 1.0e-3), landing_inputs)
+    # Reused interior tracking steps (at λ = 0.25, 0.5, 0.75 → u ∈ (1.25, 1.75)) never invoke cache === nothing.
+    @test !any(x -> 1.1 < x < 1.9, landing_inputs)
+
+    arc_inputs = Float64[]
+    rec_arc = (u, v, p, c) -> (c === nothing && push!(arc_inputs, u[1]); u)
+    sol_arc_lin = solve(
+        prob_lin, ArcLengthContinuation(; inner = NewtonRaphson(), tracking_maxiters = nothing);
+        postcondition = rec_arc,
+    )
+    @test SciMLBase.successful_retcode(sol_arc_lin)
+    @test sol_arc_lin.u ≈ [2.0] atol = 1.0e-8
+    @test any(x -> isapprox(x, 0.0; atol = 1.0e-8), arc_inputs)
+    @test any(x -> isapprox(x, 2.0; atol = 1.0e-3), arc_inputs)
+end
+
+struct AliasGuardPostcondition
+    hits::Base.RefValue{Int}
+end
+function (g::AliasGuardPostcondition)(u, v, p, c)
+    isnothing(c) && (g.hits[] += 1)
+    return isnothing(c) && u == p ? p : u
 end
 
 @testset "Sweep initial postcondition does not alias caller inputs" begin
@@ -246,6 +301,45 @@ end
         @test SciMLBase.successful_retcode(sol2)
         @test sol2.u ≈ [4.0] atol = 1.0e-8
         @test p == [2.0]
+    end
+
+    # With alias_u0 = true, alias_p = false, an OOP initial corrector returning `p` must
+    # copy into sweep-owned storage before the inner Newton cache aliases it — on init,
+    # repeated solves, and callback replacement via reinit!.
+    h_alias(u, p, λ) = u .- p .* (2 + λ)
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), nsteps = 2, adaptive = false),
+            KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 2, strict = false),
+        )
+        g1 = AliasGuardPostcondition(Ref(0))
+        g2 = AliasGuardPostcondition(Ref(0))
+        p = [2.0]
+        c = init(
+            SciMLBase.HomotopyProblem(h_alias, [2.0], p), alg;
+            postcondition = g1, maxiters = 5,
+            alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = true, alias_p = false),
+        )
+        @test g1.hits[] == 1
+        s1 = solve!(c)
+        @test SciMLBase.successful_retcode(s1)
+        @test s1.u ≈ [6.0] atol = 1.0e-8
+        @test p == [2.0]
+        @test g1.hits[] == 1
+
+        s2 = solve!(c)
+        @test SciMLBase.successful_retcode(s2)
+        @test s2.u ≈ [6.0] atol = 1.0e-8
+        @test p == [2.0]
+        @test g1.hits[] == 2
+
+        reinit!(c, [2.0]; p, postcondition = g2)
+        @test g2.hits[] == 1
+        s3 = solve!(c)
+        @test SciMLBase.successful_retcode(s3)
+        @test s3.u ≈ [6.0] atol = 1.0e-8
+        @test p == [2.0]
+        @test g1.hits[] == 2
+        @test g2.hits[] == 1
     end
 
     guard_v(u, v, p, c) = u[1] < 0 ? v : u

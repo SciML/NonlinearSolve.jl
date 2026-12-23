@@ -297,41 +297,32 @@ function AugmentedPostcondition{iip}(post::F, n::Int, ::Type{T}) where {iip, F, 
     )
 end
 
-function (ap::AugmentedPostcondition{true})(x, x_prev, p, cache)
+@inline function _augmented_post_args(ap::AugmentedPostcondition, x, x_prev, p, cache)
     n = ap.n
     uview = view(x, 1:n)
     uprev_view = view(x_prev, 1:n)
     if applicable(_unwrap_postcondition(ap.post), uview, uprev_view, p, cache)
-        ap.post(uview, uprev_view, p, cache)
-    else
-        ub, upb = if eltype(x) === eltype(ap.ubuf) && eltype(x_prev) === eltype(ap.uprev_buf)
-            copyto!(ap.ubuf, uview), copyto!(ap.uprev_buf, uprev_view)
-        else
-            collect(uview), collect(uprev_view)
-        end
-        ap.post(ub, upb, p, cache)
-        copyto!(uview, ub)
+        return uview, uprev_view, false
     end
+    if eltype(x) === eltype(ap.ubuf) && eltype(x_prev) === eltype(ap.uprev_buf)
+        return copyto!(ap.ubuf, uview), copyto!(ap.uprev_buf, uprev_view), true
+    end
+    return collect(uview), collect(uprev_view), true
+end
+
+function (ap::AugmentedPostcondition{true})(x, x_prev, p, cache)
+    u_arg, uprev_arg, needs_copyback = _augmented_post_args(ap, x, x_prev, p, cache)
+    ap.post(u_arg, uprev_arg, p, cache)
+    needs_copyback && copyto!(view(x, 1:(ap.n)), u_arg)
     return nothing
 end
 
 function (ap::AugmentedPostcondition{false})(x, x_prev, p, cache)
-    n = ap.n
-    uview = view(x, 1:n)
-    uprev_view = view(x_prev, 1:n)
-    u_new = if applicable(_unwrap_postcondition(ap.post), uview, uprev_view, p, cache)
-        ap.post(uview, uprev_view, p, cache)
-    else
-        ub, upb = if eltype(x) === eltype(ap.ubuf) && eltype(x_prev) === eltype(ap.uprev_buf)
-            copyto!(ap.ubuf, uview), copyto!(ap.uprev_buf, uprev_view)
-        else
-            collect(uview), collect(uprev_view)
-        end
-        ap.post(ub, upb, p, cache)
-    end
+    u_arg, uprev_arg, _ = _augmented_post_args(ap, x, x_prev, p, cache)
+    u_new = ap.post(u_arg, uprev_arg, p, cache)
     x_new = similar(x)
-    copyto!(view(x_new, 1:n), u_new)
-    x_new[n + 1] = x[n + 1]
+    copyto!(view(x_new, 1:(ap.n)), u_new)
+    x_new[ap.n + 1] = x[ap.n + 1]
     return x_new
 end
 
@@ -596,7 +587,10 @@ function _arclength_fixed_solve(
     ) where {uType, iip}
     fixλ = FixLambda(prob.f, λfix)
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
-    inner_prob = NonlinearProblem{iip}(fλ, copy(uguess), prob.p)
+    post = get_postcondition(prob, kwargs)
+    u0_fixed = post === nothing ? copy(uguess) :
+        _sweep_apply_initial_post!(copy(uguess), uguess, prob.p, post, Val(iip))
+    inner_prob = NonlinearProblem{iip}(fλ, u0_fixed, prob.p)
     overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
     return solve(inner_prob, inner, args...; prob.kwargs..., kwargs..., overrides...)
 end

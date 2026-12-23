@@ -103,6 +103,8 @@ end
 # bounds the original variable is the one the corrector was written for.
 _unwrap_postcondition(post) = post
 _unwrap_postcondition(spec::PostconditionSpecifier) = spec.corrector
+_skip_initial_postcondition(_) = false
+_skip_initial_postcondition(::FixedLambdaPostcondition) = true
 postcondition_space(_) = PostconditionSpace.Original
 postcondition_space(::PostconditionSpecifier{space}) where {space} = space
 postcondition_space(fp::FixedLambdaPostcondition) = postcondition_space(fp.post)
@@ -229,8 +231,9 @@ function transform_conditioned_problem(prob, alg, kwargs)
 
     # Skip the initial-guess correction for a Transformed-space corrector on a bounded
     # problem: the bounds transform runs after this pass, so `prob.u0` is still in the
-    # original coordinates and applying H here would mix spaces.
-    skip_initial = post === nothing || (
+    # original coordinates and applying H here would mix spaces. Also skip when a
+    # continuation driver already applied the initial correction into its own buffer.
+    skip_initial = post === nothing || _skip_initial_postcondition(post) || (
         postcondition_space(post) === PostconditionSpace.Transformed &&
             hasfield(typeof(prob), :lb) && hasfield(typeof(prob), :ub) &&
             (prob.lb !== nothing || prob.ub !== nothing) &&

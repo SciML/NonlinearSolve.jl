@@ -309,7 +309,7 @@ end
     budget::Int
     cap_active::Bool
     tol_active::Bool
-    anchor_ready::Bool
+    anchor_guess_ready::Bool
 end
 
 # λ-fixing wrapper for the user's analytic Jacobian `jac(u, p, λ)` / `jac(J, u, p, λ)`,
@@ -574,7 +574,10 @@ function _sweep_exempt_solve(
     ) where {uType, iip}
     fixλ = FixLambda(prob.f, λfix)
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
-    inner_prob = NonlinearProblem{iip}(fλ, copy(uguess), prob.p)
+    post = get_postcondition(prob, kwargs)
+    u0_exempt = post === nothing ? copy(uguess) :
+        _sweep_apply_initial_post!(copy(uguess), uguess, prob.p, post, Val(iip))
+    inner_prob = NonlinearProblem{iip}(fλ, u0_exempt, prob.p)
     overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
     return solve(inner_prob, inner, args...; prob.kwargs..., kwargs..., overrides...)
 end
@@ -584,6 +587,9 @@ function _build_sweep_inner_cache(
         alg::Union{HomotopySweep, KantorovichHomotopy}, args, kwargs,
         fixλ, guess, budget, cap_active, tol_active
     ) where {uType, iip}
+    post = get_postcondition(prob, kwargs)
+    guess = post === nothing ? guess :
+        _sweep_apply_initial_post!(guess, prob.u0, prob.p, post, Val(iip))
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
     overrides = merge(
@@ -591,7 +597,10 @@ function _build_sweep_inner_cache(
         cap_active ? (; maxiters = budget) : (;),
         tol_active ? (; abstol = alg.tracking_abstol) : (;),
     )
-    return init(inner_prob, alg.inner, args...; prob.kwargs..., kwargs..., overrides...)
+    inner_cache = init(
+        inner_prob, alg.inner, args...; prob.kwargs..., kwargs..., overrides...
+    )
+    return inner_cache, guess
 end
 
 function CommonSolve.solve(
@@ -614,7 +623,7 @@ function _homotopy_sweep_init(
     guess = copy(u)
     virtual = Utils.safe_similar(u)
     fixλ = FixLambda(prob.f, λ)
-    inner_cache = _build_sweep_inner_cache(
+    inner_cache, guess = _build_sweep_inner_cache(
         prob, alg, args, kwargs, fixλ, guess, budget, cap_active, tol_active
     )
 
@@ -656,7 +665,7 @@ function SciMLBase.reinit!(
         cache.fixλ.λ = float(first(prob.λspan))
         if new_post !== old_post
             guess = _sweep_warmstart!(cache.guess, u0)
-            cache.inner_cache = _build_sweep_inner_cache(
+            cache.inner_cache, cache.guess = _build_sweep_inner_cache(
                 prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
                 guess, cache.budget, cache.cap_active, cache.tol_active
             )
@@ -665,11 +674,12 @@ function SciMLBase.reinit!(
                 _sweep_apply_initial_post!(
                     cache.guess, u0, p, new_post, Val(SciMLBase.isinplace(prob))
                 )
+            cache.guess = guess
             SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
         end
-        cache.anchor_ready = true
+        cache.anchor_guess_ready = true
     else
-        cache.anchor_ready = false
+        cache.anchor_guess_ready = false
     end
     cache.prob = prob
     return cache
@@ -722,18 +732,19 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
     u_prev = _sweep_warmstart!(sweep_cache.u_prev, prob.u0)
     virtual = sweep_cache.virtual
     fixλ.λ = λ
-    ready = sweep_cache.anchor_ready
-    sweep_cache.anchor_ready = false
-    guess = if ready
+    guess_ready = sweep_cache.anchor_guess_ready
+    sweep_cache.anchor_guess_ready = false
+    guess = if guess_ready
         sweep_cache.guess
     else
         post = get_postcondition(prob, kwargs)
-        g = post === nothing ? _sweep_warmstart!(sweep_cache.guess, prob.u0) :
+        post === nothing ? _sweep_warmstart!(sweep_cache.guess, prob.u0) :
             _sweep_apply_initial_post!(
                 sweep_cache.guess, prob.u0, prob.p, post, Val(SciMLBase.isinplace(prob))
             )
-        SciMLBase.reinit!(inner_cache, g; prob.p)
-        g
+    end
+    if !tol_active
+        SciMLBase.reinit!(inner_cache, guess; prob.p)
     end
 
     # Anchor: solve the system at λ = λspan[1] from u0 BEFORE stepping. For the

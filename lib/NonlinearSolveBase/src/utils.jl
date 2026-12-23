@@ -338,6 +338,17 @@ function make_identity!!(A::AbstractMatrix{T}, α) where {T}
     return A
 end
 
+function _refresh_history_cache!(dst, src)
+    if can_setindex(dst) && dst !== src && axes(dst) == axes(src)
+        recursivecopy!(dst, src)
+        return dst
+    elseif can_setindex(src)
+        return recursivecopy(src)
+    else
+        return src
+    end
+end
+
 function reinit_common!(cache, u0, p, alias_u0::Bool)
     if SciMLBase.isinplace(cache)
         recursivecopy!(cache.u, u0)
@@ -347,13 +358,9 @@ function reinit_common!(cache, u0, p, alias_u0::Bool)
         NonlinearSolveBase.set_fu!(cache, cache.prob.f(u0, p))
     end
     if hasfield(typeof(cache), :u_cache)
-        if can_setindex(cache.u_cache) && cache.u_cache !== cache.u &&
-                axes(cache.u_cache) == axes(cache.u)
-            recursivecopy!(cache.u_cache, cache.u)
-        elseif can_setindex(cache.u)
-            cache.u_cache = recursivecopy(cache.u)
-        else
-            cache.u_cache = cache.u
+        cache.u_cache = _refresh_history_cache!(cache.u_cache, cache.u)
+        if hasfield(typeof(cache), :fu_cache) && hasfield(typeof(cache), :fu)
+            cache.fu_cache = _refresh_history_cache!(cache.fu_cache, cache.fu)
         end
     end
     return cache.p = p
