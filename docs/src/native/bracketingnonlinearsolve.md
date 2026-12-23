@@ -20,6 +20,7 @@ Falsi
 ITP
 ModAB
 Muller
+NewtonBracket
 NewtonBisection
 Ridder
 ```

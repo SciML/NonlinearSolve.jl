@@ -56,6 +56,43 @@ function ITP(; scaled_k1::Real = 0.2, k2::Real = 2, n0::Int = 10)
     return ITP(scaled_k1, k2, n0)
 end
 
+function init_bracketing_state(alg::ITP, left, right, fl, fr, abstol)
+    span = right - left
+    k2 = alg.k2
+    k1 = alg.scaled_k1 * span^(1 - k2) # k1 > 0
+    n0 = alg.n0
+    if iszero(abstol) || span / 2 > abstol * floatmax(typeof(span))
+        # Workaround for when span / (2 * abstol) == Inf
+        ϵ_s = span / 2 * exp2(n0)
+    else
+        n_h = exponent(span / (2 * abstol))
+        ϵ_s = abstol * exp2(n_h) * exp2(n0)
+    end
+    return (; k1, k2, ϵ_s)
+end
+
+function propose_step(::ITP, left, right, fl, fr, state, abstol)
+    span = right - left
+    mid = safe_midpoint(left, right)
+    r = max(zero(span), state.ϵ_s - span / 2)
+    x_f = safe_secant(left, fl, right, fr) # Interpolation Step
+    δ = max(state.k1 * span^state.k2, eps(x_f))
+    diff = mid - x_f
+    xt = ifelse(δ ≤ abs(diff), x_f + copysign(δ, diff), mid) # Truncation Step
+    xp = ifelse(abs(xt - mid) ≤ r, xt, mid - copysign(r, diff)) # Projection Step
+    return xp, xt
+end
+
+function accept_step(::ITP, left, right, fl, fr, t, ft, state, _)
+    left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
+    return left, right, fl, fr, (; state.k1, state.k2, ϵ_s = state.ϵ_s / 2)
+end
+
+function on_external_step(::ITP, left, right, fl, fr, t, ft, state)
+    left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
+    return left, right, fl, fr, (; state.k1, state.k2, ϵ_s = state.ϵ_s / 2)
+end
+
 function SciMLBase.__solve(
         prob::IntervalNonlinearProblem, alg::ITP, args...;
         maxiters = 1000, abstol = nothing, verbose::NonlinearVerbosity = NonlinearVerbosity(), kwargs...
@@ -63,74 +100,34 @@ function SciMLBase.__solve(
     @assert !SciMLBase.isinplace(prob) "`ITP` only supports out-of-place problems."
 
     f = Base.Fix2(prob.f, prob.p)
-    left, right = bracket_endpoints(prob.tspan)
+    left, right, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
     fl, fr = f(left), f(right)
 
     abstol = NonlinearSolveBase.get_tolerance(
         left, abstol, promote_type(eltype(left), eltype(right))
     )
 
-    if iszero(fl)
-        return build_exact_solution(prob, alg, left, fl, ReturnCode.ExactSolutionLeft)
-    end
+    init_sol = check_initial_bracket(
+        prob, alg, left, right, fl, fr, verbose; exact_left, exact_right
+    )
+    init_sol === nothing || return init_sol
 
-    if iszero(fr)
-        return build_exact_solution(prob, alg, right, fr, ReturnCode.ExactSolutionRight)
-    end
-
-    if sign(fl) == sign(fr)
-        @SciMLMessage(
-            "The interval is not an enclosing interval, opposite signs at the \
-        boundaries are required.",
-            verbose, :non_enclosing_interval
-        )
-        return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
-    end
-
-    ϵ = abstol
-    k2 = alg.k2
-    span = right - left
-    k1 = alg.scaled_k1 * span^(1 - k2) # k1 > 0
-    n0 = alg.n0
-    if span / 2 > ϵ * floatmax(typeof(span))
-        # Workaround for when span / (2 * ϵ) == Inf
-        ϵ_s = span / 2 * exp2(n0)
-    else
-        n_h = exponent(span / (2 * ϵ))
-        ϵ_s = ϵ * exp2(n_h) * exp2(n0)
-    end
-    T0 = zero(fl)
-
-    i = 1
-    while i ≤ maxiters
-        span = right - left
-        mid = (left + right) / 2
-        r = ϵ_s - (span / 2)
-
-        x_f = left + span * (fl / (fl - fr))  # Interpolation Step
-
-        δ = max(k1 * span^k2, eps(x_f))
-        diff = mid - x_f
-
-        xt = ifelse(δ ≤ abs(diff), x_f + copysign(δ, diff), mid)  # Truncation Step
-
-        xp = ifelse(abs(xt - mid) ≤ r, xt, mid - copysign(r, diff))  # Projection Step
-        if span < 2ϵ
+    state = init_bracketing_state(alg, left, right, fl, fr, abstol)
+    for _ in 1:maxiters
+        if right - left < 2 * abstol
+            _, xt = propose_step(alg, left, right, fl, fr, state, abstol)
             return build_bracketing_solution(prob, alg, xt, f(xt), left, right, ReturnCode.Success)
         end
-        yp = f(xp)
-        yps = yp * sign(fr)
-        if yps > T0
-            right, fr = xp, yp
-        elseif yps < T0
-            left, fl = xp, yp
-        else
-            return build_exact_solution(prob, alg, xp, yps, ReturnCode.Success)
+        left, right, fl, fr, t, ft, state, status = bracketing_step(
+            alg, f, left, right, fl, fr, state, abstol
+        )
+        if status == ReturnCode.Success
+            return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
+        elseif status == ReturnCode.FloatingPointLimit
+            return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.FloatingPointLimit)
+        elseif status == ReturnCode.Failure
+            return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
         end
-
-        i += 1
-        ϵ_s /= 2
-
         if nextfloat(left) == right
             return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.FloatingPointLimit)
         end

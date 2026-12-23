@@ -19,6 +19,13 @@ A common bisection method.
     exact_right::Bool = false
 end
 
+propose_step(::Bisection, left, right, fl, fr, ::Nothing, abstol) = (safe_midpoint(left, right), nothing)
+
+function accept_step(::Bisection, left, right, fl, fr, t, ft, ::Nothing, ::Nothing)
+    left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
+    return left, right, fl, fr, nothing
+end
+
 function SciMLBase.__solve(
         prob::IntervalNonlinearProblem, alg::Bisection, args...;
         maxiters = 1000, abstol = nothing, verbose::NonlinearVerbosity = NonlinearVerbosity(), kwargs...
@@ -26,62 +33,34 @@ function SciMLBase.__solve(
     @assert !SciMLBase.isinplace(prob) "`Bisection` only supports out-of-place problems."
 
     f = Base.Fix2(prob.f, prob.p)
-    left, right = prob.tspan
+    left, right, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
     fl, fr = f(left), f(right)
 
     abstol = NonlinearSolveBase.get_tolerance(
         left, abstol, promote_type(eltype(left), eltype(right))
     )
 
-    if iszero(fl)
-        return build_exact_solution(prob, alg, left, fl, ReturnCode.ExactSolutionLeft)
-    end
+    init_sol = check_initial_bracket(
+        prob, alg, left, right, fl, fr, verbose; exact_left, exact_right
+    )
+    init_sol === nothing || return init_sol
 
-    if iszero(fr)
-        return build_exact_solution(prob, alg, right, fr, ReturnCode.ExactSolutionRight)
-    end
-
-    if sign(fl) == sign(fr)
-        @SciMLMessage(
-            "The interval is not an enclosing interval, opposite signs at the \
-        boundaries are required.",
-            verbose, :non_enclosing_interval
+    state = init_bracketing_state(alg, left, right, fl, fr, abstol)
+    for _ in 1:maxiters
+        old_left, old_right = left, right
+        left, right, fl, fr, t, ft, state, status = bracketing_step(
+            alg, f, left, right, fl, fr, state, abstol
         )
-        return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
-    end
-
-    return internal_bisection(f, left, right, fl, fr, abstol, maxiters, prob, alg)
-end
-
-# Bisection main loop is implemented in separate function so that it can be reused
-# as a fallback solver in other solvers
-function internal_bisection(f::F, left, right, fl, fr, abstol, maxiters, prob, alg) where {F}
-    i = 1
-    while i ≤ maxiters
-        mid = (left + right) / 2
-
-        if mid == left || mid == right
+        if status == ReturnCode.Success
+            return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
+        elseif status == ReturnCode.FloatingPointLimit
             return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.FloatingPointLimit)
+        elseif status == ReturnCode.Failure
+            return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
         end
-
-        fm = f(mid)
-        if iszero(fm)
-            return build_exact_solution(prob, alg, mid, fm, ReturnCode.Success)
+        if abs((old_right - old_left) / 2) < abstol
+            return build_bracketing_solution(prob, alg, t, ft, old_left, old_right, ReturnCode.Success)
         end
-
-        if abs((right - left) / 2) < abstol
-            return build_bracketing_solution(prob, alg, mid, fm, left, right, ReturnCode.Success)
-        end
-
-        if sign(fl) == sign(fm)
-            fl = fm
-            left = mid
-        else
-            fr = fm
-            right = mid
-        end
-
-        i += 1
     end
 
     return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.MaxIters)

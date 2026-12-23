@@ -1,19 +1,3 @@
-@inline same_signs(x, y) = (x < 0 && y < 0) || (x > 0 && y > 0)
-
-@inline safe_midpoint(x1, x2) = x1 / 2 + x2 / 2
-
-@inline function safe_secant(x1, y1, x2, y2)
-    a, b = abs(y1), abs(y2)
-    den = a + b
-    if isinf(den) # fast path
-        (isinf(a) || isinf(b)) && return safe_midpoint(x1, x2)
-        a /= 2
-        b /= 2
-        den = a + b
-    end
-    return clamp((b / den) * x1 + (a / den) * x2, x1, x2)
-end
-
 @inline function get_ab_factor(y3, y)
     m = 1 - y3 / y
     return m > 0 ? m : inv(2 * one(m))
@@ -39,7 +23,79 @@ Improvements to the Modified Anderson–Björck (modAB) Root-Finding Algorithm. 
 If `f` evaluates to `NaN` at an iterate, the solver stops and returns
 `ReturnCode.Failure` with that iterate and the current bracket.
 """
-struct ModAB <: AbstractBracketingAlgorithm
+struct ModAB <: AbstractBracketingAlgorithm end
+
+function init_bracketing_state(::ModAB, left, right, fl, fr, abstol)
+    return (;
+        bisecting = true,
+        side = 0, # tracks the side that has moved at the previous iteration
+        threshold = right - left, # fallback threshold if AB fails to shrink enough
+        y1 = fl,
+        y2 = fr,
+        yMin = zero(fl), # smallest unmodified residual at the previous AB step
+    )
+end
+
+function propose_step(::ModAB, left, right, fl, fr, state, abstol)
+    t = state.bisecting ? safe_midpoint(left, right) : safe_secant(left, state.y1, right, state.y2)
+    return t, nothing
+end
+
+function accept_step(::ModAB, left, right, fl, fr, t, ft, state, _)
+    (; bisecting, side, threshold, y1, y2, yMin) = state
+    C = 2 # Safety factor for threshold corresponding to 2 iterations (2^2 * 0.5)
+    if bisecting
+        if isfinite(fr - fl)
+            ym = (fl + fr) / 2 # Ordinate of chord at midpoint
+            r = 1 - abs(ym / (fr - fl)) # Symmetry factor
+            k = r * r # Deviation factor
+            if abs(ym - ft) < k * abs(ft) + k * abs(ym) # Check if close enough to linear
+                bisecting = false
+                threshold = C * (right - left) # Initialize the bisection fallback threshold
+                y1, y2 = fl, fr # A&B starts from the true residuals
+            end
+        end
+    else
+        threshold /= 2
+        yMin = min(abs(fl), abs(fr))
+    end
+    if bisecting
+        if same_signs(fl, ft)
+            left, fl = t, ft
+        else
+            right, fr = t, ft
+        end
+    else
+        if same_signs(fl, ft)
+            if side == 1 # Apply Anderson-Bjork correction on the right side
+                y2 *= get_ab_factor(ft, y1)
+            end
+            left, y1, fl, side = t, ft, ft, 1
+        else
+            if side == -1 # Apply Anderson-Bjork correction on the left side
+                y1 *= get_ab_factor(ft, y2)
+            end
+            right, y2, fr, side = t, ft, ft, -1
+        end
+        if right - left > threshold && abs(ft) > yMin / 2
+            bisecting = true # reset to bisection
+            side = 0
+        end
+    end
+    return left, right, fl, fr, (; bisecting, side, threshold, y1, y2, yMin)
+end
+
+function on_external_step(::ModAB, left, right, fl, fr, t, ft, state)
+    left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
+    new_state = (;
+        state.bisecting,
+        side = 0,
+        threshold = 2 * (right - left),
+        y1 = fl,
+        y2 = fr,
+        yMin = min(abs(fl), abs(fr)),
+    )
+    return left, right, fl, fr, new_state
 end
 
 function SciMLBase.__solve(
@@ -49,7 +105,7 @@ function SciMLBase.__solve(
     @assert !SciMLBase.isinplace(prob) "`ModAB` only supports out-of-place problems."
 
     f = Base.Fix2(prob.f, prob.p)
-    x1, x2 = bracket_endpoints(prob.tspan)
+    x1, x2, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
     y1, y2 = f(x1), f(x2)
 
     abstol = NonlinearSolveBase.get_tolerance(
@@ -62,86 +118,28 @@ function SciMLBase.__solve(
     T = typeof(abs(y1) / (abs(y1) + abs(y2)) * x1)
     x1, x2 = convert(T, x1), convert(T, x2)
 
-    if iszero(y1)
-        return build_exact_solution(prob, alg, x1, y1, ReturnCode.ExactSolutionLeft)
-    end
+    init_sol = check_initial_bracket(
+        prob, alg, x1, x2, y1, y2, verbose; exact_left, exact_right
+    )
+    init_sol === nothing || return init_sol
 
-    if iszero(y2)
-        return build_exact_solution(prob, alg, x2, y2, ReturnCode.ExactSolutionRight)
-    end
-
-    if same_signs(y1, y2)
-        @SciMLMessage(
-            "The interval is not an enclosing interval, opposite signs at the \
-        boundaries are required.",
-            verbose, :non_enclosing_interval
-        )
-        return build_bracketing_solution(prob, alg, x1, y1, x1, x2, ReturnCode.InitialFailure)
-    end
-
-    bisecting = true
-    side = 0 # tracks the side that has moved at the previous iteration
-    ϵ = abstol
+    state = init_bracketing_state(alg, x1, x2, y1, y2, abstol)
     i = 1
-    threshold = x2 - x1  # Threshold to fall back to bisection if AB fails to shrink the interval enough
-    C = 2 # Safety factor for threshold corresponding to 2 iterations (2^2 * 0.5)
-    f1, f2 = y1, y2 # The unmodified function values for correct calculation of symmetry factor after bisection fallback
-    yMin = zero(y1) # The smallest unmodified residual of the bracket at the previous AB step
     while i < maxiters
-        local x3, y3
-        if bisecting # Bisection method is used
-            x3 = safe_midpoint(x1, x2) # Avoids possible overflow in x1 + x2
-            y3 = f(x3) # Function value at midpoint
-            if isfinite(f2 - f1)
-                ym = (f1 + f2) / 2 # Ordinate of chord at midpoint
-                r = 1 - abs(ym / (f2 - f1)) # Symmetry factor
-                k = r * r # Deviation factor
-                if abs(ym - y3) < k * abs(y3) + k * abs(ym) # Check if the function is close enough to linear
-                    bisecting = false
-                    threshold = C * (x2 - x1) # Initialize the bisection fallback threshold
-                    y1, y2 = f1, f2  # A&B starts from the true residuals
-                end
-            end
-        else # Anderson-Bjork method is used
-            x3 = safe_secant(x1, y1, x2, y2)
-            y3 = x3 == x1 ? f1 : x3 == x2 ? f2 : f(x3)
-            threshold /= 2
-            yMin = min(abs(f1), abs(f2))
-        end
+        t, _ = propose_step(alg, x1, x2, y1, y2, state, abstol)
+        y3 = t == x1 ? y1 : t == x2 ? y2 : f(t)
         if iszero(y3)
-            return build_exact_solution(prob, alg, x3, y3, ReturnCode.Success)
+            return build_exact_solution(prob, alg, t, y3, ReturnCode.Success)
         elseif isnan(y3)
-            return build_bracketing_solution(prob, alg, x3, y3, x1, x2, ReturnCode.Failure)
-        elseif (x2 - x1) < 2ϵ
-            return build_bracketing_solution(prob, alg, x3, y3, x1, x2, ReturnCode.Success)
+            return build_bracketing_solution(prob, alg, t, y3, x1, x2, ReturnCode.Failure)
+        elseif (x2 - x1) < 2 * abstol
+            return build_bracketing_solution(prob, alg, t, y3, x1, x2, ReturnCode.Success)
         end
-        if bisecting
-            if same_signs(f1, y3)
-                x1, f1 = x3, y3
-            else
-                x2, f2 = x3, y3
-            end
-        else
-            if same_signs(f1, y3)
-                if side == 1  # Apply Anderson-Bjork correction on the right side
-                    y2 *= get_ab_factor(y3, y1)
-                end
-                x1, y1, f1, side = x3, y3, y3, 1
-            else
-                if side == -1  # Apply Anderson-Bjork correction on the left side
-                    y1 *= get_ab_factor(y3, y2)
-                end
-                x2, y2, f2, side = x3, y3, y3, -1
-            end
-            if x2 - x1 > threshold && abs(y3) > yMin / 2
-                bisecting = true   # reset to bisection
-                side = 0
-            end
-        end
+        x1, x2, y1, y2, state = accept_step(alg, x1, x2, y1, y2, t, y3, state, nothing)
         if nextfloat(x1) == x2
             return build_bracketing_solution(prob, alg, x2, f(x2), x1, x2, ReturnCode.FloatingPointLimit)
         end
         i += 1
     end
-    return build_bracketing_solution(prob, alg, x1, f1, x1, x2, ReturnCode.MaxIters)
+    return build_bracketing_solution(prob, alg, x1, y1, x1, x2, ReturnCode.MaxIters)
 end
