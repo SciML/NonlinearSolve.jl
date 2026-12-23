@@ -128,6 +128,42 @@ iterate-commit points. Algorithms without support must not silently ignore the o
 `transform_conditioned_problem` throws for them.
 """
 supports_postcondition(alg) = false
+function supports_postcondition(
+        alg::Union{HomotopySweep, KantorovichHomotopy, ArcLengthContinuation}
+    )
+    return alg.inner === nothing || supports_postcondition(alg.inner)
+end
+supports_postcondition(alg::HomotopyPolyAlgorithm) = all(supports_postcondition, alg.algs)
+
+_unwrap_homotopy_f(f) = f
+_unwrap_homotopy_f(f::AutoSpecializeCallable) = _unwrap_homotopy_f(f.orig)
+_unwrap_homotopy_f(f::AutoDePSpecializeCallable) = _unwrap_homotopy_f(f.orig)
+_unwrap_homotopy_f(f::PreconditionWrapper) = _unwrap_homotopy_f(f.f)
+_unwrap_homotopy_f(f::BoundedWrapper) = _unwrap_homotopy_f(f.f)
+_unwrap_homotopy_f(f::ParameterDespecializationWrapper) = _unwrap_homotopy_f(f.f)
+
+_homotopy_lambda(::Any, cache) = nothing
+_homotopy_lambda(f::FixLambda, cache) = f.λ
+_homotopy_lambda(f::AugmentedHomotopy, cache) = get_u(cache)[f.n + 1]
+
+"""
+    get_homotopy_lambda(cache)
+
+Return the active continuation parameter `λ` when `cache` is an inner solver cache inside
+a homotopy continuation solve (`HomotopySweep`, `KantorovichHomotopy`, or
+`ArcLengthContinuation`), and `nothing` otherwise (including when `cache === nothing` for
+initial-guess corrections).
+
+A `postcondition` corrector can use this to relax or disable limiting near `λ = 0` when
+the simplified homotopy problem does not need it.
+"""
+get_homotopy_lambda(::Nothing) = nothing
+function get_homotopy_lambda(cache)
+    hasfield(typeof(cache), :prob) || return nothing
+    f = cache.prob.f
+    hasfield(typeof(f), :f) || return nothing
+    return _homotopy_lambda(_unwrap_homotopy_f(f.f), cache)
+end
 
 """
     needs_conditioning(prob, kwargs)
@@ -223,8 +259,9 @@ consistent with the corrected iterates.
 
 Correctors always take the solver cache as their fourth argument; a corrector that does
 not need it simply ignores the parameter. Only the documented cache accessors (`get_u`,
-`get_fu`, `get_nsteps`, `get_abstol`, `get_reltol`) should be used on it. The argument is
-`nothing` for the initial-guess correction, which runs before any cache exists.
+`get_fu`, `get_nsteps`, `get_homotopy_lambda`, `get_abstol`, `get_reltol`) should be used
+on it. The argument is `nothing` for the initial-guess correction, which runs before any
+cache exists.
 
 On a bounded problem the solver iterates on the unconstrained variable produced by the
 `lb`/`ub` transform, so `u` here is in transformed coordinates. Unless the corrector was
@@ -236,10 +273,11 @@ function apply_postcondition!!(u, u_prev, cache)
     post = get_postcondition(cache)
     post === nothing && return u
     iip = Val(SciMLBase.isinplace(cache.prob))
+    p = hasfield(typeof(cache), :p) ? SciMLBase.unwrap_parameters(cache.p) : cache.prob.p
     bw = bounded_wrapper(cache)
     (bw === nothing || postcondition_space(post) === PostconditionSpace.Transformed) &&
-        return _apply_postcondition!!(post, u, u_prev, cache.prob.p, cache, iip)
-    return _apply_postcondition_bounded!!(post, u, u_prev, cache.prob.p, cache, iip, bw)
+        return _apply_postcondition!!(post, u, u_prev, p, cache, iip)
+    return _apply_postcondition_bounded!!(post, u, u_prev, p, cache, iip, bw)
 end
 
 # In-place and out-of-place are dispatched rather than branched on so the unused

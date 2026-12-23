@@ -201,7 +201,8 @@ sol_staged.retcode, sol_staged.stats.nsteps
 
 Treat the cache as **read-only through its public accessors** — `NonlinearSolveBase.get_u`,
 `NonlinearSolveBase.get_fu` (the residual at the *previous* accepted iterate at the time
-the corrector runs), `NonlinearSolveBase.get_nsteps`, `NonlinearSolveBase.get_abstol`,
+the corrector runs), `NonlinearSolveBase.get_nsteps`,
+`NonlinearSolveBase.get_homotopy_lambda`, `NonlinearSolveBase.get_abstol`,
 and `NonlinearSolveBase.get_reltol` — everything else on the cache is internal and
 subject to change without notice.
 
@@ -262,6 +263,24 @@ A correction that lands exactly *on* a bound sits at infinity in the transformed
 variable. Rather than committing an infinite iterate, NonlinearSolve nudges it into the
 interior by a relative `eps^(3/4)` — the same nudge the bounds transform applies to `u0`
 — so clamping onto a bound is safe.
+
+### Correctors on homotopy continuation problems
+
+When a `postcondition` is passed to a `HomotopyProblem` solve with
+`HomotopySweep`, `KantorovichHomotopy`, `ArcLengthContinuation`, or
+`HomotopyPolyAlgorithm`, the corrector is forwarded to the inner solves with a uniform
+contract:
+
+  - It always receives the `n`-element state `u` (and `u_prev`), including inside
+    `ArcLengthContinuation`'s augmented `(u, λ)` corrector. The continuation parameter
+    `λ` is left at its proposed value so the next Newton iteration restores the
+    pseudo-arclength constraint without dividing by a vanishing `λ` tangent at folds.
+  - Only Newton updates and the initial guess `u0` are limited. Predictor extrapolations
+    between continuation steps are not clipped, and each step's first Newton update sees
+    the predicted warm start as `u_prev`.
+  - Use `NonlinearSolveBase.get_homotopy_lambda(cache)` to inspect the active `λ`
+    (returning `nothing` outside homotopy solves or during the initial-guess call) — for
+    example, to disable a limiter at `λ == 0` when the simplified problem is linear.
 
 ## Semantics and caveats
 

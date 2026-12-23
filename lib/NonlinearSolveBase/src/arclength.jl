@@ -280,6 +280,28 @@ end
     return wu * acc + wλ * (τ[n + 1] * (x[n + 1] - x0[n + 1]))
 end
 
+# Wraps a `postcondition` corrector for the augmented (n+1) corrector solve so it always
+# sees the n-element state `u` (and `u_prev`), leaving λ at its proposed value.
+struct AugmentedPostcondition{iip, F}
+    post::F
+    n::Int
+end
+
+function (ap::AugmentedPostcondition{true})(x, x_prev, p, cache)
+    n = ap.n
+    ap.post(view(x, 1:n), view(x_prev, 1:n), p, cache)
+    return nothing
+end
+
+function (ap::AugmentedPostcondition{false})(x, x_prev, p, cache)
+    n = ap.n
+    u_new = ap.post(view(x, 1:n), view(x_prev, 1:n), p, cache)
+    x_new = similar(x)
+    copyto!(view(x_new, 1:n), u_new)
+    x_new[n + 1] = x[n + 1]
+    return x_new
+end
+
 # Residual of the augmented (n+1) corrector system: the n homotopy equations stacked
 # with the scalar Keller pseudo-arclength constraint. A named struct (not a closure) so
 # the inner solver's compilation is reused across continuation steps. `f` is the raw
@@ -786,16 +808,32 @@ function CommonSolve.solve(
         Val(iip), prob.f, aug, aug_jac, aug_proto, aug_sparsity
     )
     xpred = copy(xcur)
-    corr_cache = if cap_active
-        init(
-            NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
-            prob.kwargs..., kwargs..., maxiters = budget
-        )
+    post = get_postcondition(prob, kwargs)
+    corr_cache = if post === nothing
+        if cap_active
+            init(
+                NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
+                prob.kwargs..., kwargs..., maxiters = budget
+            )
+        else
+            init(
+                NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
+                prob.kwargs..., kwargs...
+            )
+        end
     else
-        init(
-            NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
-            prob.kwargs..., kwargs...
-        )
+        corr_post = AugmentedPostcondition{iip, typeof(post)}(post, n)
+        if cap_active
+            init(
+                NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
+                prob.kwargs..., kwargs..., postcondition = corr_post, maxiters = budget
+            )
+        else
+            init(
+                NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
+                prob.kwargs..., kwargs..., postcondition = corr_post
+            )
+        end
     end
     # Accepted-state buffers reused every step: `ubuf` receives the accepted u-block
     # (the failure returns hand it out), `uland` the interpolated warm start of the

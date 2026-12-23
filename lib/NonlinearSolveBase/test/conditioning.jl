@@ -11,7 +11,11 @@ import ForwardDiff
 using NonlinearSolveBase: needs_conditioning, transform_conditioned_problem,
     PreconditionWrapper, apply_postcondition!!, get_precondition, get_postcondition,
     PostconditionSpecifier, PostconditionSpace, postcondition_space,
-    transform_bounded_problem, _to_unbounded, _from_unbounded
+    transform_bounded_problem, _to_unbounded, _from_unbounded,
+    supports_postcondition, get_homotopy_lambda, FixLambda, AugmentedHomotopy,
+    AugmentedPostcondition, AutoSpecializeCallable, ParameterDespecializationWrapper,
+    HomotopySweep, KantorovichHomotopy, ArcLengthContinuation, HomotopyPolyAlgorithm
+using StaticArrays: SA
 
 struct UnsupportedAlg <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
 struct SupportedAlg <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
@@ -240,6 +244,114 @@ end
     spec = PostconditionSpecifier(Hc; space = PostconditionSpace.Transformed)
     @test apply_postcondition!!([3.0], [2.0], FakeCache(prob, (; postcondition = spec))) ≈
         [1.0]
+end
+
+struct FakeCacheWithP{P, T, K}
+    prob::P
+    p::T
+    kwargs::K
+end
+
+struct FakeHomotopyCache{P, U}
+    prob::P
+    u::U
+end
+NonlinearSolveBase.get_u(c::FakeHomotopyCache) = c.u
+
+@testset "apply_postcondition!! prefers cache.p (unwrapped) over cache.prob.p" begin
+    prob = NonlinearProblem(F, [1.0], 2.0)
+    seen = Ref{Any}(nothing)
+    H = (up, uprev, p, cache) -> (seen[] = p; up)
+
+    apply_postcondition!!([3.0], [1.0], FakeCacheWithP(prob, 9.0, (; postcondition = H)))
+    @test seen[] == 9.0
+
+    dp = SciMLBase.DespecializedParameters(12.0)
+    apply_postcondition!!([3.0], [1.0], FakeCacheWithP(prob, dp, (; postcondition = H)))
+    @test seen[] == 12.0
+end
+
+@testset "supports_postcondition for homotopy algorithms" begin
+    for alg_ctor in (HomotopySweep, KantorovichHomotopy, ArcLengthContinuation)
+        @test supports_postcondition(alg_ctor())
+        @test supports_postcondition(alg_ctor(; inner = SupportedAlg()))
+        @test !supports_postcondition(alg_ctor(; inner = UnsupportedAlg()))
+    end
+    @test supports_postcondition(HomotopyPolyAlgorithm())
+    @test supports_postcondition(
+        HomotopyPolyAlgorithm((HomotopySweep(; inner = SupportedAlg()),))
+    )
+    @test !supports_postcondition(
+        HomotopyPolyAlgorithm(
+            (HomotopySweep(; inner = SupportedAlg()), ArcLengthContinuation(; inner = UnsupportedAlg()))
+        )
+    )
+end
+
+@testset "get_homotopy_lambda unwraps homotopy and conditioning wrappers" begin
+    @test get_homotopy_lambda(nothing) === nothing
+    @test get_homotopy_lambda((;)) === nothing
+
+    plain_prob = NonlinearProblem(F, [1.0], 2.0)
+    @test get_homotopy_lambda(FakeHomotopyCache(plain_prob, [1.0])) === nothing
+
+    hfun(u, p, λ) = u .- λ
+    fl = FixLambda(hfun, 0.35)
+    @test get_homotopy_lambda(
+        FakeHomotopyCache(NonlinearProblem(fl, [1.0], 2.0), [1.0])
+    ) == 0.35
+
+    fl.λ = 0.8
+    pre_fl = PreconditionWrapper{false}(fl, (fu, u, p) -> fu)
+    @test get_homotopy_lambda(
+        FakeHomotopyCache(NonlinearProblem(pre_fl, [1.0], 2.0), [1.0])
+    ) == 0.8
+
+    asc_fl = AutoSpecializeCallable(identity, ParameterDespecializationWrapper(fl))
+    @test get_homotopy_lambda(
+        FakeHomotopyCache(NonlinearProblem(asc_fl, [1.0], 2.0), [1.0])
+    ) == 0.8
+
+    aug = AugmentedHomotopy(hfun, [0.0, 1.0], [1.0, 0.2], 0.1, 1, 0.5, 0.5)
+    @test get_homotopy_lambda(
+        FakeHomotopyCache(NonlinearProblem(aug, [1.0, 0.4], 2.0), [1.0, 0.65])
+    ) == 0.65
+
+    pre_aug = PreconditionWrapper{false}(aug, (fu, u, p) -> fu)
+    @test get_homotopy_lambda(
+        FakeHomotopyCache(NonlinearProblem(pre_aug, [1.0, 0.4], 2.0), [1.0, 0.9])
+    ) == 0.9
+
+    @static if VERSION >= v"1.11"
+        @test Base.ispublic(NonlinearSolveBase, :get_homotopy_lambda)
+    end
+end
+
+@testset "AugmentedPostcondition limits u only and leaves λ unchanged" begin
+    seen_iip = Ref{Any}(nothing)
+    post_iip! = (u, uprev, p, cache) -> begin
+        seen_iip[] = (length(u), length(uprev), copy(uprev))
+        u .= clamp.(u, 0.0, 1.0)
+        return nothing
+    end
+    ap_iip = AugmentedPostcondition{true, typeof(post_iip!)}(post_iip!, 2)
+    x = [2.5, -0.5, 0.42]
+    xp = [0.2, 0.3, 0.1]
+    @test ap_iip(x, xp, nothing, nothing) === nothing
+    @test seen_iip[] == (2, 2, [0.2, 0.3])
+    @test x == [1.0, 0.0, 0.42]
+
+    post_oop_vec = (u, uprev, p, cache) -> clamp.(u, 0.0, 1.0)
+    ap_oop_vec = AugmentedPostcondition{false, typeof(post_oop_vec)}(post_oop_vec, 2)
+    res_vec = @inferred ap_oop_vec([2.5, -0.5, 0.77], [0.2, 0.3, 0.1], nothing, nothing)
+    @test res_vec isa Vector{Float64}
+    @test res_vec == [1.0, 0.0, 0.77]
+
+    post_oop_sa = (u, uprev, p, cache) -> SA[clamp(u[1], 0.0, 1.0), clamp(u[2], 0.0, 1.0)]
+    ap_oop_sa = AugmentedPostcondition{false, typeof(post_oop_sa)}(post_oop_sa, 2)
+    res_sa = @inferred ap_oop_sa([2.5, -0.5, 0.77], [0.2, 0.3, 0.1], nothing, nothing)
+    @test res_sa isa Vector{Float64}
+    @test res_sa == [1.0, 0.0, 0.77]
 end
 
 end

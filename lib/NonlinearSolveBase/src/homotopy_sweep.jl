@@ -626,6 +626,12 @@ function SciMLBase.reinit!(
             _tracking_budget(cache.alg.tracking_maxiters, cache.prob.kwargs, merged_kwargs)
         )
         guess = _sweep_warmstart!(cache.guess, u0)
+        post = get_postcondition(cache.prob, merged_kwargs)
+        if post !== nothing
+            guess = _apply_postcondition!!(
+                post, guess, u0, p, nothing, Val(SciMLBase.isinplace(cache.prob))
+            )
+        end
         SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
     end
     cache.prob = SciMLBase.remake(cache.prob; u0, p)
@@ -678,6 +684,12 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
     u = _sweep_warmstart!(sweep_cache.u, prob.u0)
     u_prev = _sweep_warmstart!(sweep_cache.u_prev, prob.u0)
     guess = _sweep_warmstart!(sweep_cache.guess, prob.u0)
+    post = get_postcondition(prob, kwargs)
+    if post !== nothing
+        guess = _apply_postcondition!!(
+            post, guess, prob.u0, prob.p, nothing, Val(SciMLBase.isinplace(prob))
+        )
+    end
     virtual = sweep_cache.virtual
     fixλ.λ = λ
     SciMLBase.reinit!(inner_cache, guess; prob.p)

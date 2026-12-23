@@ -5,7 +5,7 @@ using ConcreteStructs: @concrete
 using FastClosures: @closure
 using LinearAlgebra: LinearAlgebra, Diagonal, Symmetric, norm, dot, cond, diagind, pinv
 using MaybeInplace: @bb
-using RecursiveArrayTools: AbstractVectorOfArray, ArrayPartition, recursivecopy!
+using RecursiveArrayTools: AbstractVectorOfArray, ArrayPartition, recursivecopy, recursivecopy!
 using SciMLOperators: AbstractSciMLOperator
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, NonlinearFunction
 using StaticArraysCore: StaticArray, SArray, SMatrix
@@ -345,6 +345,13 @@ function reinit_common!(cache, u0, p, alias_u0::Bool)
     else
         cache.u = maybe_unaliased(u0, alias_u0)
         NonlinearSolveBase.set_fu!(cache, cache.prob.f(u0, p))
+    end
+    if hasfield(typeof(cache), :u_cache)
+        if SciMLBase.isinplace(cache)
+            recursivecopy!(cache.u_cache, cache.u)
+        else
+            cache.u_cache = recursivecopy(cache.u)
+        end
     end
     return cache.p = p
 end
