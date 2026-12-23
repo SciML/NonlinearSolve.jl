@@ -81,17 +81,7 @@ function solve(
         sensealg = prob.kwargs[:sensealg]
     end
 
-    if verbose isa Bool
-        # @warn "Using `true` or `false` for `verbose` is being deprecated. Please use a `NonlinearVerbosity` type to specify verbosity settings.
-        # For details see the verbosity section of the common solver options documentation page."
-        if verbose
-            verbose = NonlinearVerbosity()
-        else
-            verbose = NonlinearVerbosity(None())
-        end
-    elseif verbose isa AbstractVerbosityPreset
-        verbose = NonlinearVerbosity(verbose)
-    end
+    verbose = _normalize_verbosity(verbose)
 
     alias_spec = if haskey(kwargs, :alias) && kwargs[:alias] isa NonlinearAliasSpecifier
         kwargs[:alias]
@@ -254,17 +244,7 @@ function init(
         NonlinearAliasSpecifier(alias_u0 = false)
     end
 
-    if verbose isa Bool
-        # @warn "Using `true` or `false` for `verbose` is being deprecated. Please use a `NonlinearVerbosity` type to specify verbosity settings.
-        # For details see the verbosity section of the common solver options documentation page."
-        if verbose
-            verbose = NonlinearVerbosity()
-        else
-            verbose = NonlinearVerbosity(None())
-        end
-    elseif verbose isa AbstractVerbosityPreset
-        verbose = NonlinearVerbosity(verbose)
-    end
+    verbose = _normalize_verbosity(verbose)
 
     u0 = u0 !== nothing ? u0 : prob.u0
     p = p !== nothing ? p : prob.p
@@ -672,15 +652,7 @@ end
         initializealg = NonlinearSolveDefaultInit(), kwargs...
     ) where {N}
 
-    if verbose isa Bool
-        if verbose
-            verbose = NonlinearVerbosity()
-        else
-            verbose = NonlinearVerbosity(None())
-        end
-    elseif verbose isa AbstractVerbosityPreset
-        verbose = NonlinearVerbosity(verbose)
-    end
+    verbose = _normalize_verbosity(verbose)
 
     sol_syms = [gensym("sol") for _ in 1:N]
     prob_syms = [gensym("prob") for _ in 1:N]

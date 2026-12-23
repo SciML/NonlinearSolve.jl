@@ -199,17 +199,12 @@ function needs_conditioning(prob, kwargs)
     return get_postcondition(prob, kwargs) !== nothing
 end
 
-function _normalize_verbosity(verbose)
-    verbose === nothing && return NonlinearVerbosity()
-    verbose isa Bool && return verbose ? NonlinearVerbosity() : NonlinearVerbosity(None())
-    verbose isa AbstractVerbosityPreset && return NonlinearVerbosity(verbose)
-    return verbose
-end
-
 function _check_postcondition_support(alg, prob, kwargs)
     if alg !== nothing && alg isa AbstractNonlinearSolveAlgorithm &&
             !supports_postcondition(alg)
-        verbose = _normalize_verbosity(_conditioning_option(prob, kwargs, :verbose))
+        raw_verbose = _conditioning_option(prob, kwargs, :verbose)
+        verbose = raw_verbose === nothing ? NonlinearVerbosity() :
+            _normalize_verbosity(raw_verbose)
         @SciMLMessage(
             "The `postcondition` solver option is not supported by \
             $(typeof(alg).name.name), so the corrector will not be applied. Use a \
@@ -230,9 +225,9 @@ start from a corrected iterate. Reports a `postcondition` combined with an algor
 does not apply it (see [`supports_postcondition`](@ref)) through the
 `unsupported_postcondition` verbosity toggle, which raises by default.
 
-The initial guess is skipped only for a `PostconditionSpace.Transformed` corrector on a
-bounded problem: `prob.u0` is still in the original coordinates here, since this pass
-runs before the bounds transform.
+Skip the initial correction when a fixed-λ driver has already applied it or when a bounded
+problem requires correction in transformed coordinates (`prob.u0` is still in the original
+coordinates here, since this pass runs before the bounds transform).
 """
 function transform_conditioned_problem(prob, alg, kwargs)
     pre = get_precondition(prob, kwargs)

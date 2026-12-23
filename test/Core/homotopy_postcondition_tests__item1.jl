@@ -1,6 +1,7 @@
 using NonlinearSolve
 using NonlinearSolveBase
 using SciMLBase
+using SciMLLogging
 using Test
 
 # Regression for SciML/NonlinearSolve.jl#1511: `postcondition` limiters in the homotopy
@@ -490,4 +491,28 @@ end
     @test SciMLBase.successful_retcode(sol_ok)
     @test sol_ok.u ≈ [2.0] atol = 1.0e-8
     @test ok_calls[] > 0
+
+    # Verbosity normalization: true and Standard preset throw before callbacks;
+    # false and silent presets suppress the diagnostic and solve cleanly.
+    for v in (true, SciMLLogging.Standard())
+        calls = Ref(0)
+        cb = (u, v_, p, c) -> (calls[] += 1; u)
+        @test_throws ErrorException solve(
+            prob_unsup, HomotopySweep(; inner = SimpleNewtonRaphson());
+            postcondition = cb, verbose = v,
+        )
+        @test calls[] == 0
+    end
+    for v in (
+            false, SciMLLogging.None(),
+            NonlinearVerbosity(unsupported_postcondition = SciMLLogging.Silent()),
+        )
+        cb = (u, v_, p, c) -> u
+        sol_silent = solve(
+            prob_unsup, HomotopySweep(; inner = SimpleNewtonRaphson());
+            postcondition = cb, verbose = v,
+        )
+        @test SciMLBase.successful_retcode(sol_silent)
+        @test sol_silent.u ≈ [2.0] atol = 1.0e-8
+    end
 end

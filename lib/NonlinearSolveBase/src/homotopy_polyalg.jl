@@ -252,9 +252,16 @@ end
 # indexing (`prob.f.sys`).
 function CommonSolve.solve(
         prob::SciMLBase.HomotopyProblem{uType, iip},
-        alg::AbstractNonlinearSolveAlgorithm, args...; kwargs...
+        alg::AbstractNonlinearSolveAlgorithm, args...;
+        u0 = nothing, p = nothing, kwargs...
     ) where {uType, iip}
-    sol = _sweep_exempt_solve(prob, alg, prob.u0, prob.λspan[2], args...; kwargs...)
+    _u0 = u0 === nothing ? prob.u0 : u0
+    _p = p === nothing ? prob.p : p
+    _prob = _u0 === prob.u0 && _p === prob.p ? prob :
+        SciMLBase.remake(prob; u0 = _u0, p = _p)
+    sol = _sweep_exempt_solve(
+        _prob, alg, _prob.u0, _prob.λspan[2], args...; kwargs...
+    )
     return build_solution_less_specialize(
         prob, alg, sol.u, sol.resid; sol.retcode, sol.stats
     )

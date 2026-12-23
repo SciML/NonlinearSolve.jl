@@ -291,7 +291,12 @@ function _sweep_apply_initial_post!(dst, u0, p, post, ::Val{iip}) where {iip}
         return _apply_postcondition!!(post, guess, u0, p, nothing, Val(true))
     else
         corrected = _apply_postcondition!!(post, u0, u0, p, nothing, Val(false))
-        return Utils.can_setindex(dst) ? (copyto!(dst, corrected); dst) : corrected
+        if Utils.can_setindex(dst) &&
+                promote_type(eltype(dst), eltype(corrected)) <: eltype(dst)
+            copyto!(dst, corrected)
+            return dst
+        end
+        return Utils.can_setindex(corrected) ? Utils.recursivecopy(corrected) : corrected
     end
 end
 
@@ -562,12 +567,9 @@ function _strict_contraction_rejection(
     return alg.strict && contraction_rejected
 end
 
-# Full-fidelity standalone solve at a fixed λ, with the user's original kwargs (full
-# iteration budget, full tolerances) outside the tracking cache. Used only where the
-# tracking cap / loose tracking tolerance are active but must not bind: the λspan[1]
-# anchor and the final landing on λspan[2]. Forwards the problem's derivative fields
-# exactly like the tracking cache, so an analytic/sparse Jacobian keeps working on
-# these exempt solves.
+# Solve at a fixed λ with full tolerances and iteration budget for a direct target,
+# anchor, retry, or landing. Forwards the problem's derivative fields exactly like the
+# tracking cache, so an analytic/sparse Jacobian keeps working on these solves.
 function _sweep_exempt_solve(
         prob::SciMLBase.HomotopyProblem{uType, iip}, inner, uguess, λfix,
         args...; kwargs...
@@ -575,11 +577,14 @@ function _sweep_exempt_solve(
     fixλ = FixLambda(prob.f, λfix)
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     post = get_postcondition(prob, kwargs)
+    u0_promoted = promote_u0(uguess, prob.p, nothing)
     u0_exempt = if post === nothing
-        copy(uguess)
+        copy(u0_promoted)
     else
         _check_postcondition_support(inner, prob, kwargs)
-        _sweep_apply_initial_post!(copy(uguess), uguess, prob.p, post, Val(iip))
+        _sweep_apply_initial_post!(
+            copy(u0_promoted), u0_promoted, prob.p, post, Val(iip)
+        )
     end
     inner_prob = NonlinearProblem{iip}(fλ, u0_exempt, prob.p)
     overrides = _fixed_postcondition_override(prob, kwargs, fixλ)

@@ -1,3 +1,4 @@
+using ForwardDiff
 using NonlinearSolve
 using NonlinearSolveBase
 using SciMLBase
@@ -115,4 +116,118 @@ let
         @test !isempty(seen_lam)
         @test all(==(1.0), seen_lam)
     end
+
+    # Solve-time `p` override: direct solve must correct against effective `p`, not stored `p`
+    f_ov_oop(u, p, λ) = u .^ 2 .- (p^2 + 3 + λ)
+    f_ov_iip!(r, u, p, λ) = (r .= u .^ 2 .- (p^2 + 3 + λ); nothing)
+
+    u0_ov_oop = [3.0]
+    seen_p_oop = Float64[]
+    ov_guard_oop = (u, v, p, c) -> begin
+        if isnothing(c)
+            push!(seen_p_oop, p)
+            return abs(u[1]) > 2.9 ? [sign(p) * 1.0] : u
+        end
+        return u
+    end
+    ov_guard_oop_n = (u, v, p, c) -> isnothing(c) && abs(u[1]) > 2.9 ? [sign(p) * 1.0] : u
+    sh_ov_oop = solve(
+        HomotopyProblem(f_ov_oop, u0_ov_oop, -1.0), NewtonRaphson();
+        p = 1.0, postcondition = ov_guard_oop, abstol = 1.0e-10,
+    )
+    sn_ov_oop = solve(
+        NonlinearProblem((u, p) -> f_ov_oop(u, p, 1.0), copy(u0_ov_oop), -1.0),
+        NewtonRaphson(); p = 1.0, postcondition = ov_guard_oop_n, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sh_ov_oop)
+    @test sh_ov_oop.u ≈ [sqrt(5.0)] atol = 1.0e-8
+    @test sh_ov_oop.u ≈ sn_ov_oop.u atol = 1.0e-8
+    @test seen_p_oop == [1.0]
+    @test u0_ov_oop == [3.0]
+    @test sh_ov_oop.prob.p == -1.0
+
+    u0_ov_iip = [3.0]
+    seen_p_iip = Float64[]
+    ov_guard_iip! = (u, v, p, c) -> begin
+        if isnothing(c)
+            push!(seen_p_iip, p)
+            abs(u[1]) > 2.9 && (u[1] = sign(p) * 1.0)
+        end
+        return nothing
+    end
+    ov_guard_iip_n! = (u, v, p, c) -> begin
+        isnothing(c) && abs(u[1]) > 2.9 && (u[1] = sign(p) * 1.0)
+        return nothing
+    end
+    sh_ov_iip = solve(
+        HomotopyProblem(f_ov_iip!, u0_ov_iip, -1.0), NewtonRaphson();
+        p = 1.0, postcondition = ov_guard_iip!, abstol = 1.0e-10,
+    )
+    sn_ov_iip = solve(
+        NonlinearProblem((r, u, p) -> f_ov_iip!(r, u, p, 1.0), copy(u0_ov_iip), -1.0),
+        NewtonRaphson(); p = 1.0, postcondition = ov_guard_iip_n!, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sh_ov_iip)
+    @test sh_ov_iip.u ≈ [sqrt(5.0)] atol = 1.0e-8
+    @test sh_ov_iip.u ≈ sn_ov_iip.u atol = 1.0e-8
+    @test seen_p_iip == [1.0]
+    @test u0_ov_iip == [3.0]
+    @test sh_ov_iip.prob.p == -1.0
+
+    # Solve-time `u0` override on log residual: overriding negative u0 must still be guarded
+    for alg in (NewtonRaphson(), TrustRegion())
+        u0_stored = [0.5]
+        u0_override = [-1.0]
+        seen_init_u0 = Float64[]
+        log_ov_guard = (u, v, p, c) -> begin
+            if isnothing(c)
+                push!(seen_init_u0, u[1])
+                return max.(u, 1.0)
+            end
+            return max.(u, 1.0e-8)
+        end
+        sol_log_ov = solve(
+            HomotopyProblem(f_log, u0_stored), alg;
+            u0 = u0_override, postcondition = log_ov_guard, abstol = 1.0e-10,
+        )
+        @test SciMLBase.successful_retcode(sol_log_ov)
+        @test sol_log_ov.u ≈ [exp(1.0)] atol = 1.0e-8
+        @test seen_init_u0 == [-1.0]
+        @test u0_stored == [0.5]
+        @test u0_override == [-1.0]
+    end
+
+    # ForwardDiff through a direct homotopy solve with a parameter-dependent initial guard
+    h_ad_oop(u, p, λ) = u .^ 2 .- (p + λ)
+    h_ad_iip!(r, u, p, λ) = (r .= u .^ 2 .- (p + λ); nothing)
+    limit_oop(u, v, p, c) = isnothing(c) && u[1] > 4 ? [p / 2] : u
+    limit_iip!(u, v, p, c) = (isnothing(c) && u[1] > 4 && (u[1] = p / 2); nothing)
+
+    root_h_oop(p) = solve(
+        HomotopyProblem(h_ad_oop, [5.0], p), NewtonRaphson();
+        postcondition = limit_oop, abstol = 1.0e-10,
+    ).u[1]
+    root_n_oop(p) = solve(
+        NonlinearProblem((u, p) -> h_ad_oop(u, p, 1.0), [5.0], p), NewtonRaphson();
+        postcondition = limit_oop, abstol = 1.0e-10,
+    ).u[1]
+    @test root_h_oop(3.0) ≈ 2.0 atol = 1.0e-8
+    @test root_h_oop(3.0) ≈ root_n_oop(3.0) atol = 1.0e-8
+    @test ForwardDiff.derivative(root_h_oop, 3.0) ≈ 0.25 atol = 1.0e-8
+    @test ForwardDiff.derivative(root_h_oop, 3.0) ≈
+        ForwardDiff.derivative(root_n_oop, 3.0) atol = 1.0e-8
+
+    root_h_iip(p) = solve(
+        HomotopyProblem(h_ad_iip!, [5.0], p), NewtonRaphson();
+        postcondition = limit_iip!, abstol = 1.0e-10,
+    ).u[1]
+    root_n_iip(p) = solve(
+        NonlinearProblem((r, u, p) -> h_ad_iip!(r, u, p, 1.0), [5.0], p), NewtonRaphson();
+        postcondition = limit_iip!, abstol = 1.0e-10,
+    ).u[1]
+    @test root_h_iip(3.0) ≈ 2.0 atol = 1.0e-8
+    @test root_h_iip(3.0) ≈ root_n_iip(3.0) atol = 1.0e-8
+    @test ForwardDiff.derivative(root_h_iip, 3.0) ≈ 0.25 atol = 1.0e-8
+    @test ForwardDiff.derivative(root_h_iip, 3.0) ≈
+        ForwardDiff.derivative(root_n_iip, 3.0) atol = 1.0e-8
 end
