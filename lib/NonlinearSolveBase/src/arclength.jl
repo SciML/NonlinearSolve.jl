@@ -717,8 +717,15 @@ end
 
 function CommonSolve.solve(
         prob::SciMLBase.HomotopyProblem{uType, iip},
-        alg::ArcLengthContinuation, args...; kwargs...
+        alg::ArcLengthContinuation, args...;
+        u0 = nothing, p = nothing, kwargs...
     ) where {uType, iip}
+    outer_prob = prob
+    _u0 = u0 === nothing ? prob.u0 : u0
+    _p = p === nothing ? prob.p : p
+    if _u0 !== prob.u0 || _p !== prob.p
+        prob = SciMLBase.remake(prob; u0 = _u0, p = _p)
+    end
     λ0, λ1 = prob.λspan
     λ = float(λ0)
     λT = typeof(λ)
@@ -729,7 +736,7 @@ function CommonSolve.solve(
     start_sol = _arclength_fixed_solve(prob, alg.inner, prob.u0, λ, args...; kwargs...)
     if !SciMLBase.successful_retcode(start_sol)
         return build_solution_less_specialize(
-            prob, alg, copy(prob.u0), start_sol.resid;
+            outer_prob, alg, copy(prob.u0), start_sol.resid;
             retcode = start_sol.retcode, original = start_sol,
             store_original = alg.store_original
         )
@@ -738,7 +745,7 @@ function CommonSolve.solve(
     last_sol = start_sol
     if span == 0
         return SciMLBase.build_solution(
-            prob, alg, u, last_sol.resid; retcode = ReturnCode.Success
+            outer_prob, alg, u, last_sol.resid; retcode = ReturnCode.Success
         )
     end
 
@@ -921,7 +928,7 @@ function CommonSolve.solve(
                 )
                 if SciMLBase.successful_retcode(final_sol)
                     return SciMLBase.build_solution(
-                        prob, alg, copy(final_sol.u), final_sol.resid;
+                        outer_prob, alg, copy(final_sol.u), final_sol.resid;
                         retcode = ReturnCode.Success
                     )
                 end
@@ -956,7 +963,7 @@ function CommonSolve.solve(
             streak = 0
         else
             return build_solution_less_specialize(
-                prob, alg, u, nothing;
+                outer_prob, alg, u, nothing;
                 retcode = _solve_result_retcode(last_sol),
                 original = _solve_result_original(last_sol),
                 store_original = alg.store_original
@@ -965,5 +972,7 @@ function CommonSolve.solve(
     end
 
     # Ran out of attempts without bracketing λend: the path never reached the target.
-    return SciMLBase.build_solution(prob, alg, u, nothing; retcode = ReturnCode.MaxIters)
+    return SciMLBase.build_solution(
+        outer_prob, alg, u, nothing; retcode = ReturnCode.MaxIters
+    )
 end

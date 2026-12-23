@@ -29,6 +29,20 @@ function pnjlim(vnew, vold, vcrit_k)
     return a > 0 ? vold + Vt * log(a) : vcrit_k
 end
 
+# Independent physical reference: both identical series diodes satisfy the strictly
+# monotone scalar current-balance equation `(Vs - 2v) / R = Is * expm1(v / Vt)`.
+const v_phys = let lo = 0.0, hi = Vs / 2
+    for _ in 1:80
+        mid = (lo + hi) / 2
+        if (Vs - 2 * mid) / R - Is * expm1(mid / Vt) > 0
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    (lo + hi) / 2
+end
+
 # Independent reference solution from direct limited Newton at λ = 1
 function direct_limit!(u, uprev, p, cache)
     u .= pnjlim.(u, uprev, vcrit)
@@ -38,6 +52,7 @@ u_ref = solve(
     NonlinearProblem((res, u, p) -> diode_H!(res, u, p, 1.0), [0.0, 0.0]),
     NewtonRaphson(); postcondition = direct_limit!, abstol = 1.0e-10
 ).u
+@test u_ref ≈ [v_phys, v_phys] atol = 1.0e-9
 
 @testset "HomotopySweep and KantorovichHomotopy: fresh uprev and λ visibility" begin
     newton = NewtonRaphson()
@@ -130,6 +145,8 @@ end
                 ),
                 (;),
             ),
+            # Strong diode limiting exceeds the default 10-iteration tracking cap; pass an
+            # explicit `maxiters` override so the default polyalgorithm has sufficient budget.
             ("default", nothing, (; maxiters = 100)),
         )
         seen_n = Int[]
@@ -144,6 +161,7 @@ end
         sol = solve(prob_iip, alg; postcondition = limit_bcast!, abstol = 1.0e-10, extra_kw...)
         @test SciMLBase.successful_retcode(sol)
         @test sol.u ≈ u_ref atol = 1.0e-8
+        @test sol.u ≈ [v_phys, v_phys] atol = 1.0e-8
         @test sort(unique(seen_n)) == [2]
         @test !isempty(seen_lam)
         @test first(seen_lam) == 0.0
@@ -515,4 +533,94 @@ end
         @test SciMLBase.successful_retcode(sol_silent)
         @test sol_silent.u ≈ [2.0] atol = 1.0e-8
     end
+
+    # Unrecognized keywords must be rejected before invoking the initial corrector.
+    for alg in (
+            NewtonRaphson(),
+            HomotopySweep(; inner = NewtonRaphson()),
+            ArcLengthContinuation(; inner = NewtonRaphson()),
+        )
+        calls = Ref(0)
+        cb = (u, v_, p, c) -> (calls[] += 1; u)
+        @test_throws SciMLBase.CommonKwargError solve(
+            prob_unsup, alg; postcondition = cb, misspelled_tol = 1.0e-9,
+        )
+        @test calls[] == 0
+
+        sol_kw = solve(
+            prob_unsup, alg;
+            postcondition = cb, misspelled_tol = 1.0e-9,
+            kwargshandle = SciMLBase.KeywordArgSilent,
+        )
+        @test SciMLBase.successful_retcode(sol_kw)
+        @test sol_kw.u ≈ [2.0] atol = 1.0e-8
+    end
+end
+
+@testset "ArcLengthContinuation solve-time overrides and integer u0 with postcondition" begin
+    # Solve-time `p` override: anchor, augmented corrector, and landing must all see effective p.
+    f_arc_ov(u, p, λ) = [u[1]^2 - (p^2 + λ)]
+    seen_p = Float64[]
+    function arc_ov_guard(u, v, p, c)
+        push!(seen_p, p)
+        w = copy(u)
+        isnothing(c) && abs(u[1]) > 2.9 && (w[1] = sign(p) * 1.5)
+        return w
+    end
+    prob_arc_ov = SciMLBase.HomotopyProblem(f_arc_ov, [3.0], -1.0)
+    sol_arc_ov = solve(
+        prob_arc_ov, ArcLengthContinuation(; inner = NewtonRaphson());
+        p = 1.0, postcondition = arc_ov_guard, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_arc_ov)
+    @test sol_arc_ov.u ≈ [sqrt(2.0)] atol = 1.0e-8
+    @test !isempty(seen_p) && all(==(1.0), seen_p)
+    @test sol_arc_ov.prob.p == -1.0
+
+    # Domain-guarded log with solve-time `p` override: stored p = 0.0, override p = 3.0.
+    f_arc_log(u, p, λ) = [log(u[1] - p) - λ]
+    arc_log_guard(u, v, p, c) = [max(u[1], p + 0.5)]
+    sol_arc_log = solve(
+        SciMLBase.HomotopyProblem(f_arc_log, [1.0], 0.0),
+        ArcLengthContinuation(; inner = NewtonRaphson());
+        p = 3.0, postcondition = arc_log_guard, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_arc_log)
+    @test sol_arc_log.u ≈ [3.0 + exp(1.0)] atol = 1.0e-8
+
+    # Integer initial guess `[-1]` must be concretized to floating point before guards run.
+    f_int_iip!(r, u, p, λ) = (r[1] = log(u[1]) - λ; nothing)
+    u0_int_iip = [-1]
+    seen_T_iip = DataType[]
+    guard_int_iip! = (u, v, p, c) -> begin
+        push!(seen_T_iip, eltype(u))
+        u[1] = max(u[1], 0.5)
+        return nothing
+    end
+    sol_int_iip = solve(
+        SciMLBase.HomotopyProblem(f_int_iip!, u0_int_iip),
+        ArcLengthContinuation(; inner = NewtonRaphson());
+        postcondition = guard_int_iip!, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_int_iip)
+    @test sol_int_iip.u ≈ [exp(1.0)] atol = 1.0e-8
+    @test !isempty(seen_T_iip) && all(T -> T <: AbstractFloat, seen_T_iip)
+    @test u0_int_iip == [-1]
+
+    f_int_oop(u, p, λ) = [log(u[1]) - λ]
+    u0_int_oop = [-1]
+    seen_T_oop = DataType[]
+    guard_int_oop = (u, v, p, c) -> begin
+        push!(seen_T_oop, eltype(u))
+        return [max(u[1], 0.5)]
+    end
+    sol_int_oop = solve(
+        SciMLBase.HomotopyProblem(f_int_oop, u0_int_oop),
+        ArcLengthContinuation(; inner = NewtonRaphson());
+        postcondition = guard_int_oop, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_int_oop)
+    @test sol_int_oop.u ≈ [exp(1.0)] atol = 1.0e-8
+    @test !isempty(seen_T_oop) && all(T -> T <: AbstractFloat, seen_T_oop)
+    @test u0_int_oop == [-1]
 end

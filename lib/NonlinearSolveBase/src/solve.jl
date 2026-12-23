@@ -153,20 +153,29 @@ function solve_up(
     end
 end
 
-function solve_call(
-        _prob, args...; merge_callbacks = true, kwargshandle = nothing,
-        kwargs...
-    )
+function _check_nonlinear_kwargs(_prob, kwargs; kwargshandle = nothing)
+    if kwargshandle === nothing && haskey(kwargs, :kwargshandle)
+        kwargshandle = kwargs[:kwargshandle]
+    end
     kwargshandle = kwargshandle === nothing ? KeywordArgError : kwargshandle
     kwargshandle = has_kwargs(_prob) && haskey(_prob.kwargs, :kwargshandle) ?
         _prob.kwargs[:kwargshandle] : kwargshandle
 
     if has_kwargs(_prob)
         # `::NamedTuple` assert keeps dispatch off the invalidation-prone `merge(::Any, ::Pairs)` path
-        kwargs = isempty(_prob.kwargs) ? kwargs : merge(values(_prob.kwargs)::NamedTuple, kwargs)
+        kwargs = isempty(_prob.kwargs) ? kwargs :
+            merge(values(_prob.kwargs)::NamedTuple, kwargs)
     end
 
     checkkwargs(kwargshandle; kwargs...)
+    return kwargs
+end
+
+function solve_call(
+        _prob, args...; merge_callbacks = true, kwargshandle = nothing,
+        kwargs...
+    )
+    kwargs = _check_nonlinear_kwargs(_prob, kwargs; kwargshandle)
 
     _prob = prepare_default_bounds(_prob, length(args) > 0 ? args[1] : nothing)
 
@@ -283,15 +292,7 @@ function init_call(
         _prob, args...; merge_callbacks = true, kwargshandle = nothing,
         kwargs...
     )
-    kwargshandle = kwargshandle === nothing ? KeywordArgError : kwargshandle
-    kwargshandle = has_kwargs(_prob) && haskey(_prob.kwargs, :kwargshandle) ?
-        _prob.kwargs[:kwargshandle] : kwargshandle
-    if has_kwargs(_prob)
-        # `::NamedTuple` assert keeps dispatch off the invalidation-prone `merge(::Any, ::Pairs)` path
-        kwargs = isempty(_prob.kwargs) ? kwargs : merge(values(_prob.kwargs)::NamedTuple, kwargs)
-    end
-
-    checkkwargs(kwargshandle; kwargs...)
+    kwargs = _check_nonlinear_kwargs(_prob, kwargs; kwargshandle)
 
     _prob = prepare_default_bounds(_prob, length(args) > 0 ? args[1] : nothing)
 
@@ -1035,6 +1036,18 @@ function maybe_wrap_f(prob::AbstractNonlinearProblem)
 end
 
 
+function _prepare_concrete_state(prob::NonlinearProblem, kwargs)
+    oldprob = prob
+    prob = get_updated_symbolic_problem(get_root_indp(prob), prob; kwargs...)
+    if prob !== oldprob
+        kwargs = (; kwargs..., u0 = SII.state_values(prob), p = SII.parameter_values(prob))
+    end
+    p = get_concrete_p(prob, kwargs)
+    u0 = get_concrete_u0(prob, true, nothing, kwargs)
+    u0 = promote_u0(u0, p, nothing)
+    return prob, u0, p
+end
+
 """
     get_concrete_problem(prob; kwargs...)
 
@@ -1044,14 +1057,7 @@ specialization policy. Solver packages can use this developer API before constru
 cache or composing nonlinear subproblems.
 """
 function get_concrete_problem(prob::NonlinearProblem; kwargs...)
-    oldprob = prob
-    prob = get_updated_symbolic_problem(get_root_indp(prob), prob; kwargs...)
-    if prob !== oldprob
-        kwargs = (; kwargs..., u0 = SII.state_values(prob), p = SII.parameter_values(prob))
-    end
-    p = get_concrete_p(prob, kwargs)
-    u0 = get_concrete_u0(prob, true, nothing, kwargs)
-    u0 = promote_u0(u0, p, nothing)
+    prob, u0, p = _prepare_concrete_state(prob, kwargs)
     prob = remake(prob; u0, p, prob.lb, prob.ub)
     return maybe_wrap_f(prob)
 end

@@ -300,6 +300,24 @@ function _sweep_apply_initial_post!(dst, u0, p, post, ::Val{iip}) where {iip}
     end
 end
 
+function _anchor_snapshot(x)
+    (x === SciMLBase.NullParameters() || isbitstype(typeof(x))) && return x
+    Utils.can_setindex(x) && return Utils.recursivecopy(x)
+    x isa Union{Tuple, NamedTuple} && return map(_anchor_snapshot, x)
+    return deepcopy(x)
+end
+
+function _anchor_snapshot!(dst, src)
+    if Utils.can_setindex(dst) && dst !== src && typeof(dst) === typeof(src) &&
+            axes(dst) == axes(src)
+        Utils.recursivecopy!(dst, src)
+        return dst
+    end
+    return _anchor_snapshot(src)
+end
+
+_anchor_matches(snap, live) = isequal(snap, live)
+
 @concrete mutable struct HomotopySweepCache
     prob <: SciMLBase.HomotopyProblem
     alg
@@ -315,6 +333,8 @@ end
     cap_active::Bool
     tol_active::Bool
     anchor_guess_ready::Bool
+    anchor_u0
+    anchor_p
 end
 
 # λ-fixing wrapper for the user's analytic Jacobian `jac(u, p, λ)` / `jac(J, u, p, λ)`,
@@ -576,17 +596,18 @@ function _sweep_exempt_solve(
     ) where {uType, iip}
     fixλ = FixLambda(prob.f, λfix)
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
+    inner_prob = NonlinearProblem{iip}(fλ, copy(uguess), prob.p)
     post = get_postcondition(prob, kwargs)
-    u0_promoted = promote_u0(uguess, prob.p, nothing)
-    u0_exempt = if post === nothing
-        copy(u0_promoted)
-    else
+    if post !== nothing
+        _check_nonlinear_kwargs(prob, kwargs)
         _check_postcondition_support(inner, prob, kwargs)
-        _sweep_apply_initial_post!(
-            copy(u0_promoted), u0_promoted, prob.p, post, Val(iip)
+        inner_prob, u0_concrete, p_concrete = _prepare_concrete_state(inner_prob, kwargs)
+        u0_exempt = _sweep_apply_initial_post!(
+            copy(u0_concrete), u0_concrete,
+            SciMLBase.unwrap_parameters(p_concrete), post, Val(iip)
         )
+        inner_prob = remake(inner_prob; u0 = u0_exempt, p = p_concrete)
     end
-    inner_prob = NonlinearProblem{iip}(fλ, u0_exempt, prob.p)
     overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
     return solve(inner_prob, inner, args...; prob.kwargs..., kwargs..., overrides...)
 end
@@ -598,8 +619,11 @@ function _build_sweep_inner_cache(
     ) where {uType, iip}
     post = get_postcondition(prob, kwargs)
     if post !== nothing
+        _check_nonlinear_kwargs(prob, kwargs)
         _check_postcondition_support(alg.inner, prob, kwargs)
-        guess = _sweep_apply_initial_post!(guess, prob.u0, prob.p, post, Val(iip))
+        guess = _sweep_apply_initial_post!(
+            guess, prob.u0, SciMLBase.unwrap_parameters(prob.p), post, Val(iip)
+        )
     end
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
@@ -637,10 +661,14 @@ function _homotopy_sweep_init(
     inner_cache, guess = _build_sweep_inner_cache(
         prob, alg, args, kwargs, fixλ, guess, budget, cap_active, tol_active
     )
+    has_post = get_postcondition(prob, kwargs) !== nothing
+    anchor_u0 = has_post ? _anchor_snapshot(prob.u0) : nothing
+    anchor_p = has_post ? _anchor_snapshot(prob.p) : nothing
 
     return HomotopySweepCache(
         prob, alg, args, (; kwargs...), fixλ, inner_cache,
-        u, u_prev, guess, virtual, budget, cap_active, tol_active, true
+        u, u_prev, guess, virtual, budget, cap_active, tol_active,
+        has_post, anchor_u0, anchor_p
     )
 end
 
@@ -669,26 +697,46 @@ function SciMLBase.reinit!(
         )
         old_post = get_postcondition(cache.prob, cache.kwargs)
         new_post = get_postcondition(prob, merged_kwargs)
-        cache.kwargs = merged_kwargs
-        cache.budget = first(
+        new_budget = first(
             _tracking_budget(cache.alg.tracking_maxiters, prob.kwargs, merged_kwargs)
         )
+        old_λ = cache.fixλ.λ
         cache.fixλ.λ = float(first(prob.λspan))
-        if new_post !== old_post
-            guess = _sweep_warmstart!(cache.guess, u0)
-            cache.inner_cache, cache.guess = _build_sweep_inner_cache(
-                prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
-                guess, cache.budget, cache.cap_active, cache.tol_active
-            )
-        else
-            guess = new_post === nothing ? _sweep_warmstart!(cache.guess, u0) :
-                _sweep_apply_initial_post!(
-                    cache.guess, u0, p, new_post, Val(SciMLBase.isinplace(prob))
+        try
+            if new_post !== old_post
+                guess = _sweep_warmstart!(copy(cache.guess), u0)
+                new_inner_cache, new_guess = _build_sweep_inner_cache(
+                    prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
+                    guess, new_budget, cache.cap_active, cache.tol_active
                 )
-            cache.guess = guess
-            SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
+                cache.inner_cache = new_inner_cache
+                cache.guess = new_guess
+            else
+                guess = if new_post === nothing
+                    _sweep_warmstart!(cache.guess, u0)
+                else
+                    _check_nonlinear_kwargs(prob, merged_kwargs)
+                    _sweep_apply_initial_post!(
+                        cache.guess, u0, SciMLBase.unwrap_parameters(p), new_post,
+                        Val(SciMLBase.isinplace(prob))
+                    )
+                end
+                cache.guess = guess
+                SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
+            end
+        catch
+            cache.fixλ.λ = old_λ
+            rethrow()
         end
-        cache.anchor_guess_ready = true
+        cache.kwargs = merged_kwargs
+        cache.budget = new_budget
+        if new_post !== nothing
+            cache.anchor_u0 = _anchor_snapshot!(cache.anchor_u0, u0)
+            cache.anchor_p = _anchor_snapshot!(cache.anchor_p, p)
+            cache.anchor_guess_ready = true
+        else
+            cache.anchor_guess_ready = false
+        end
     else
         cache.anchor_guess_ready = false
     end
@@ -743,16 +791,20 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
     u_prev = _sweep_warmstart!(sweep_cache.u_prev, prob.u0)
     virtual = sweep_cache.virtual
     fixλ.λ = λ
-    guess_ready = sweep_cache.anchor_guess_ready
+    post = get_postcondition(prob, kwargs)
+    guess_ready = sweep_cache.anchor_guess_ready && post !== nothing &&
+        _anchor_matches(sweep_cache.anchor_u0, prob.u0) &&
+        _anchor_matches(sweep_cache.anchor_p, prob.p)
     sweep_cache.anchor_guess_ready = false
     guess = if guess_ready
         sweep_cache.guess
+    elseif post === nothing
+        _sweep_warmstart!(sweep_cache.guess, prob.u0)
     else
-        post = get_postcondition(prob, kwargs)
-        post === nothing ? _sweep_warmstart!(sweep_cache.guess, prob.u0) :
-            _sweep_apply_initial_post!(
-                sweep_cache.guess, prob.u0, prob.p, post, Val(SciMLBase.isinplace(prob))
-            )
+        _sweep_apply_initial_post!(
+            sweep_cache.guess, prob.u0, SciMLBase.unwrap_parameters(prob.p), post,
+            Val(SciMLBase.isinplace(prob))
+        )
     end
     if !tol_active
         SciMLBase.reinit!(inner_cache, guess; prob.p)

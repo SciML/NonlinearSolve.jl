@@ -168,10 +168,16 @@ end
 
 function CommonSolve.solve(
         prob::SciMLBase.HomotopyProblem{uType, iip}, alg::HomotopyPolyAlgorithm,
-        args...; kwargs...
+        args...; u0 = nothing, p = nothing, kwargs...
     ) where {uType, iip}
     isempty(alg.algs) &&
         throw(ArgumentError("HomotopyPolyAlgorithm requires at least one algorithm"))
+    outer_prob = prob
+    _u0 = u0 === nothing ? prob.u0 : u0
+    _p = p === nothing ? prob.p : p
+    if _u0 !== prob.u0 || _p !== prob.p
+        prob = SciMLBase.remake(prob; u0 = _u0, p = _p)
+    end
     nstages = length(alg.algs)
     λ0, λ1 = prob.λspan
     # Handoff seed `(u_last, λ_h)` from the most recent partway-failed natural-parameter
@@ -196,7 +202,7 @@ function CommonSolve.solve(
                 # `Nothing` so the warm-handoff solution stays concretely typed (the
                 # inner stage solve infers as `Any`).
                 return build_solution_less_specialize(
-                    prob, stage, hsol.u, hsol.resid;
+                    outer_prob, stage, hsol.u, hsol.resid;
                     hsol.retcode, original = hsol, hsol.stats,
                     alg.store_original
                 )
@@ -230,7 +236,13 @@ function CommonSolve.solve(
         else
             CommonSolve.solve(prob, stage, args...; kwargs...)
         end
-        (SciMLBase.successful_retcode(sol) || i == nstages) && return sol
+        if SciMLBase.successful_retcode(sol) || i == nstages
+            prob === outer_prob && return sol
+            return build_solution_less_specialize(
+                outer_prob, stage, sol.u, sol.resid;
+                sol.retcode, original = sol.original, sol.stats, alg.store_original
+            )
+        end
     end
     return
 end

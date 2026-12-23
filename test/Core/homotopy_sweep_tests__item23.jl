@@ -122,3 +122,94 @@ let
     @test sz.u ≈ [3.0] atol = 1.0e-9
     @test maximum(abs, sz.resid) < 1.0e-9
 end
+
+# Mutating aliased `u0` (or `(u0, p)`) after `init` or keyword `reinit!` must follow the
+# live anchor on the FIRST `solve!`, both without and with a postcondition.
+let
+    f_sq(u, p, λ) = u .^ 2 .- (1 + λ)
+    alias_u0 = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = true)
+    alias_both = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = true, alias_p = true)
+
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), nsteps = 2),
+            KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 2, strict = false),
+        )
+        # After init
+        x1 = [-1.0]
+        c1 = init(
+            HomotopyProblem(f_sq, x1), alg; alias = alias_u0, abstol = 1.0e-10
+        )
+        x1[1] = 1.0
+        u_first = copy(solve!(c1).u)
+        u_second = copy(solve!(c1).u)
+        @test u_first ≈ [sqrt(2.0)] atol = 1.0e-8
+        @test u_second ≈ [sqrt(2.0)] atol = 1.0e-8
+
+        # After keyword reinit!
+        x2 = [-1.0]
+        c2 = init(
+            HomotopyProblem(f_sq, x2), alg; alias = alias_u0, abstol = 1.0e-10
+        )
+        reinit!(c2, x2; abstol = 1.0e-9)
+        x2[1] = 1.0
+        u_kw1 = copy(solve!(c2).u)
+        u_kw2 = copy(solve!(c2).u)
+        @test u_kw1 ≈ [sqrt(2.0)] atol = 1.0e-8
+        @test u_kw2 ≈ [sqrt(2.0)] atol = 1.0e-8
+
+        # Log residual with aliased `(u0, p)` mutated together, with identity corrector
+        h_log(u, p, λ) = [log(u[1] - p[1]) - λ]
+        id_post = (u, v, p, c) -> u
+        u_log = [1.0]
+        p_log = [0.0]
+        c_log = init(
+            HomotopyProblem(h_log, u_log, p_log), alg;
+            alias = alias_both, postcondition = id_post, abstol = 1.0e-10,
+        )
+        u_log[1] = 4.0
+        p_log[1] = 3.0
+        s_log = solve!(c_log)
+        @test SciMLBase.successful_retcode(s_log)
+        @test s_log.u ≈ [3.0 + exp(1.0)] atol = 1.0e-8
+    end
+end
+
+mutable struct GuardedCountingPost
+    init_calls::Int
+    step_calls::Int
+    reject_negative::Bool
+end
+function (gp::GuardedCountingPost)(u, uprev, p, cache)
+    if cache === nothing
+        gp.reject_negative && p[1] < 0 && error("negative parameter rejected")
+        gp.init_calls += 1
+    else
+        gp.step_calls += 1
+    end
+    return nothing
+end
+
+# Rejected callback replacement: if a new postcondition throws during `reinit!`, the cache
+# must keep the old active corrector metadata so a subsequent retry installs the new one
+# on both initial calls and step updates.
+let
+    pA = GuardedCountingPost(0, 0, false)
+    pB = GuardedCountingPost(0, 0, true)
+    alg = HomotopySweep(; inner = NewtonRaphson(), adaptive = false, nsteps = 4)
+    cache = init(prob, alg; postcondition = pA)
+    @test SciMLBase.successful_retcode(solve!(cache))
+    @test pA.init_calls == 1 && pA.step_calls > 0
+
+    pA.init_calls = 0
+    pA.step_calls = 0
+    @test_throws ErrorException reinit!(cache, [4.0]; p = [-1.0], postcondition = pB)
+
+    reinit!(cache, [9.0]; p = [9.0], postcondition = pB)
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u[1] ≈ 3.0 atol = 1.0e-8
+    @test pA.init_calls == 0
+    @test pA.step_calls == 0
+    @test pB.init_calls == 1
+    @test pB.step_calls > 0
+end

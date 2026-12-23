@@ -283,6 +283,8 @@ contract:
   - Use `NonlinearSolveBase.get_homotopy_lambda(cache)` to inspect the active `λ`
     (returning `nothing` outside homotopy solves or during the initial-guess call) — for
     example, to disable a limiter at `λ == 0` when the simplified problem is linear.
+  - Strong limiting can exhaust the default ten tracking iterations. Increase
+    `tracking_maxiters` or pass `maxiters` to override the cap.
 
 ## Semantics and caveats
 

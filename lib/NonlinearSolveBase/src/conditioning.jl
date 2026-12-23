@@ -252,9 +252,13 @@ function transform_conditioned_problem(prob, alg, kwargs)
         prob.u0
     elseif SciMLBase.isinplace(prob)
         u0c = copy(prob.u0)
-        _apply_postcondition!!(post, u0c, prob.u0, prob.p, nothing, Val(true))
+        _apply_postcondition!!(
+            post, u0c, prob.u0, SciMLBase.unwrap_parameters(prob.p), nothing, Val(true)
+        )
     else
-        _apply_postcondition!!(post, prob.u0, prob.u0, prob.p, nothing, Val(false))
+        _apply_postcondition!!(
+            post, prob.u0, prob.u0, SciMLBase.unwrap_parameters(prob.p), nothing, Val(false)
+        )
     end
 
     if pre === nothing || (hasfield(typeof(prob.f), :f) && prob.f.f isa PreconditionWrapper)
@@ -296,7 +300,7 @@ function apply_postcondition!!(u, u_prev, cache)
     post = get_postcondition(cache)
     post === nothing && return u
     iip = Val(SciMLBase.isinplace(cache.prob))
-    p = hasfield(typeof(cache), :p) ? SciMLBase.unwrap_parameters(cache.p) : cache.prob.p
+    p = SciMLBase.unwrap_parameters(hasfield(typeof(cache), :p) ? cache.p : cache.prob.p)
     bw = bounded_wrapper(cache)
     (bw === nothing || postcondition_space(post) === PostconditionSpace.Transformed) &&
         return _apply_postcondition!!(post, u, u_prev, p, cache, iip)

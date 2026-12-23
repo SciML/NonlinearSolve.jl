@@ -230,4 +230,39 @@ let
     @test ForwardDiff.derivative(root_h_iip, 3.0) ≈ 0.25 atol = 1.0e-8
     @test ForwardDiff.derivative(root_h_iip, 3.0) ≈
         ForwardDiff.derivative(root_n_iip, 3.0) atol = 1.0e-8
+
+    # Integer initial guesses must be concretized to floating point before initial guards run
+    f_log_iip!(r, u, p, λ) = (r[1] = log(u[1]) - λ; nothing)
+    u0_int_iip = [-1]
+    seen_eltype_iip = DataType[]
+    int_guard_iip! = (u, v, p, c) -> begin
+        push!(seen_eltype_iip, eltype(u))
+        u[1] = max(u[1], 0.5)
+        return nothing
+    end
+    sol_int_iip = solve(
+        HomotopyProblem(f_log_iip!, u0_int_iip), NewtonRaphson();
+        postcondition = int_guard_iip!, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_int_iip)
+    @test sol_int_iip.u ≈ [exp(1.0)] atol = 1.0e-8
+    @test !isempty(seen_eltype_iip)
+    @test all(T -> T <: AbstractFloat, seen_eltype_iip)
+    @test u0_int_iip == [-1]
+
+    u0_int_oop = [-1]
+    seen_eltype_oop = DataType[]
+    int_guard_oop = (u, v, p, c) -> begin
+        push!(seen_eltype_oop, eltype(u))
+        return [max(u[1], 0.5)]
+    end
+    sol_int_oop = solve(
+        HomotopyProblem(f_log, u0_int_oop), NewtonRaphson();
+        postcondition = int_guard_oop, abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_int_oop)
+    @test sol_int_oop.u ≈ [exp(1.0)] atol = 1.0e-8
+    @test !isempty(seen_eltype_oop)
+    @test all(T -> T <: AbstractFloat, seen_eltype_oop)
+    @test u0_int_oop == [-1]
 end
