@@ -44,6 +44,10 @@ using SciMLBase: SciMLBase, AbstractNonlinearProblem, NLStats, ReturnCode,
 using SciMLLogging: @SciMLMessage, None, AbstractVerbosityPreset
 using SciMLOperators: SciMLOperators, AbstractSciMLOperator
 
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
+    nothing
+
 include("reset_conditions.jl")
 include("structure.jl")
 include("initialization.jl")
@@ -53,6 +57,9 @@ include("lbroyden.jl")
 include("klement.jl")
 
 include("solve.jl")
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
+    include("alg_specs.jl")
+end
 
 @setup_workload begin
     nonlinear_functions = (

@@ -131,7 +131,7 @@ function construct_jacobian_cache(
     J_destination = jacobian_destination(J, autodiff)
     computed_at_construction = op_jac === nothing && needs_jac &&
         f.jac_prototype === nothing && !has_analytic_jac
-    construction_parameters = computed_at_construction ? snapshot_construction_parameters(p) : nothing
+    construction_parameters = snapshot_construction_parameters(p, computed_at_construction)
     return JacobianCache(
         J, J_destination, f, fu_cache, p, stats, autodiff, di_extras,
         computed_at_construction, construction_parameters
@@ -189,7 +189,7 @@ jacobian_destination(J, autodiff) = J
     autodiff
     di_extras
     computed_at_construction::Bool
-    construction_parameters::Union{Nothing, Some}
+    construction_parameters
 end
 
 function InternalAPI.reinit!(cache::JacobianCache; p = cache.p, kwargs...)
@@ -257,24 +257,39 @@ end
 # table at construction costs more than the first-step Jacobian reuse saves.
 const MAX_SNAPSHOT_BYTES = 1024
 
-function snapshot_construction_parameters(p)
-    return is_parameter_value_type(typeof(p)) ? Some(p) : nothing
-end
-function snapshot_construction_parameters(p::Array)
-    return is_parameter_value_type(eltype(p)) && sizeof(p) <= MAX_SNAPSHOT_BYTES ?
-        Some(copy(p)) : nothing
+# The snapshot type depends only on `typeof(p)`, so the `JacobianCache` type is inferable
+# and reading the snapshot in the first step neither boxes nor dispatches dynamically.
+struct ParameterSnapshot{P}
+    value::Union{Nothing, P}
 end
 
-function is_parameter_value_type(::Type{T}) where {T}
-    return isbitstype(T) && !(T <: Ptr) && all(is_parameter_value_type, fieldtypes(T))
+function snapshot_construction_parameters(p::P, computed::Bool) where {P}
+    return ParameterSnapshot{P}(computed && is_parameter_value_type(P) ? p : nothing)
+end
+function snapshot_construction_parameters(p::P, computed::Bool) where {P <: Array}
+    keep = computed && is_parameter_value_type(eltype(p)) && sizeof(p) <= MAX_SNAPSHOT_BYTES
+    return ParameterSnapshot{P}(keep ? copy(p) : nothing)
+end
+
+function _is_parameter_value_type(T)
+    return isbitstype(T) && !(T <: Ptr) && all(_is_parameter_value_type, fieldtypes(T))
+end
+# Walking `fieldtypes` at runtime costs hundreds of nanoseconds for a struct parameter such
+# as an `SVector`, so the check is resolved once per type when the method is compiled.
+@generated function is_parameter_value_type(::Type{T}) where {T}
+    return _is_parameter_value_type(T)
 end
 
 construction_parameters_match(p, ::Nothing) = false
-construction_parameters_match(p, snapshot::Some) = p === something(snapshot)
+function construction_parameters_match(p, snapshot::ParameterSnapshot)
+    original = snapshot.value
+    return original !== nothing && p === original
+end
 function construction_parameters_match(
-        p::Array{T, N}, snapshot::Some{Array{T, N}}
+        p::Array{T, N}, snapshot::ParameterSnapshot{Array{T, N}}
     ) where {T, N}
-    original = something(snapshot)
+    original = snapshot.value
+    original === nothing && return false
     return size(p) == size(original) && all(i -> p[i] === original[i], eachindex(p))
 end
 

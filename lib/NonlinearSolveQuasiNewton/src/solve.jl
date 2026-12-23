@@ -402,11 +402,16 @@ function InternalAPI.step!(
     end
 
     if !descent_result.linsolve_success
-        if new_jacobian && cache.steps_since_last_reset == 0
-            # Extremely pathological case. Jacobian was just reset and linear solve
-            # failed. Should ideally never happen in practice unless true jacobian init
+        if (new_jacobian && cache.steps_since_last_reset == 0) || cache.nsteps == 0
+            # Extremely pathological case. Jacobian was just initialized/reset and linear
+            # solve failed. Should ideally never happen in practice unless true jacobian init
             # is used.
-            cache.retcode = ReturnCode.InternalLinearSolveFailed
+            cache.retcode = if hasfield(typeof(descent_result), :linsolve_retcode) &&
+                    descent_result.linsolve_retcode === SINGULAR_RETCODE
+                descent_result.linsolve_retcode
+            else
+                ReturnCode.InternalLinearSolveFailed
+            end
             cache.force_stop = true
             return
         else

@@ -84,6 +84,9 @@ include("lbroyden.jl")
 include("raphson.jl")
 include("trust_region.jl")
 include("simple_homotopy_sweep.jl")
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
+    include("alg_specs.jl")
+end
 
 # By Pass the highlevel checks for NonlinearProblem for Simple Algorithms
 function CommonSolve.solve(

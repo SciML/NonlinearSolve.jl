@@ -462,7 +462,12 @@ function InternalAPI.step!(
     if !descent_result.linsolve_success
         if new_jacobian
             # Jacobian Information is current and linear solve failed terminate the solve
-            cache.retcode = ReturnCode.InternalLinearSolveFailed
+            cache.retcode = if hasfield(typeof(descent_result), :linsolve_retcode) &&
+                    descent_result.linsolve_retcode === SINGULAR_RETCODE
+                descent_result.linsolve_retcode
+            else
+                ReturnCode.InternalLinearSolveFailed
+            end
             cache.force_stop = true
             return
         else
@@ -535,7 +540,7 @@ function InternalAPI.step!(
             end
         elseif cache.globalization isa Val{:None}
             @static_timeit cache.timer "step" begin
-                @bb axpy!(1, δu, cache.u)
+                @bb cache.u .+= δu
                 cache.u = NonlinearSolveBase.apply_postcondition!!(
                     cache.u, cache.u_cache, cache
                 )
@@ -565,7 +570,11 @@ function InternalAPI.step!(
     end
 
     update_trace!(cache, α)
-    @bb copyto!(cache.u_cache, cache.u)
+    # A deferred step implies a residual-only termination mode, which leaves a postcondition
+    # as the only reader of the previous iterate after the first step.
+    if !defer_residual || NonlinearSolveBase.get_postcondition(cache) !== nothing
+        @bb copyto!(cache.u_cache, cache.u)
+    end
 
     NonlinearSolveBase.callback_into_cache!(cache)
 

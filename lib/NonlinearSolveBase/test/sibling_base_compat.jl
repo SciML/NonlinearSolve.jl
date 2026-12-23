@@ -17,3 +17,19 @@ import Pkg
         @test !(v"2.57.1" in spec)
     end
 end
+
+@testset "SimpleNonlinearSolve compatibility requires NonlinearSolveBase 2.59" begin
+    repo_lib = normpath(@__DIR__, "..", "..")
+    base_version = VersionNumber(
+        TOML.parsefile(joinpath(repo_lib, "NonlinearSolveBase", "Project.toml"))["version"],
+    )
+    compat = TOML.parsefile(
+        joinpath(repo_lib, "SimpleNonlinearSolve", "Project.toml"),
+    )["compat"]["NonlinearSolveBase"]
+    spec = Pkg.Types.semver_spec(compat)
+    @test base_version in spec
+    @test !(v"2.57.0" in spec)
+    @test !(v"2.57.1" in spec)
+    @test !(v"2.58.0" in spec)
+    @test !(v"2.58.3" in spec)
+end
