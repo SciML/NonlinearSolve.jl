@@ -27,11 +27,11 @@ struct Brent <: AbstractBracketingAlgorithm end
     return (; a, fa, b, fb, c, fc, d, e)
 end
 
-function init_bracketing_state(::Brent, left, right, fl, fr, abstol)
+@inline function init_bracketing_state(::Brent, left, right, fl, fr, abstol)
     return _brent_normalize(left, fl, right, fr, right, fr, right - left, right - left)
 end
 
-function propose_step(::Brent, left, right, fl, fr, state, abstol)
+@inline function propose_step(::Brent, left, right, fl, fr, state, abstol)
     (; a, fa, b, fb, c, fc, d, e) = state
     xm = (c - b) / 2
     tol1 = 2 * eps(b) + abstol
@@ -78,7 +78,7 @@ function propose_step(::Brent, left, right, fl, fr, state, abstol)
     return t, (; d, e)
 end
 
-function accept_step(::Brent, left, right, fl, fr, t, ft, state, meta)
+@inline function accept_step(::Brent, left, right, fl, fr, t, ft, state, meta)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     new_state = _brent_normalize(
         state.b, state.fb, t, ft, state.c, state.fc, meta.d, meta.e
@@ -86,7 +86,7 @@ function accept_step(::Brent, left, right, fl, fr, t, ft, state, meta)
     return left, right, fl, fr, new_state
 end
 
-function on_external_step(::Brent, left, right, fl, fr, t, ft, state)
+@inline function on_external_step(::Brent, left, right, fl, fr, t, ft, state)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     new_state = _brent_normalize(
         state.b, state.fb, t, ft, state.c, state.fc, t - state.b, state.d

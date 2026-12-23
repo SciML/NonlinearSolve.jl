@@ -8,11 +8,11 @@ algorithm 4.1 because, in certain sense, the second algorithm(4.2) is an optimal
 """
 struct Alefeld <: AbstractBracketingAlgorithm end
 
-function init_bracketing_state(::Alefeld, left, right, fl, fr, abstol)
+@inline function init_bracketing_state(::Alefeld, left, right, fl, fr, abstol)
     return (; d = left, fd = fl, e = left, fe = fl, first_step = true)
 end
 
-function on_external_step(::Alefeld, left, right, fl, fr, t, ft, state)
+@inline function on_external_step(::Alefeld, left, right, fl, fr, t, ft, state)
     if same_signs(fl, ft)
         d_new, fd_new = left, fl
         left, fl = t, ft
@@ -30,7 +30,7 @@ end
     return clamp_interior(cT, left, right)
 end
 
-function _alefeld_interp(a, fa, b, fb, d, fd, e, fe, k)
+@inline function _alefeld_interp(a, fa, b, fb, d, fd, e, fe, k)
     if fa == fb || fa == fd || fa == fe || fb == fd || fb == fe || fd == fe
         return Impl.newton_quadratic(a, fa, b, fb, d, fd, k)
     end
@@ -41,9 +41,7 @@ function _alefeld_interp(a, fa, b, fb, d, fd, e, fe, k)
     return c
 end
 
-function bracketing_step(
-        ::Alefeld, f::F, a, b, fa, fb, state, abstol; stop_width = 2 * abstol
-    ) where {F}
+@inline function _alefeld_step(f::F, a, b, fa, fb, state, stop_width) where {F}
     (; d, fd, e, fe, first_step) = state
     if nextfloat(a) == b
         return a, b, fa, fb, a, fa, state, ReturnCode.FloatingPointLimit
@@ -115,6 +113,10 @@ function bracketing_step(
     end
 
     return a, b, fa, fb, last_c, last_fc, (; d, fd, e, fe, first_step = false), ReturnCode.Default
+end
+
+@inline function bracketing_step(::Alefeld, f::F, a, b, fa, fb, state, abstol) where {F}
+    return _alefeld_step(f, a, b, fa, fb, state, 2 * abstol)
 end
 
 @inline function post_step_check(

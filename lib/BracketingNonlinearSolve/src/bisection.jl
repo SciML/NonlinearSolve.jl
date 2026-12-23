@@ -19,9 +19,9 @@ A common bisection method.
     exact_right::Bool = false
 end
 
-propose_step(::Bisection, left, right, fl, fr, ::Nothing, abstol) = (safe_midpoint(left, right), nothing)
+@inline propose_step(::Bisection, left, right, fl, fr, ::Nothing, abstol) = (safe_midpoint(left, right), nothing)
 
-function accept_step(::Bisection, left, right, fl, fr, t, ft, ::Nothing, ::Nothing)
+@inline function accept_step(::Bisection, left, right, fl, fr, t, ft, ::Nothing, ::Nothing)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     return left, right, fl, fr, nothing
 end

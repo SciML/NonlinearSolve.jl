@@ -60,7 +60,7 @@ See [`NewtonBracket`](@ref) for details.
 const NewtonBisection = NewtonBracket{Bisection}
 NewtonBracket{Bisection}() = NewtonBracket(Bisection())
 
-function prepare_derivative(::NewtonBracket, prob)
+@inline function prepare_derivative(::NewtonBracket, prob)
     SciMLBase.has_jac(prob.f) || throw(
         ArgumentError(
             "`NewtonBracket` needs the derivative of `f`, given as \
@@ -75,7 +75,7 @@ end
     return convert(T, left), convert(T, right)
 end
 
-function init_bracketing_state(
+@inline function init_bracketing_state(
         alg::NewtonBracket, left, right, fl, fr, abstol, df, dfl, dfr
     )
     inner = init_bracketing_state(alg.alg, left, right, fl, fr, abstol)
@@ -86,8 +86,8 @@ function init_bracketing_state(
     return (; inner, df, x, fx, dfx, last_step = T(Inf), older_step = T(Inf), k = one(T), first = true)
 end
 
-@inline function _fallback_step(alg::Alefeld, f::F, left, right, fl, fr, state, abstol) where {F}
-    return bracketing_step(alg, f, left, right, fl, fr, state, abstol; stop_width = abstol)
+@inline function _fallback_step(::Alefeld, f::F, left, right, fl, fr, state, abstol) where {F}
+    return _alefeld_step(f, left, right, fl, fr, state, abstol)
 end
 @inline function _fallback_step(alg, f::F, left, right, fl, fr, state, abstol) where {F}
     return bracketing_step(alg, f, left, right, fl, fr, state, abstol)
@@ -108,7 +108,7 @@ end
     return false, left, fl, ReturnCode.Default
 end
 
-function bracketing_step(alg::NewtonBracket, f::F, left, right, fl, fr, state, abstol) where {F}
+@inline function bracketing_step(alg::NewtonBracket, f::F, left, right, fl, fr, state, abstol) where {F}
     (; inner, df, x, fx, dfx, last_step, older_step, k, first) = state
     first || (dfx = df(x))   # only here, as no step uses it at the last point
 

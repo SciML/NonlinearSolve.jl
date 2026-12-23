@@ -5,9 +5,9 @@ A non-allocating regula falsi method.
 """
 struct Falsi <: AbstractBracketingAlgorithm end
 
-init_bracketing_state(::Falsi, left, right, fl, fr, abstol) = false
+@inline init_bracketing_state(::Falsi, left, right, fl, fr, abstol) = false
 
-function propose_step(::Falsi, left, right, fl, fr, bisecting::Bool, abstol)
+@inline function propose_step(::Falsi, left, right, fl, fr, bisecting::Bool, abstol)
     bisecting && return safe_midpoint(left, right), true
     mid = (fr * left - fl * right) / (fr - fl)
     for _ in 1:10
@@ -19,7 +19,7 @@ function propose_step(::Falsi, left, right, fl, fr, bisecting::Bool, abstol)
     return mid, false
 end
 
-function accept_step(::Falsi, left, right, fl, fr, t, ft, _, bisecting::Bool, abstol)
+@inline function accept_step(::Falsi, left, right, fl, fr, t, ft, _, bisecting::Bool, abstol)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     return left, right, fl, fr, bisecting || abs(ft) < abstol
 end

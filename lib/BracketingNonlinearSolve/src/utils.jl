@@ -64,6 +64,15 @@ with the exact-solution return codes `(exact_left, exact_right)` matching the or
 order of `tspan`. Any iterable with exactly two entries works; a third entry is an error,
 raised before the residual is evaluated.
 """
+@inline function ordered_bracket_endpoints(tspan::Tuple{Any, Any})
+    a, b = promote(tspan[1], tspan[2])
+    exact = (ReturnCode.ExactSolutionLeft, ReturnCode.ExactSolutionRight)
+    exact_left, exact_right = a <= b ? exact : reverse(exact)
+    # Mooncake has rules for `min` and `max` but not for `minmax`, which on aarch64 is an
+    # `llvmcall` in Julia 1.10 and 1.11: https://github.com/chalk-lab/Mooncake.jl/issues/1517
+    return min(a, b), max(a, b), exact_left, exact_right
+end
+
 function ordered_bracket_endpoints(tspan)
     next1 = iterate(tspan)
     next1 === nothing && throw(bracket_arity_error())

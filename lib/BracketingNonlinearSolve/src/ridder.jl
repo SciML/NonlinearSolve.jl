@@ -5,7 +5,7 @@ A non-allocating ridder method.
 """
 struct Ridder <: AbstractBracketingAlgorithm end
 
-function bracketing_step(::Ridder, f::F, left, right, fl, fr, ::Nothing, abstol) where {F}
+@inline function bracketing_step(::Ridder, f::F, left, right, fl, fr, ::Nothing, abstol) where {F}
     mid = safe_midpoint(left, right)
     if mid == left || mid == right
         return left, right, fl, fr, left, fl, nothing, ReturnCode.FloatingPointLimit
@@ -15,8 +15,13 @@ function bracketing_step(::Ridder, f::F, left, right, fl, fr, ::Nothing, abstol)
     iszero(fm) && return mid, mid, fm, fm, mid, fm, nothing, ReturnCode.Success
     isnan(fm) && return left, right, fl, fr, mid, fm, nothing, ReturnCode.Failure
 
-    scale = max(abs(fl), abs(fm), abs(fr))
-    s = scale * sqrt((fm / scale)^2 - (fl / scale) * (fr / scale))
+    d = fm * fm - fl * fr
+    if isfinite(d) && !iszero(d)
+        s = sqrt(d)
+    else
+        scale = max(abs(fl), abs(fm), abs(fr))
+        s = scale * sqrt((fm / scale)^2 - (fl / scale) * (fr / scale))
+    end
     if iszero(s) || isnan(s)
         return left, right, fl, fr, mid, fm, nothing, ReturnCode.Failure
     end
@@ -40,4 +45,15 @@ function bracketing_step(::Ridder, f::F, left, right, fl, fr, ::Nothing, abstol)
     end
 
     return left, right, fl, fr, x, fx, nothing, ReturnCode.Default
+end
+
+@inline function post_step_check(
+        ::Ridder, old_left, old_right, left, right, fl, fr, t, ft, state, abstol
+    )
+    if right - left < abstol
+        return true, t, ft, left, right, ReturnCode.Success
+    elseif abs((old_right - old_left) / 2) < abstol
+        return true, t, ft, old_left, old_right, ReturnCode.Success
+    end
+    return false, t, ft, left, right, ReturnCode.Default
 end

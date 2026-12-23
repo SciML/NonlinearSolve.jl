@@ -33,7 +33,7 @@ struct ModAB <: AbstractBracketingAlgorithm end
     return convert(T, left), convert(T, right)
 end
 
-function init_bracketing_state(::ModAB, left, right, fl, fr, abstol)
+@inline function init_bracketing_state(::ModAB, left, right, fl, fr, abstol)
     return (;
         bisecting = true,
         side = 0, # tracks the side that has moved at the previous iteration
@@ -44,12 +44,12 @@ function init_bracketing_state(::ModAB, left, right, fl, fr, abstol)
     )
 end
 
-function propose_step(::ModAB, left, right, fl, fr, state, abstol)
+@inline function propose_step(::ModAB, left, right, fl, fr, state, abstol)
     t = state.bisecting ? safe_midpoint(left, right) : safe_secant(left, state.y1, right, state.y2)
     return t, nothing
 end
 
-function bracketing_step(alg::ModAB, f::F, left, right, fl, fr, state, abstol) where {F}
+@inline function bracketing_step(alg::ModAB, f::F, left, right, fl, fr, state, abstol) where {F}
     t, _ = propose_step(alg, left, right, fl, fr, state, abstol)
     t = convert(typeof(left), t)
     ft = t == left ? fl : t == right ? fr : f(t)
@@ -59,7 +59,7 @@ function bracketing_step(alg::ModAB, f::F, left, right, fl, fr, state, abstol) w
     return left, right, fl, fr, t, ft, state, ReturnCode.Default
 end
 
-function accept_step(::ModAB, left, right, fl, fr, t, ft, state, _)
+@inline function accept_step(::ModAB, left, right, fl, fr, t, ft, state, _)
     (; bisecting, side, threshold, y1, y2, yMin) = state
     C = 2 # Safety factor for threshold corresponding to 2 iterations (2^2 * 0.5)
     if bisecting
@@ -103,7 +103,7 @@ function accept_step(::ModAB, left, right, fl, fr, t, ft, state, _)
     return left, right, fl, fr, (; bisecting, side, threshold, y1, y2, yMin)
 end
 
-function on_external_step(::ModAB, left, right, fl, fr, t, ft, state)
+@inline function on_external_step(::ModAB, left, right, fl, fr, t, ft, state)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     new_state = (;
         state.bisecting,

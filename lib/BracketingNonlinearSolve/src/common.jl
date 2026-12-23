@@ -22,7 +22,7 @@ module Impl
         return ā, b̄, d
     end
 
-    function newton_quadratic(a, fa, b, fb, d, fd, k)
+    @inline function newton_quadratic(a, fa, b, fb, d, fd, k)
         A = ((fd - fb) / (d - b) - (fb - fa) / (b - a)) / (d - a)
         B = (fb - fa) / (b - a)
 
@@ -48,7 +48,7 @@ module Impl
         return newton_quadratic(a, f(a), b, f(b), d, f(d), k)
     end
 
-    function ipzero(a, fa, b, fb, c, fc, d, fd)
+    @inline function ipzero(a, fa, b, fb, c, fc, d, fd)
         Q₁₁ = (c - d) * fc / (fd - fc)
         Q₂₁ = (b - c) * fb / (fc - fb)
         Q₃₁ = (a - b) * fa / (fb - fa)
@@ -85,7 +85,7 @@ end
     return accept_step(alg, left, right, fl, fr, t, ft, state, meta)
 end
 
-function bracketing_step(alg, f::F, left, right, fl, fr, state, abstol) where {F}
+@inline function bracketing_step(alg, f::F, left, right, fl, fr, state, abstol) where {F}
     nextfloat(left) == right && return left, right, fl, fr, left, fl, state, ReturnCode.FloatingPointLimit
     t, meta = propose_step(alg, left, right, fl, fr, state, abstol)
     t = clamp_interior(t, left, right)
@@ -96,7 +96,7 @@ function bracketing_step(alg, f::F, left, right, fl, fr, state, abstol) where {F
     return left, right, fl, fr, t, ft, state, ReturnCode.Default
 end
 
-function on_external_step(alg, left, right, fl, fr, t, ft, state)
+@inline function on_external_step(alg, left, right, fl, fr, t, ft, state)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     return left, right, fl, fr, state
 end
@@ -123,11 +123,24 @@ end
     return left, fl, ReturnCode.MaxIters
 end
 
+@noinline function _throw_inplace(alg)
+    throw(AssertionError("`$(nameof(typeof(alg)))` only supports out-of-place problems."))
+end
+
+@noinline function _warn_non_enclosing(verbose)
+    @SciMLMessage(
+        "The interval is not an enclosing interval, opposite signs at the \
+    boundaries are required.",
+        verbose, :non_enclosing_interval
+    )
+    return nothing
+end
+
 function SciMLBase.__solve(
         prob::IntervalNonlinearProblem, alg::AbstractBracketingAlgorithm, args...;
         maxiters = 1000, abstol = nothing, verbose = NonlinearVerbosity(), kwargs...
     )
-    @assert !SciMLBase.isinplace(prob) "`$(nameof(typeof(alg)))` only supports out-of-place problems."
+    SciMLBase.isinplace(prob) && _throw_inplace(alg)
     verbose = normalize_verbose(verbose)
     df = prepare_derivative(alg, prob)
 
@@ -150,12 +163,8 @@ function SciMLBase.__solve(
 
     left, right = promote_bracket(alg, left, right, fl, fr)
 
-    if same_signs(fl, fr) || sign(fl) == sign(fr)
-        @SciMLMessage(
-            "The interval is not an enclosing interval, opposite signs at the \
-        boundaries are required.",
-            verbose, :non_enclosing_interval
-        )
+    if same_signs(fl, fr)
+        _warn_non_enclosing(verbose)
         return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
     end
 

@@ -56,7 +56,7 @@ function ITP(; scaled_k1::Real = 0.2, k2::Real = 2, n0::Int = 10)
     return ITP(scaled_k1, k2, n0)
 end
 
-function init_bracketing_state(alg::ITP, left, right, fl, fr, abstol)
+@inline function init_bracketing_state(alg::ITP, left, right, fl, fr, abstol)
     span = right - left
     k2 = alg.k2
     k1 = alg.scaled_k1 * span^(1 - k2) # k1 > 0
@@ -71,11 +71,12 @@ function init_bracketing_state(alg::ITP, left, right, fl, fr, abstol)
     return (; k1, k2, ϵ_s)
 end
 
-function propose_step(::ITP, left, right, fl, fr, state, abstol)
+@inline function propose_step(::ITP, left, right, fl, fr, state, abstol)
     span = right - left
     mid = safe_midpoint(left, right)
     r = max(zero(span), state.ϵ_s - span / 2)
-    x_f = safe_secant(left, fl, right, fr) # Interpolation Step
+    den = fl - fr
+    x_f = isfinite(den) ? left + span * (fl / den) : safe_secant(left, fl, right, fr) # Interpolation Step
     δ = max(state.k1 * span^state.k2, eps(x_f))
     diff = mid - x_f
     xt = ifelse(δ ≤ abs(diff), x_f + copysign(δ, diff), mid) # Truncation Step
@@ -83,12 +84,12 @@ function propose_step(::ITP, left, right, fl, fr, state, abstol)
     return xp, xt
 end
 
-function accept_step(::ITP, left, right, fl, fr, t, ft, state, _)
+@inline function accept_step(::ITP, left, right, fl, fr, t, ft, state, _)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     return left, right, fl, fr, (; state.k1, state.k2, ϵ_s = state.ϵ_s / 2)
 end
 
-function on_external_step(::ITP, left, right, fl, fr, t, ft, state)
+@inline function on_external_step(::ITP, left, right, fl, fr, t, ft, state)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     return left, right, fl, fr, (; state.k1, state.k2, ϵ_s = state.ϵ_s / 2)
 end
