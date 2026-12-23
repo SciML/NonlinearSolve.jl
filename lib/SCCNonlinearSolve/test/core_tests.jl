@@ -7,3 +7,4 @@
 @safetestset "Vector{Any} SCC container eltype is preserved" include("core_tests__item7.jl")
 @safetestset "init/step!/solve!/reinit! for SCCNonlinearProblem" include("core_tests__item8.jl")
 @safetestset "SCC cache reverse-mode AD" include("core_tests__item9.jl")
+@safetestset "Residual of a refreshed linear SCC block" include("core_tests__item10.jl")
