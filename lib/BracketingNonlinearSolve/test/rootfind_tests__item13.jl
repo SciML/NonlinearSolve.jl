@@ -18,6 +18,11 @@ function newton(f, jac, tspan, p = nothing; alg = NewtonBisection(), kwargs...)
     return solve(prob, alg; kwargs...)
 end
 
+function solve_allocs(prob, alg)
+    solve(prob, alg; abstol = 1.0e-12)
+    return @allocated solve(prob, alg; abstol = 1.0e-12)
+end
+
 @testset "Constructors and alias" begin
     @test NewtonBisection === NewtonBracket{Bisection}
     @test NewtonBisection() === NewtonBracket(Bisection())
@@ -162,8 +167,7 @@ end
 
 @testset "Zero allocations ($(typeof(alg.alg)))" for alg in NEWTON_ALGS
     prob = IntervalNonlinearProblem(quadratic_fn, (1.0, 20.0), 2.0)
-    solve(prob, alg; abstol = 1.0e-12)
-    @test (@allocated solve(prob, alg; abstol = 1.0e-12)) == 0
+    @test solve_allocs(prob, alg) == 0
 end
 
 @testset "Fewer evaluations than ModAB" begin
@@ -192,7 +196,7 @@ struct NewtonADCustomTag end
     sol_def = solve(prob_plain, alg; abstol = 1.0e-12)
     @test sol_def.retcode == ReturnCode.Success
     @test abs(sol_def.u - sqrt(2.0)) < 1.0e-12
-    @test (@allocated solve(prob_plain, alg; abstol = 1.0e-12)) == 0
+    @test solve_allocs(prob_plain, alg) == 0
 
     # Single-pass count matches analytic jac on NewtonBisection.
     if alg isa NewtonBisection
@@ -222,7 +226,7 @@ struct NewtonADCustomTag end
         sol_ad = solve(prob_plain, alg_ad; abstol = 1.0e-12)
         @test sol_ad.retcode == ReturnCode.Success
         @test abs(sol_ad.u - sqrt(2.0)) < 1.0e-12
-        @test (@allocated solve(prob_plain, alg_ad; abstol = 1.0e-12)) == 0
+        @test solve_allocs(prob_plain, alg_ad) == 0
     end
 
     # AutoFiniteDiff keeps all evaluations inside the bracket.
