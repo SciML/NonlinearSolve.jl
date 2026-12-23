@@ -18,9 +18,13 @@ run_qa(
             ignore = (
                 :Cartesian, :build_linear_solution, :strip_solution,
                 :_check_step_ad, :_check_step_duals, :_step_ad_error,
+                :_check_solve_ad, :_has_recorded_sols, :_solve_ad_error,
+                # EnzymeCore documents its custom rule functions but does not declare them public.
+                :forward, :augmented_primal, :reverse,
             ),
         ),
         # ForwardDiff documents Dual but does not declare it public for dispatch.
-        all_explicit_imports_are_public = (; ignore = (:Dual,)),
+        # EnzymeCore documents EnzymeRules but does not declare it public.
+        all_explicit_imports_are_public = (; ignore = (:Dual, :EnzymeRules)),
     ),
 )
