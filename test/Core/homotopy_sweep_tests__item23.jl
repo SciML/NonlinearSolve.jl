@@ -213,3 +213,118 @@ let
     @test pB.init_calls == 1
     @test pB.step_calls > 0
 end
+
+# Parameter-only invalidation of a corrected sweep anchor: mutating only aliased `p`
+# while keeping `u0` fixed must re-run the initial guard against live `p`.
+let
+    f_pguard(u, p, λ) = [u[1]^2 - (p[1]^2 + λ)]
+    p_guard(u, v, p, c) = isnothing(c) && u[1] > 2.9 ? [1.5 * sign(p[1])] : u
+    alias_p = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = false, alias_p = true)
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), nsteps = 2),
+            KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 2, strict = false),
+        )
+        # After init
+        p1 = [-1.0]
+        c1 = init(
+            HomotopyProblem(f_pguard, [3.0], p1), alg;
+            alias = alias_p, postcondition = p_guard, abstol = 1.0e-10,
+        )
+        p1[1] = 1.0
+        @test copy(solve!(c1).u) ≈ [sqrt(2.0)] atol = 1.0e-8
+        @test copy(solve!(c1).u) ≈ [sqrt(2.0)] atol = 1.0e-8
+
+        # After keyword reinit!
+        p2 = [-1.0]
+        c2 = init(
+            HomotopyProblem(f_pguard, [3.0], p2), alg;
+            alias = alias_p, postcondition = p_guard, abstol = 1.0e-10,
+        )
+        reinit!(c2, [3.0]; p = p2, abstol = 1.0e-9)
+        p2[1] = 1.0
+        @test copy(solve!(c2).u) ≈ [sqrt(2.0)] atol = 1.0e-8
+        @test copy(solve!(c2).u) ≈ [sqrt(2.0)] atol = 1.0e-8
+    end
+end
+
+# Failed restart with the active guard must invalidate the prepared anchor so subsequent
+# solves recover from the retained problem rather than reading overwritten guess state.
+let
+    f_rec!(r, u, p, λ) = (r[1] = u[1]^2 - (p + λ); nothing)
+    guard_rec! = (u, v, p, c) -> begin
+        p < 0 && error("negative p rejected")
+        return nothing
+    end
+    c_rec = init(
+        HomotopyProblem(f_rec!, [1.0], 1.0),
+        HomotopySweep(; inner = NewtonRaphson(), nsteps = 2);
+        postcondition = guard_rec!, abstol = 1.0e-10,
+    )
+    @test_throws ErrorException reinit!(c_rec, [-1.0]; p = -1.0, abstol = 1.0e-9)
+    @test copy(solve!(c_rec).u) ≈ [sqrt(2.0)] atol = 1.0e-8
+    @test copy(solve!(c_rec).u) ≈ [sqrt(2.0)] atol = 1.0e-8
+end
+
+struct SweepRates
+    rate::Float64
+end
+
+# Same-type structured parameter replacements (`struct`, `Dict`, `Vector{struct}`) together
+# with tolerance updates must work cleanly for both sweep drivers.
+let
+    id_post = (u, v, p, c) -> u
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), nsteps = 2),
+            KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 2, strict = false),
+        )
+        # Immutable struct
+        H_rec(u, p, λ) = [u[1]^2 - p.rate - λ]
+        u_a = [1.5]
+        u_b = [2.5]
+        c_rec = init(
+            HomotopyProblem(H_rec, u_a, SweepRates(3.0)), alg;
+            postcondition = id_post, abstol = 1.0e-10,
+        )
+        @test copy(solve!(c_rec).u) ≈ [2.0] atol = 1.0e-8
+        reinit!(c_rec, u_b; p = SweepRates(8.0), abstol = 1.0e-9)
+        s_rec = solve!(c_rec)
+        s_rec_fresh = solve(
+            HomotopyProblem(H_rec, copy(u_b), SweepRates(8.0)), alg;
+            postcondition = id_post, abstol = 1.0e-9,
+        )
+        @test SciMLBase.successful_retcode(s_rec)
+        @test s_rec.u ≈ [3.0] atol = 1.0e-8
+        @test s_rec.u ≈ s_rec_fresh.u atol = 1.0e-8
+        @test u_a == [1.5] && u_b == [2.5]
+
+        # Dict parameter
+        H_dict(u, p, λ) = [u[1]^2 - p[:rate] - λ]
+        p_d1 = Dict(:rate => 3.0)
+        p_d2 = Dict(:rate => 8.0)
+        c_dict = init(
+            HomotopyProblem(H_dict, copy(u_a), p_d1), alg;
+            postcondition = id_post, abstol = 1.0e-10,
+        )
+        @test copy(solve!(c_dict).u) ≈ [2.0] atol = 1.0e-8
+        reinit!(c_dict, copy(u_b); p = p_d2, abstol = 1.0e-9)
+        s_dict = solve!(c_dict)
+        @test SciMLBase.successful_retcode(s_dict)
+        @test s_dict.u ≈ [3.0] atol = 1.0e-8
+        @test p_d1[:rate] == 3.0 && p_d2[:rate] == 8.0
+
+        # Vector of structs
+        H_vrec(u, p, λ) = [u[1]^2 - p[1].rate - λ]
+        p_v1 = [SweepRates(3.0)]
+        p_v2 = [SweepRates(8.0)]
+        c_vrec = init(
+            HomotopyProblem(H_vrec, copy(u_a), p_v1), alg;
+            postcondition = id_post, abstol = 1.0e-10,
+        )
+        @test copy(solve!(c_vrec).u) ≈ [2.0] atol = 1.0e-8
+        reinit!(c_vrec, copy(u_b); p = p_v2, abstol = 1.0e-9)
+        s_vrec = solve!(c_vrec)
+        @test SciMLBase.successful_retcode(s_vrec)
+        @test s_vrec.u ≈ [3.0] atol = 1.0e-8
+        @test p_v1 == [SweepRates(3.0)] && p_v2 == [SweepRates(8.0)]
+    end
+end

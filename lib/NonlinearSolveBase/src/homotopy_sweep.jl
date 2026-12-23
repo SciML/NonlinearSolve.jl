@@ -24,7 +24,10 @@ preallocated buffers. The complete sweep also supports the standard
 with `reinit!`, and call `solve!` repeatedly to reuse both the continuation buffers
 and the inner nonlinear-solver cache across homotopy problems of the same type. Solver
 options such as `abstol` can also be updated when the option was supplied to `init`
-and its type is unchanged.
+and its type is unchanged. If `reinit!` throws (for example, when a `postcondition`
+rejects a new start or parameter), the previous problem and solver options remain
+installed and the prepared anchor guess is invalidated so a subsequent `solve!`
+rebuilds the anchor from the retained problem.
 
 When the inner solver is a polyalgorithm (as the default is),
 the warm-started tracking steps additionally arm best-subalgorithm retention on that
@@ -300,22 +303,56 @@ function _sweep_apply_initial_post!(dst, u0, p, post, ::Val{iip}) where {iip}
     end
 end
 
-function _anchor_snapshot(x)
-    (x === SciMLBase.NullParameters() || isbitstype(typeof(x))) && return x
-    Utils.can_setindex(x) && return Utils.recursivecopy(x)
-    x isa Union{Tuple, NamedTuple} && return map(_anchor_snapshot, x)
-    return deepcopy(x)
+struct _RecordSnapshot{T, F <: Tuple}
+    fields::F
 end
 
-function _anchor_snapshot!(dst, src)
-    if Utils.can_setindex(dst) && dst !== src && typeof(dst) === typeof(src) &&
-            axes(dst) == axes(src)
-        Utils.recursivecopy!(dst, src)
+@generated function _is_plain_value_record(::Type{T}) where {T}
+    ok = isstructtype(T) && !isabstracttype(T) && !(T <: Tuple) && !(T <: NamedTuple) &&
+        !(T <: AbstractArray) && !(T <: AbstractDict) && !(T <: Ptr) &&
+        all(_is_parameter_value_type, fieldtypes(T))
+    return ok
+end
+
+function _anchor_snapshot(x::T) where {T}
+    (x === SciMLBase.NullParameters() || is_parameter_value_type(T)) && return x
+    if x isa AbstractArray && is_parameter_value_type(eltype(T))
+        return copy(x)
+    end
+    if x isa Union{Tuple, NamedTuple}
+        return map(_anchor_snapshot, x)
+    end
+    if _is_plain_value_record(T)
+        fields = ntuple(i -> getfield(x, i), Val(fieldcount(T)))
+        return _RecordSnapshot{T, typeof(fields)}(fields)
+    end
+    return nothing
+end
+
+function _anchor_snapshot!(dst::A, src::A) where {A <: AbstractArray}
+    if is_parameter_value_type(eltype(A)) && Utils.can_setindex(dst) &&
+            dst !== src && axes(dst) == axes(src)
+        copyto!(dst, src)
         return dst
     end
     return _anchor_snapshot(src)
 end
+_anchor_snapshot!(dst, src) = _anchor_snapshot(src)
 
+_anchor_matches(::Nothing, live) = live === nothing
+function _anchor_matches(snap::AbstractArray, live::AbstractArray)
+    return axes(snap) == axes(live) && isequal(snap, live)
+end
+function _anchor_matches(snap::Tuple, live::Tuple)
+    length(snap) == length(live) || return false
+    return all(i -> _anchor_matches(snap[i], live[i]), eachindex(snap))
+end
+function _anchor_matches(snap::NamedTuple{K}, live::NamedTuple{K}) where {K}
+    return _anchor_matches(values(snap), values(live))
+end
+function _anchor_matches(snap::_RecordSnapshot{T}, live::T) where {T}
+    return isequal(snap.fields, ntuple(i -> getfield(live, i), Val(fieldcount(T))))
+end
 _anchor_matches(snap, live) = isequal(snap, live)
 
 @concrete mutable struct HomotopySweepCache
@@ -615,14 +652,14 @@ end
 function _build_sweep_inner_cache(
         prob::SciMLBase.HomotopyProblem{uType, iip},
         alg::Union{HomotopySweep, KantorovichHomotopy}, args, kwargs,
-        fixλ, guess, budget, cap_active, tol_active
+        fixλ, guess, u0_buf, budget, cap_active, tol_active
     ) where {uType, iip}
     post = get_postcondition(prob, kwargs)
     if post !== nothing
         _check_nonlinear_kwargs(prob, kwargs)
         _check_postcondition_support(alg.inner, prob, kwargs)
         guess = _sweep_apply_initial_post!(
-            guess, prob.u0, SciMLBase.unwrap_parameters(prob.p), post, Val(iip)
+            guess, u0_buf, SciMLBase.unwrap_parameters(prob.p), post, Val(iip)
         )
     end
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
@@ -653,13 +690,17 @@ function _homotopy_sweep_init(
     budget, cap_active = _tracking_budget(alg.tracking_maxiters, prob.kwargs, kwargs)
     _, tol_active = _tracking_tolerance(alg.tracking_abstol, prob.kwargs, kwargs)
 
-    u = copy(prob.u0)
+    fixλ = FixLambda(prob.f, λ)
+    fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
+    _, u0_concrete, _ = _prepare_concrete_state(
+        NonlinearProblem{iip}(fλ, prob.u0, prob.p), kwargs
+    )
+    u = copy(u0_concrete)
     u_prev = copy(u)
     guess = copy(u)
     virtual = Utils.safe_similar(u)
-    fixλ = FixLambda(prob.f, λ)
     inner_cache, guess = _build_sweep_inner_cache(
-        prob, alg, args, kwargs, fixλ, guess, budget, cap_active, tol_active
+        prob, alg, args, kwargs, fixλ, guess, u, budget, cap_active, tol_active
     )
     has_post = get_postcondition(prob, kwargs) !== nothing
     anchor_u0 = has_post ? _anchor_snapshot(prob.u0) : nothing
@@ -702,41 +743,49 @@ function SciMLBase.reinit!(
         )
         old_λ = cache.fixλ.λ
         cache.fixλ.λ = float(first(prob.λspan))
+        u_buf = _sweep_warmstart!(cache.u, u0)
         try
             if new_post !== old_post
-                guess = _sweep_warmstart!(copy(cache.guess), u0)
+                guess = _sweep_warmstart!(copy(cache.guess), u_buf)
                 new_inner_cache, new_guess = _build_sweep_inner_cache(
                     prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
-                    guess, new_budget, cache.cap_active, cache.tol_active
+                    guess, u_buf, new_budget, cache.cap_active, cache.tol_active
                 )
+                new_anchor_u0 = new_post === nothing ? cache.anchor_u0 :
+                    _anchor_snapshot!(cache.anchor_u0, u0)
+                new_anchor_p = new_post === nothing ? cache.anchor_p :
+                    _anchor_snapshot!(cache.anchor_p, p)
                 cache.inner_cache = new_inner_cache
                 cache.guess = new_guess
+                cache.anchor_u0 = new_anchor_u0
+                cache.anchor_p = new_anchor_p
             else
                 guess = if new_post === nothing
-                    _sweep_warmstart!(cache.guess, u0)
+                    _sweep_warmstart!(cache.guess, u_buf)
                 else
                     _check_nonlinear_kwargs(prob, merged_kwargs)
                     _sweep_apply_initial_post!(
-                        cache.guess, u0, SciMLBase.unwrap_parameters(p), new_post,
+                        cache.guess, u_buf, SciMLBase.unwrap_parameters(p), new_post,
                         Val(SciMLBase.isinplace(prob))
                     )
                 end
+                new_anchor_u0 = new_post === nothing ? cache.anchor_u0 :
+                    _anchor_snapshot!(cache.anchor_u0, u0)
+                new_anchor_p = new_post === nothing ? cache.anchor_p :
+                    _anchor_snapshot!(cache.anchor_p, p)
                 cache.guess = guess
                 SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
+                cache.anchor_u0 = new_anchor_u0
+                cache.anchor_p = new_anchor_p
             end
         catch
             cache.fixλ.λ = old_λ
+            cache.anchor_guess_ready = false
             rethrow()
         end
         cache.kwargs = merged_kwargs
         cache.budget = new_budget
-        if new_post !== nothing
-            cache.anchor_u0 = _anchor_snapshot!(cache.anchor_u0, u0)
-            cache.anchor_p = _anchor_snapshot!(cache.anchor_p, p)
-            cache.anchor_guess_ready = true
-        else
-            cache.anchor_guess_ready = false
-        end
+        cache.anchor_guess_ready = new_post !== nothing
     else
         cache.anchor_guess_ready = false
     end
@@ -802,7 +851,7 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
         _sweep_warmstart!(sweep_cache.guess, prob.u0)
     else
         _sweep_apply_initial_post!(
-            sweep_cache.guess, prob.u0, SciMLBase.unwrap_parameters(prob.p), post,
+            sweep_cache.guess, u, SciMLBase.unwrap_parameters(prob.p), post,
             Val(SciMLBase.isinplace(prob))
         )
     end

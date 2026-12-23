@@ -7,6 +7,9 @@ using Test
 # Regression for SciML/NonlinearSolve.jl#1511: `postcondition` limiters in the homotopy
 # continuation solvers (`HomotopySweep`, `KantorovichHomotopy`, `ArcLengthContinuation`,
 # `HomotopyPolyAlgorithm`).
+mutable struct MutableSweepRate
+    rate::Float64
+end
 const Is, Vt, Vs, R, G = 1.0e-14, 0.02585, 5.0, 1.0e3, 1.0e-3
 const vcrit = fill(Vt * log(Vt / (sqrt(2) * Is)), 2)
 
@@ -245,6 +248,44 @@ end
     # A bare second solve! without reinit! must still apply the initial hook once.
     @test SciMLBase.successful_retcode(solve!(cc))
     @test init_calls[] == 4
+
+    # Plain mutable record parameter: unchanged start runs initial guard once; mutating
+    # its field before `solve!` refreshes the correction against the live field value.
+    mut_init = Ref(0)
+    mut_guard = (u, v, p, c) -> begin
+        if isnothing(c)
+            mut_init[] += 1
+            return u[1] > 2.9 ? [1.5 * sign(p.rate)] : u
+        end
+        return u
+    end
+    H_mut(u, p, λ) = [u[1]^2 - (p.rate^2 + λ)]
+    mp = MutableSweepRate(1.0)
+    c_mut = init(
+        SciMLBase.HomotopyProblem(H_mut, [3.0], mp),
+        HomotopySweep(; inner = NewtonRaphson(), tracking_maxiters = nothing, nsteps = 2);
+        postcondition = mut_guard, abstol = 1.0e-10,
+    )
+    @test mut_init[] == 1
+    s_mut1 = solve!(c_mut)
+    @test SciMLBase.successful_retcode(s_mut1)
+    @test s_mut1.u ≈ [sqrt(2.0)] atol = 1.0e-8
+    @test mut_init[] == 1
+
+    # Now mutate mp.rate between init and first solve! -> must refresh initial guard.
+    mp2 = MutableSweepRate(-1.0)
+    mut_init[] = 0
+    c_mut2 = init(
+        SciMLBase.HomotopyProblem(H_mut, [3.0], mp2),
+        HomotopySweep(; inner = NewtonRaphson(), tracking_maxiters = nothing, nsteps = 2);
+        postcondition = mut_guard, abstol = 1.0e-10,
+    )
+    @test mut_init[] == 1
+    mp2.rate = 1.0
+    s_mut2 = solve!(c_mut2)
+    @test SciMLBase.successful_retcode(s_mut2)
+    @test s_mut2.u ≈ [sqrt(2.0)] atol = 1.0e-8
+    @test mut_init[] == 2
 
     # Distinguish reused predictor steps (no cache === nothing call) from fresh standalone
     # landing/anchor solves (which do invoke cache === nothing with their starting guess).
@@ -588,39 +629,44 @@ end
     @test SciMLBase.successful_retcode(sol_arc_log)
     @test sol_arc_log.u ≈ [3.0 + exp(1.0)] atol = 1.0e-8
 
-    # Integer initial guess `[-1]` must be concretized to floating point before guards run.
+    # Integer initial guess `[-1]` must be concretized to floating point before guards run
+    # across ArcLengthContinuation, HomotopySweep, and KantorovichHomotopy.
     f_int_iip!(r, u, p, λ) = (r[1] = log(u[1]) - λ; nothing)
-    u0_int_iip = [-1]
-    seen_T_iip = DataType[]
-    guard_int_iip! = (u, v, p, c) -> begin
-        push!(seen_T_iip, eltype(u))
-        u[1] = max(u[1], 0.5)
-        return nothing
-    end
-    sol_int_iip = solve(
-        SciMLBase.HomotopyProblem(f_int_iip!, u0_int_iip),
-        ArcLengthContinuation(; inner = NewtonRaphson());
-        postcondition = guard_int_iip!, abstol = 1.0e-10,
-    )
-    @test SciMLBase.successful_retcode(sol_int_iip)
-    @test sol_int_iip.u ≈ [exp(1.0)] atol = 1.0e-8
-    @test !isempty(seen_T_iip) && all(T -> T <: AbstractFloat, seen_T_iip)
-    @test u0_int_iip == [-1]
-
     f_int_oop(u, p, λ) = [log(u[1]) - λ]
-    u0_int_oop = [-1]
-    seen_T_oop = DataType[]
-    guard_int_oop = (u, v, p, c) -> begin
-        push!(seen_T_oop, eltype(u))
-        return [max(u[1], 0.5)]
+    for alg in (
+            ArcLengthContinuation(; inner = NewtonRaphson()),
+            HomotopySweep(; inner = NewtonRaphson()),
+            KantorovichHomotopy(; inner = NewtonRaphson(), strict = false),
+        )
+        u0_int_iip = [-1]
+        seen_T_iip = DataType[]
+        guard_int_iip! = (u, v, p, c) -> begin
+            push!(seen_T_iip, eltype(u))
+            u[1] = max(u[1], 0.5)
+            return nothing
+        end
+        sol_int_iip = solve(
+            SciMLBase.HomotopyProblem(f_int_iip!, u0_int_iip), alg;
+            postcondition = guard_int_iip!, abstol = 1.0e-10,
+        )
+        @test SciMLBase.successful_retcode(sol_int_iip)
+        @test sol_int_iip.u ≈ [exp(1.0)] atol = 1.0e-8
+        @test !isempty(seen_T_iip) && all(T -> T <: AbstractFloat, seen_T_iip)
+        @test u0_int_iip == [-1]
+
+        u0_int_oop = [-1]
+        seen_T_oop = DataType[]
+        guard_int_oop = (u, v, p, c) -> begin
+            push!(seen_T_oop, eltype(u))
+            return [max(u[1], 0.5)]
+        end
+        sol_int_oop = solve(
+            SciMLBase.HomotopyProblem(f_int_oop, u0_int_oop), alg;
+            postcondition = guard_int_oop, abstol = 1.0e-10,
+        )
+        @test SciMLBase.successful_retcode(sol_int_oop)
+        @test sol_int_oop.u ≈ [exp(1.0)] atol = 1.0e-8
+        @test !isempty(seen_T_oop) && all(T -> T <: AbstractFloat, seen_T_oop)
+        @test u0_int_oop == [-1]
     end
-    sol_int_oop = solve(
-        SciMLBase.HomotopyProblem(f_int_oop, u0_int_oop),
-        ArcLengthContinuation(; inner = NewtonRaphson());
-        postcondition = guard_int_oop, abstol = 1.0e-10,
-    )
-    @test SciMLBase.successful_retcode(sol_int_oop)
-    @test sol_int_oop.u ≈ [exp(1.0)] atol = 1.0e-8
-    @test !isempty(seen_T_oop) && all(T -> T <: AbstractFloat, seen_T_oop)
-    @test u0_int_oop == [-1]
 end

@@ -172,7 +172,6 @@ function CommonSolve.solve(
     ) where {uType, iip}
     isempty(alg.algs) &&
         throw(ArgumentError("HomotopyPolyAlgorithm requires at least one algorithm"))
-    outer_prob = prob
     _u0 = u0 === nothing ? prob.u0 : u0
     _p = p === nothing ? prob.p : p
     if _u0 !== prob.u0 || _p !== prob.p
@@ -195,14 +194,15 @@ function CommonSolve.solve(
                 hprob, _rescale_step_caps(stage, scale), args...; kwargs...
             )
             if SciMLBase.successful_retcode(hsol)
-                # Rebuild against the ORIGINAL problem: the caller handed in `prob`
-                # and must get a solution whose `prob`/λspan semantics match it. The
+                # Rebuild against the full-span effective problem: the caller handed in
+                # `prob` (with any solve-time `u0`/`p` overrides applied) and must get a
+                # solution whose `prob`/λspan/observed semantics match it. The
                 # shrunken-problem solution stays reachable through `original` when
                 # `store_original = Val(true)`; by default the slot is pinned to
                 # `Nothing` so the warm-handoff solution stays concretely typed (the
                 # inner stage solve infers as `Any`).
                 return build_solution_less_specialize(
-                    outer_prob, stage, hsol.u, hsol.resid;
+                    prob, stage, hsol.u, hsol.resid;
                     hsol.retcode, original = hsol, hsol.stats,
                     alg.store_original
                 )
@@ -236,13 +236,7 @@ function CommonSolve.solve(
         else
             CommonSolve.solve(prob, stage, args...; kwargs...)
         end
-        if SciMLBase.successful_retcode(sol) || i == nstages
-            prob === outer_prob && return sol
-            return build_solution_less_specialize(
-                outer_prob, stage, sol.u, sol.resid;
-                sol.retcode, original = sol.original, sol.stats, alg.store_original
-            )
-        end
+        (SciMLBase.successful_retcode(sol) || i == nstages) && return sol
     end
     return
 end
