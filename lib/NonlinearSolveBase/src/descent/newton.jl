@@ -95,7 +95,7 @@ function InternalAPI.init(
     )
 end
 
-function InternalAPI.solve!(
+@inline function InternalAPI.solve!(
         cache::NewtonDescentCache, J, fu, u, idx::Val = Val(1);
         skip_solve::Bool = false, new_jacobian::Bool = true, kwargs...
     )

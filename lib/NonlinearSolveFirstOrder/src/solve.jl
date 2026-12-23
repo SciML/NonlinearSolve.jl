@@ -511,7 +511,11 @@ function InternalAPI.step!(
     α === nothing && return
 
     update_trace!(cache, α)
-    @bb copyto!(cache.u_cache, cache.u)
+    # A deferred step implies a residual-only termination mode, which leaves a postcondition
+    # as the only reader of the previous iterate after the first step.
+    if !defer_residual || NonlinearSolveBase.get_postcondition(cache) !== nothing
+        @bb copyto!(cache.u_cache, cache.u)
+    end
 
     if ReactantCore.within_compile()
         # The termination check inside the step runs after the linear solve and can
@@ -628,7 +632,7 @@ function _perform_first_order_step!(
             if cache.u isa Number
                 cache.u += δu
             else
-                @bb axpy!(1, δu, cache.u)
+                @bb cache.u .+= δu
             end
             cache.u = NonlinearSolveBase.apply_postcondition!!(
                 cache.u, cache.u_cache, cache
