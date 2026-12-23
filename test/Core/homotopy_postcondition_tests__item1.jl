@@ -464,3 +464,30 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test abs(sol.u[1]^3 - sol.u[1] - 0.5) < 1.0e-8
 end
+
+@testset "Unsupported inner solvers reject postcondition before calling corrector" begin
+    h_unsup(u, p, λ) = u .- (1 + λ)
+    prob_unsup = SciMLBase.HomotopyProblem(h_unsup, [0.5])
+
+    for alg in (
+            HomotopySweep(; inner = SimpleNewtonRaphson()),
+            KantorovichHomotopy(; inner = SimpleNewtonRaphson()),
+            ArcLengthContinuation(; inner = SimpleNewtonRaphson()),
+            SimpleNewtonRaphson(),
+        )
+        calls = Ref(0)
+        cb = (u, v, p, c) -> (calls[] += 1; u)
+        @test_throws ErrorException solve(prob_unsup, alg; postcondition = cb)
+        @test calls[] == 0
+    end
+
+    # Supported NewtonRaphson control succeeds and invokes the corrector.
+    ok_calls = Ref(0)
+    ok_cb = (u, v, p, c) -> (ok_calls[] += 1; u)
+    sol_ok = solve(
+        prob_unsup, HomotopySweep(; inner = NewtonRaphson()); postcondition = ok_cb
+    )
+    @test SciMLBase.successful_retcode(sol_ok)
+    @test sol_ok.u ≈ [2.0] atol = 1.0e-8
+    @test ok_calls[] > 0
+end

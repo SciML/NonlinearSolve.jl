@@ -199,6 +199,28 @@ function needs_conditioning(prob, kwargs)
     return get_postcondition(prob, kwargs) !== nothing
 end
 
+function _normalize_verbosity(verbose)
+    verbose === nothing && return NonlinearVerbosity()
+    verbose isa Bool && return verbose ? NonlinearVerbosity() : NonlinearVerbosity(None())
+    verbose isa AbstractVerbosityPreset && return NonlinearVerbosity(verbose)
+    return verbose
+end
+
+function _check_postcondition_support(alg, prob, kwargs)
+    if alg !== nothing && alg isa AbstractNonlinearSolveAlgorithm &&
+            !supports_postcondition(alg)
+        verbose = _normalize_verbosity(_conditioning_option(prob, kwargs, :verbose))
+        @SciMLMessage(
+            "The `postcondition` solver option is not supported by \
+            $(typeof(alg).name.name), so the corrector will not be applied. Use a \
+            solver that applies iterate corrections (e.g. the native \
+            NonlinearSolve.jl first-order, quasi-Newton, or spectral methods).",
+            verbose, :unsupported_postcondition
+        )
+    end
+    return nothing
+end
+
 """
     transform_conditioned_problem(prob, alg, kwargs)
 
@@ -216,17 +238,8 @@ function transform_conditioned_problem(prob, alg, kwargs)
     pre = get_precondition(prob, kwargs)
     post = get_postcondition(prob, kwargs)
 
-    if post !== nothing &&
-            alg !== nothing && alg isa AbstractNonlinearSolveAlgorithm &&
-            !supports_postcondition(alg)
-        verbose = get(kwargs, :verbose, NonlinearVerbosity())
-        @SciMLMessage(
-            "The `postcondition` solver option is not supported by \
-            $(typeof(alg).name.name), so the corrector will not be applied. Use a \
-            solver that applies iterate corrections (e.g. the native \
-            NonlinearSolve.jl first-order, quasi-Newton, or spectral methods).",
-            verbose, :unsupported_postcondition
-        )
+    if post !== nothing && !_skip_initial_postcondition(post)
+        _check_postcondition_support(alg, prob, kwargs)
     end
 
     # Skip the initial-guess correction for a Transformed-space corrector on a bounded

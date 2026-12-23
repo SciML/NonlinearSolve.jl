@@ -254,11 +254,7 @@ function CommonSolve.solve(
         prob::SciMLBase.HomotopyProblem{uType, iip},
         alg::AbstractNonlinearSolveAlgorithm, args...; kwargs...
     ) where {uType, iip}
-    fixλ = FixLambda(prob.f, prob.λspan[2])
-    f = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
-    nlprob = NonlinearProblem{iip}(f, copy(prob.u0), prob.p)
-    overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
-    sol = CommonSolve.solve(nlprob, alg, args...; prob.kwargs..., kwargs..., overrides...)
+    sol = _sweep_exempt_solve(prob, alg, prob.u0, prob.λspan[2], args...; kwargs...)
     return build_solution_less_specialize(
         prob, alg, sol.u, sol.resid; sol.retcode, sol.stats
     )

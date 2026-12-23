@@ -575,8 +575,12 @@ function _sweep_exempt_solve(
     fixλ = FixLambda(prob.f, λfix)
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     post = get_postcondition(prob, kwargs)
-    u0_exempt = post === nothing ? copy(uguess) :
+    u0_exempt = if post === nothing
+        copy(uguess)
+    else
+        _check_postcondition_support(inner, prob, kwargs)
         _sweep_apply_initial_post!(copy(uguess), uguess, prob.p, post, Val(iip))
+    end
     inner_prob = NonlinearProblem{iip}(fλ, u0_exempt, prob.p)
     overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
     return solve(inner_prob, inner, args...; prob.kwargs..., kwargs..., overrides...)
@@ -588,8 +592,10 @@ function _build_sweep_inner_cache(
         fixλ, guess, budget, cap_active, tol_active
     ) where {uType, iip}
     post = get_postcondition(prob, kwargs)
-    guess = post === nothing ? guess :
-        _sweep_apply_initial_post!(guess, prob.u0, prob.p, post, Val(iip))
+    if post !== nothing
+        _check_postcondition_support(alg.inner, prob, kwargs)
+        guess = _sweep_apply_initial_post!(guess, prob.u0, prob.p, post, Val(iip))
+    end
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
     overrides = merge(

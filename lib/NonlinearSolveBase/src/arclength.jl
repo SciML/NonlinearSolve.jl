@@ -582,17 +582,9 @@ end
 # final point exactly on λ = λspan[2]. Mirrors HomotopySweep's per-step solve, including
 # its derivative-field forwarding (λ-fixed jac, prototype/sparsity/colorvec unchanged).
 function _arclength_fixed_solve(
-        prob::SciMLBase.HomotopyProblem{uType, iip}, inner, uguess,
-        λfix, args...; kwargs...
-    ) where {uType, iip}
-    fixλ = FixLambda(prob.f, λfix)
-    fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
-    post = get_postcondition(prob, kwargs)
-    u0_fixed = post === nothing ? copy(uguess) :
-        _sweep_apply_initial_post!(copy(uguess), uguess, prob.p, post, Val(iip))
-    inner_prob = NonlinearProblem{iip}(fλ, u0_fixed, prob.p)
-    overrides = _fixed_postcondition_override(prob, kwargs, fixλ)
-    return solve(inner_prob, inner, args...; prob.kwargs..., kwargs..., overrides...)
+        prob::SciMLBase.HomotopyProblem, inner, uguess, λfix, args...; kwargs...
+    )
+    return _sweep_exempt_solve(prob, inner, uguess, λfix, args...; kwargs...)
 end
 
 # Build the reusable Jacobian cache for the `:tangent` predictor's augmented Jacobian,
