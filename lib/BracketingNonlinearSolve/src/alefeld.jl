@@ -42,7 +42,7 @@ function _alefeld_interp(a, fa, b, fb, d, fd, e, fe, k)
 end
 
 function bracketing_step(
-        ::Alefeld, f::F, a, b, fa, fb, state, abstol; stop_width = abstol
+        ::Alefeld, f::F, a, b, fa, fb, state, abstol; stop_width = 2 * abstol
     ) where {F}
     (; d, fd, e, fe, first_step) = state
     if nextfloat(a) == b
@@ -117,45 +117,18 @@ function bracketing_step(
     return a, b, fa, fb, last_c, last_fc, (; d, fd, e, fe, first_step = false), ReturnCode.Default
 end
 
-function SciMLBase.__solve(
-        prob::IntervalNonlinearProblem, alg::Alefeld, args...;
-        maxiters = 1000, abstol = nothing, verbose = NonlinearVerbosity(), kwargs...
+@inline function post_step_check(
+        ::Alefeld, old_left, old_right, left, right, fl, fr, t, ft, state, abstol
     )
-    @assert !SciMLBase.isinplace(prob) "`Alefeld` only supports out-of-place problems."
-    verbose = normalize_verbose(verbose)
-
-    f = Base.Fix2(prob.f, prob.p)
-    left, right, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
-    fl, fr = f(left), f(right)
-
-    abstol = NonlinearSolveBase.get_tolerance(
-        left, abstol, promote_type(eltype(left), eltype(right))
-    )
-
-    init_sol = check_initial_bracket(
-        prob, alg, left, right, fl, fr, verbose; exact_left, exact_right
-    )
-    init_sol === nothing || return init_sol
-
-    state = init_bracketing_state(alg, left, right, fl, fr, abstol)
-    stop_width = 2 * abstol
-    for _ in 1:maxiters
-        left, right, fl, fr, t, ft, state, status = bracketing_step(
-            alg, f, left, right, fl, fr, state, abstol; stop_width
-        )
-        if status == ReturnCode.Success
-            return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
-        elseif status == ReturnCode.FloatingPointLimit
-            return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.FloatingPointLimit)
-        elseif status == ReturnCode.Failure
-            return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
-        elseif right - left < stop_width
-            return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Success)
-        elseif nextfloat(left) == right
-            return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.FloatingPointLimit)
-        end
+    if right - left < 2 * abstol
+        return true, t, ft, left, right, ReturnCode.Success
+    elseif nextfloat(left) == right
+        return true, t, ft, left, right, ReturnCode.FloatingPointLimit
     end
+    return false, t, ft, left, right, ReturnCode.Default
+end
 
+@inline function final_solution(::Alefeld, left, right, fl, fr, state, abstol)
     u, fu = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
-    return build_bracketing_solution(prob, alg, u, fu, left, right, ReturnCode.MaxIters)
+    return u, fu, ReturnCode.MaxIters
 end

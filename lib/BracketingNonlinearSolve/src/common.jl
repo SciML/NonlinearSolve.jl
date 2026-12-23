@@ -68,14 +68,22 @@ module Impl
 
 end
 
-# Internal bracketing step protocol shared by all true bracketing algorithms and
-# `NewtonBracket`. Each algorithm implements:
-#   - `init_bracketing_state(alg, left, right, fl, fr, abstol)` -> immutable concrete state
-#   - Either `propose_step` + `accept_step` (single evaluation per step) or
-#     `bracketing_step` directly (multi-evaluation steps: `Ridder`, `Alefeld`)
-#   - Optionally `on_external_step(alg, left, right, fl, fr, t, ft, state)` when an
-#     external step (such as a Newton step) updates the bracket.
-init_bracketing_state(alg, left, right, fl, fr, abstol) = nothing
+# Shared bracketing step protocol and single `SciMLBase.__solve` loop for all true
+# bracketing algorithms (`Alefeld`, `Bisection`, `Brent`, `Falsi`, `ITP`, `ModAB`,
+# `Ridder`, and `NewtonBracket` / `NewtonBisection`). `Muller` is non-bracketing and
+# defines its own `__solve`.
+@inline prepare_derivative(::AbstractBracketingAlgorithm, prob) = nothing
+@inline prepare_endpoints(::AbstractBracketingAlgorithm, left, right) = (left, right)
+@inline promote_bracket(::AbstractBracketingAlgorithm, left, right, fl, fr) = (left, right)
+
+@inline init_bracketing_state(alg, left, right, fl, fr, abstol) = nothing
+@inline function init_bracketing_state(alg, left, right, fl, fr, abstol, df, dfl, dfr)
+    return init_bracketing_state(alg, left, right, fl, fr, abstol)
+end
+
+@inline function accept_step(alg, left, right, fl, fr, t, ft, state, meta, abstol)
+    return accept_step(alg, left, right, fl, fr, t, ft, state, meta)
+end
 
 function bracketing_step(alg, f::F, left, right, fl, fr, state, abstol) where {F}
     nextfloat(left) == right && return left, right, fl, fr, left, fl, state, ReturnCode.FloatingPointLimit
@@ -84,11 +92,97 @@ function bracketing_step(alg, f::F, left, right, fl, fr, state, abstol) where {F
     ft = f(t)
     iszero(ft) && return t, t, ft, ft, t, ft, state, ReturnCode.Success
     isnan(ft) && return left, right, fl, fr, t, ft, state, ReturnCode.Failure
-    left, right, fl, fr, state = accept_step(alg, left, right, fl, fr, t, ft, state, meta)
+    left, right, fl, fr, state = accept_step(alg, left, right, fl, fr, t, ft, state, meta, abstol)
     return left, right, fl, fr, t, ft, state, ReturnCode.Default
 end
 
 function on_external_step(alg, left, right, fl, fr, t, ft, state)
     left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
     return left, right, fl, fr, state
+end
+
+@inline function pre_step_check(
+        ::AbstractBracketingAlgorithm, f, left, right, fl, fr, state, abstol
+    )
+    return false, left, fl, ReturnCode.Default
+end
+
+@inline function post_step_check(
+        ::AbstractBracketingAlgorithm, old_left, old_right, left, right, fl, fr, t, ft,
+        state, abstol
+    )
+    if abs((old_right - old_left) / 2) < abstol
+        return true, t, ft, old_left, old_right, ReturnCode.Success
+    end
+    return false, t, ft, left, right, ReturnCode.Default
+end
+
+@inline function final_solution(
+        ::AbstractBracketingAlgorithm, left, right, fl, fr, state, abstol
+    )
+    return left, fl, ReturnCode.MaxIters
+end
+
+function SciMLBase.__solve(
+        prob::IntervalNonlinearProblem, alg::AbstractBracketingAlgorithm, args...;
+        maxiters = 1000, abstol = nothing, verbose = NonlinearVerbosity(), kwargs...
+    )
+    @assert !SciMLBase.isinplace(prob) "`$(nameof(typeof(alg)))` only supports out-of-place problems."
+    verbose = normalize_verbose(verbose)
+    df = prepare_derivative(alg, prob)
+
+    f = Base.Fix2(prob.f, prob.p)
+    left, right, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
+    left, right = prepare_endpoints(alg, left, right)
+    abstol = NonlinearSolveBase.get_tolerance(
+        left, abstol, promote_type(eltype(left), eltype(right))
+    )
+
+    fl = f(left)
+    iszero(fl) && return build_exact_solution(prob, alg, left, fl, exact_left)
+    isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
+    dfl = df === nothing ? nothing : df(left)
+
+    fr = f(right)
+    iszero(fr) && return build_exact_solution(prob, alg, right, fr, exact_right)
+    isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
+    dfr = df === nothing ? nothing : df(right)
+
+    left, right = promote_bracket(alg, left, right, fl, fr)
+
+    if same_signs(fl, fr) || sign(fl) == sign(fr)
+        @SciMLMessage(
+            "The interval is not an enclosing interval, opposite signs at the \
+        boundaries are required.",
+            verbose, :non_enclosing_interval
+        )
+        return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
+    end
+
+    state = init_bracketing_state(alg, left, right, fl, fr, abstol, df, dfl, dfr)
+    for _ in 1:maxiters
+        done, u, fu, retcode = pre_step_check(alg, f, left, right, fl, fr, state, abstol)
+        done && return build_bracketing_solution(prob, alg, u, fu, left, right, retcode)
+
+        old_left, old_right = left, right
+        left, right, fl, fr, t, ft, state, status = bracketing_step(
+            alg, f, left, right, fl, fr, state, abstol
+        )
+        if status == ReturnCode.Success
+            return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
+        elseif status == ReturnCode.Failure
+            return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
+        elseif status == ReturnCode.FloatingPointLimit
+            u, fu, _ = final_solution(alg, left, right, fl, fr, state, abstol)
+            return build_bracketing_solution(prob, alg, u, fu, left, right, ReturnCode.FloatingPointLimit)
+        end
+
+        done, u, fu, b1, b2, retcode = post_step_check(
+            alg, old_left, old_right, left, right, fl, fr, t, ft, state, abstol
+        )
+        done && return build_bracketing_solution(prob, alg, u, fu, b1, b2, retcode)
+    end
+
+    u, fu, retcode = final_solution(alg, left, right, fl, fr, state, abstol)
+    return build_bracketing_solution(prob, alg, u, fu, left, right, retcode)
 end

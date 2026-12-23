@@ -60,103 +60,102 @@ See [`NewtonBracket`](@ref) for details.
 const NewtonBisection = NewtonBracket{Bisection}
 NewtonBracket{Bisection}() = NewtonBracket(Bisection())
 
-function SciMLBase.__solve(
-        prob::IntervalNonlinearProblem, alg::NewtonBracket, args...;
-        maxiters = 1000, abstol = nothing, verbose::NonlinearVerbosity = NonlinearVerbosity(), kwargs...
-    )
-    @assert !SciMLBase.isinplace(prob) "`NewtonBracket` only supports out-of-place problems."
+function prepare_derivative(::NewtonBracket, prob)
     SciMLBase.has_jac(prob.f) || throw(
         ArgumentError(
             "`NewtonBracket` needs the derivative of `f`, given as \
             `IntervalNonlinearFunction(f; jac)`."
         )
     )
+    return Base.Fix2(prob.f.jac, prob.p)
+end
 
-    f = Base.Fix2(prob.f, prob.p)
-    df = Base.Fix2(prob.f.jac, prob.p)
-    a, b, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
-    T = float(typeof(a))
-    left, right = convert(T, a), convert(T, b)
-    abstol = NonlinearSolveBase.get_tolerance(left, abstol, T)
+@inline function prepare_endpoints(::NewtonBracket, left, right)
+    T = float(typeof(left))
+    return convert(T, left), convert(T, right)
+end
 
-    # The derivative is always evaluated right after `f`, with the same argument.
-    # A `NaN` residual has no sign, so it can't tell on which side of the root it lies.
-    fl = f(left)
-    iszero(fl) && return build_exact_solution(prob, alg, left, fl, exact_left)
-    isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
-    dfl = df(left)
-
-    fr = f(right)
-    iszero(fr) && return build_exact_solution(prob, alg, right, fr, exact_right)
-    isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
-    dfr = df(right)
-
-    if sign(fl) == sign(fr)
-        @SciMLMessage(
-            "The interval is not an enclosing interval, opposite signs at the \
-        boundaries are required.",
-            verbose, :non_enclosing_interval
-        )
-        return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
-    end
-
-    state = init_bracketing_state(alg.alg, left, right, fl, fr, abstol)
-
+function init_bracketing_state(
+        alg::NewtonBracket, left, right, fl, fr, abstol, df, dfl, dfr
+    )
+    inner = init_bracketing_state(alg.alg, left, right, fl, fr, abstol)
     # Newton steps start from the end with the shorter step. The last point `x` is always
     # an end of the bracket.
     x, fx, dfx = abs(fl / dfl) <= abs(fr / dfr) ? (left, fl, dfl) : (right, fr, dfr)
-    last_step = older_step = T(Inf)
-    tol = abstol / 2   # so that the bracket closed by Newton is narrower than `abstol`
-    k = one(T)   # distance beyond the Newton point, in tolerances, once Newton has converged
-    for i in 1:maxiters
-        newton_bracket_retcode(left, right, abstol) == ReturnCode.MaxIters || break
-        i == 1 || (dfx = df(x))   # only here, as no step uses it at the last point
+    T = typeof(left)
+    return (; inner, df, x, fx, dfx, last_step = T(Inf), older_step = T(Inf), k = one(T), first = true)
+end
 
-        newton = x - fx / dfx
-        δ = abs(newton - x)
-        # A short step means convergence only if it is finite and points into the bracket.
-        local t, ft
-        if isfinite(dfx) && sign(dfx) == sign(fr) && δ <= max(tol, 16 * eps(x))
-            # `x` is at the root up to the tolerance: close the other end of the bracket,
-            # doubling the distance until the sign of `f` changes.
-            δx = k * max(tol, eps(x))
-            t = clamp_interior(x == left ? newton + δx : newton - δx, left, right)
-            k *= 2
-            ft = f(t)
-            iszero(ft) && return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
-            isnan(ft) && return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
-            left, right, fl, fr, state = on_external_step(alg.alg, left, right, fl, fr, t, ft, state)
-        elseif left < newton < right && 2δ <= older_step
-            t = clamp_interior(newton, left, right)
-            ft = f(t)
-            iszero(ft) && return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
-            isnan(ft) && return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
-            left, right, fl, fr, state = on_external_step(alg.alg, left, right, fl, fr, t, ft, state)
-        else
-            left, right, fl, fr, t, ft, state, status = bracketing_step(
-                alg.alg, f, left, right, fl, fr, state, abstol
-            )
-            if status == ReturnCode.Success
-                return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
-            elseif status == ReturnCode.Failure
-                return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
-            elseif status == ReturnCode.FloatingPointLimit
-                break
-            end
-        end
-        older_step, last_step = last_step, abs(t - x)
-        sign(ft) == sign(fx) || (k = one(k))
-        x, fx = t, ft
-    end
-
-    # The end of the bracket with the smaller residual is the approximate root.
-    u, fu = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
-    retcode = newton_bracket_retcode(left, right, abstol)
-    return build_bracketing_solution(prob, alg, u, fu, left, right, retcode)
+@inline function _fallback_step(alg::Alefeld, f::F, left, right, fl, fr, state, abstol) where {F}
+    return bracketing_step(alg, f, left, right, fl, fr, state, abstol; stop_width = abstol)
+end
+@inline function _fallback_step(alg, f::F, left, right, fl, fr, state, abstol) where {F}
+    return bracketing_step(alg, f, left, right, fl, fr, state, abstol)
 end
 
 # `MaxIters` as long as the bracket can still shrink
-function newton_bracket_retcode(left, right, abstol)
+@inline function newton_bracket_retcode(left, right, abstol)
     nextfloat(left) == right && return ReturnCode.FloatingPointLimit
     return right - left < abstol ? ReturnCode.Success : ReturnCode.MaxIters
+end
+
+@inline function pre_step_check(::NewtonBracket, f, left, right, fl, fr, state, abstol)
+    retcode = newton_bracket_retcode(left, right, abstol)
+    if retcode != ReturnCode.MaxIters
+        u, fu = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
+        return true, u, fu, retcode
+    end
+    return false, left, fl, ReturnCode.Default
+end
+
+function bracketing_step(alg::NewtonBracket, f::F, left, right, fl, fr, state, abstol) where {F}
+    (; inner, df, x, fx, dfx, last_step, older_step, k, first) = state
+    first || (dfx = df(x))   # only here, as no step uses it at the last point
+
+    tol = abstol / 2   # so that the bracket closed by Newton is narrower than `abstol`
+    newton = x - fx / dfx
+    δ = abs(newton - x)
+    # A short step means convergence only if it is finite and points into the bracket.
+    local t, ft
+    if isfinite(dfx) && sign(dfx) == sign(fr) && δ <= max(tol, 16 * eps(x))
+        # `x` is at the root up to the tolerance: close the other end of the bracket,
+        # doubling the distance until the sign of `f` changes.
+        δx = k * max(tol, eps(x))
+        t = clamp_interior(x == left ? newton + δx : newton - δx, left, right)
+        k *= 2
+        ft = f(t)
+        iszero(ft) && return t, t, ft, ft, t, ft, state, ReturnCode.Success
+        isnan(ft) && return left, right, fl, fr, t, ft, state, ReturnCode.Failure
+        left, right, fl, fr, inner = on_external_step(alg.alg, left, right, fl, fr, t, ft, inner)
+    elseif left < newton < right && 2δ <= older_step
+        t = clamp_interior(newton, left, right)
+        ft = f(t)
+        iszero(ft) && return t, t, ft, ft, t, ft, state, ReturnCode.Success
+        isnan(ft) && return left, right, fl, fr, t, ft, state, ReturnCode.Failure
+        left, right, fl, fr, inner = on_external_step(alg.alg, left, right, fl, fr, t, ft, inner)
+    else
+        left, right, fl, fr, t, ft, inner, status = _fallback_step(
+            alg.alg, f, left, right, fl, fr, inner, abstol
+        )
+        if status != ReturnCode.Default
+            new_state = (; inner, df, x, fx, dfx, last_step, older_step, k, first = false)
+            return left, right, fl, fr, t, ft, new_state, status
+        end
+    end
+    older_step, last_step = last_step, abs(t - x)
+    sign(ft) == sign(fx) || (k = one(k))
+    new_state = (; inner, df, x = t, fx = ft, dfx, last_step, older_step, k, first = false)
+    return left, right, fl, fr, t, ft, new_state, ReturnCode.Default
+end
+
+@inline function post_step_check(
+        ::NewtonBracket, old_left, old_right, left, right, fl, fr, t, ft, state, abstol
+    )
+    return false, t, ft, left, right, ReturnCode.Default
+end
+
+@inline function final_solution(::NewtonBracket, left, right, fl, fr, state, abstol)
+    # The end of the bracket with the smaller residual is the approximate root.
+    u, fu = abs(fl) <= abs(fr) ? (left, fl) : (right, fr)
+    return u, fu, newton_bracket_retcode(left, right, abstol)
 end

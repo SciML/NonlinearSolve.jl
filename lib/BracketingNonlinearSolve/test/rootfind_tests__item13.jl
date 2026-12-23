@@ -163,7 +163,7 @@ end
 @testset "Fewer evaluations than ModAB" begin
     @testset for (f, df, tspan, root) in (
             ((u, p) -> u^2 - 2, (u, p) -> 2u, (1.0, 20.0), sqrt(2)),
-            ((u, p) -> exp(u) - 10, (u, p) -> exp(u), (0.0, 5.0), log(10)),
+            ((u, p) -> u^3 - 2u - 5, (u, p) -> 3u^2 - 2, (2.0, 3.0), 2.0945514815423265),
             ((u, p) -> cos(u) - u, (u, p) -> -sin(u) - 1, (0.0, 1.0), 0.7390851332151607),
         )
         calls = Ref(0)

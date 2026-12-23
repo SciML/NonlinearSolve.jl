@@ -94,53 +94,21 @@ function on_external_step(::Brent, left, right, fl, fr, t, ft, state)
     return left, right, fl, fr, new_state
 end
 
-function SciMLBase.__solve(
-        prob::IntervalNonlinearProblem, alg::Brent, args...;
-        maxiters = 1000, abstol = nothing, verbose = NonlinearVerbosity(), kwargs...
-    )
-    @assert !SciMLBase.isinplace(prob) "`Brent` only supports out-of-place problems."
-    verbose = normalize_verbose(verbose)
-
-    f = Base.Fix2(prob.f, prob.p)
-    left, right, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
-    fl, fr = f(left), f(right)
-
-    abstol = NonlinearSolveBase.get_tolerance(
-        left, abstol, promote_type(eltype(left), eltype(right))
-    )
-
-    init_sol = check_initial_bracket(
-        prob, alg, left, right, fl, fr, verbose; exact_left, exact_right
-    )
-    init_sol === nothing || return init_sol
-
-    state = init_bracketing_state(alg, left, right, fl, fr, abstol)
-    for _ in 1:maxiters
-        if abs((state.c - state.b) / 2) < abstol
-            return build_bracketing_solution(
-                prob, alg, state.b, state.fb, state.b, state.c, ReturnCode.Success
-            )
-        end
-        if nextfloat(left) == right
-            return build_bracketing_solution(
-                prob, alg, state.b, state.fb, state.b, state.c, ReturnCode.FloatingPointLimit
-            )
-        end
-        left, right, fl, fr, t, ft, state, status = bracketing_step(
-            alg, f, left, right, fl, fr, state, abstol
-        )
-        if status == ReturnCode.Success
-            return build_exact_solution(prob, alg, t, ft, ReturnCode.Success)
-        elseif status == ReturnCode.FloatingPointLimit
-            return build_bracketing_solution(
-                prob, alg, state.b, state.fb, state.b, state.c, ReturnCode.FloatingPointLimit
-            )
-        elseif status == ReturnCode.Failure
-            return build_bracketing_solution(prob, alg, t, ft, left, right, ReturnCode.Failure)
-        end
+@inline function pre_step_check(::Brent, f, left, right, fl, fr, state, abstol)
+    if abs((state.c - state.b) / 2) < abstol
+        return true, state.b, state.fb, ReturnCode.Success
+    elseif nextfloat(left) == right
+        return true, state.b, state.fb, ReturnCode.FloatingPointLimit
     end
+    return false, state.b, state.fb, ReturnCode.Default
+end
 
-    return build_bracketing_solution(
-        prob, alg, state.b, state.fb, state.b, state.c, ReturnCode.MaxIters
+@inline function post_step_check(
+        ::Brent, old_left, old_right, left, right, fl, fr, t, ft, state, abstol
     )
+    return false, t, ft, left, right, ReturnCode.Default
+end
+
+@inline function final_solution(::Brent, left, right, fl, fr, state, abstol)
+    return state.b, state.fb, ReturnCode.MaxIters
 end

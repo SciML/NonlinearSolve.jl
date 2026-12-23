@@ -45,6 +45,7 @@ end
 
 @inline function clamp_interior(t, left, right)
     tT = convert(typeof(left), t)
+    (isfinite(tT) && left < tT < right) && return tT
     isnan(tT) && return safe_midpoint(left, right)
     return clamp(tT, nextfloat(left), prevfloat(right))
 end
@@ -89,27 +90,3 @@ function bracket_endpoints(tspan)
 end
 
 bracket_arity_error() = ArgumentError("an interval bracket has exactly two entries")
-
-"""
-    check_initial_bracket(prob, alg, left, right, fl, fr, verbose; exact_left, exact_right)
-
-Return a terminal solution if either endpoint is an exact root or if the interval does not
-enclose a sign change; otherwise return `nothing`.
-"""
-function check_initial_bracket(
-        prob, alg, left, right, fl, fr, verbose;
-        exact_left = ReturnCode.ExactSolutionLeft,
-        exact_right = ReturnCode.ExactSolutionRight,
-    )
-    iszero(fl) && return build_exact_solution(prob, alg, left, fl, exact_left)
-    iszero(fr) && return build_exact_solution(prob, alg, right, fr, exact_right)
-    if same_signs(fl, fr) || sign(fl) == sign(fr)
-        @SciMLMessage(
-            "The interval is not an enclosing interval, opposite signs at the \
-        boundaries are required.",
-            verbose, :non_enclosing_interval
-        )
-        return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
-    end
-    return nothing
-end

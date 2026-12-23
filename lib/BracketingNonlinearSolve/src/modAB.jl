@@ -25,6 +25,14 @@ If `f` evaluates to `NaN` at an iterate, the solver stops and returns
 """
 struct ModAB <: AbstractBracketingAlgorithm end
 
+@inline function promote_bracket(::ModAB, left, right, fl, fr)
+    # The secant step mixes abscissae with residual ratios, so promote the bracket to that
+    # type once (e.g. Float32 tspan with Float64 residuals, or Dual residuals from a
+    # closure-captured Dual) to keep left and right the same type throughout the iterations.
+    T = typeof(abs(fl) / (abs(fl) + abs(fr)) * left)
+    return convert(T, left), convert(T, right)
+end
+
 function init_bracketing_state(::ModAB, left, right, fl, fr, abstol)
     return (;
         bisecting = true,
@@ -39,6 +47,16 @@ end
 function propose_step(::ModAB, left, right, fl, fr, state, abstol)
     t = state.bisecting ? safe_midpoint(left, right) : safe_secant(left, state.y1, right, state.y2)
     return t, nothing
+end
+
+function bracketing_step(alg::ModAB, f::F, left, right, fl, fr, state, abstol) where {F}
+    t, _ = propose_step(alg, left, right, fl, fr, state, abstol)
+    t = convert(typeof(left), t)
+    ft = t == left ? fl : t == right ? fr : f(t)
+    iszero(ft) && return t, t, ft, ft, t, ft, state, ReturnCode.Success
+    isnan(ft) && return left, right, fl, fr, t, ft, state, ReturnCode.Failure
+    left, right, fl, fr, state = accept_step(alg, left, right, fl, fr, t, ft, state, nothing, abstol)
+    return left, right, fl, fr, t, ft, state, ReturnCode.Default
 end
 
 function accept_step(::ModAB, left, right, fl, fr, t, ft, state, _)
@@ -98,48 +116,13 @@ function on_external_step(::ModAB, left, right, fl, fr, t, ft, state)
     return left, right, fl, fr, new_state
 end
 
-function SciMLBase.__solve(
-        prob::IntervalNonlinearProblem, alg::ModAB, args...;
-        maxiters = 1000, abstol = nothing, verbose::NonlinearVerbosity = NonlinearVerbosity(), kwargs...
+@inline function post_step_check(
+        ::ModAB, old_left, old_right, left, right, fl, fr, t, ft, state, abstol
     )
-    @assert !SciMLBase.isinplace(prob) "`ModAB` only supports out-of-place problems."
-
-    f = Base.Fix2(prob.f, prob.p)
-    x1, x2, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
-    y1, y2 = f(x1), f(x2)
-
-    abstol = NonlinearSolveBase.get_tolerance(
-        x1, abstol, promote_type(eltype(x1), eltype(x2))
-    )
-
-    # The secant step mixes abscissae with residual ratios, so promote the bracket to that
-    # type once (e.g. Float32 tspan with Float64 residuals, or Dual residuals from a
-    # closure-captured Dual) to keep x1 and x2 the same type throughout the iterations.
-    T = typeof(abs(y1) / (abs(y1) + abs(y2)) * x1)
-    x1, x2 = convert(T, x1), convert(T, x2)
-
-    init_sol = check_initial_bracket(
-        prob, alg, x1, x2, y1, y2, verbose; exact_left, exact_right
-    )
-    init_sol === nothing || return init_sol
-
-    state = init_bracketing_state(alg, x1, x2, y1, y2, abstol)
-    i = 1
-    while i < maxiters
-        t, _ = propose_step(alg, x1, x2, y1, y2, state, abstol)
-        y3 = t == x1 ? y1 : t == x2 ? y2 : f(t)
-        if iszero(y3)
-            return build_exact_solution(prob, alg, t, y3, ReturnCode.Success)
-        elseif isnan(y3)
-            return build_bracketing_solution(prob, alg, t, y3, x1, x2, ReturnCode.Failure)
-        elseif (x2 - x1) < 2 * abstol
-            return build_bracketing_solution(prob, alg, t, y3, x1, x2, ReturnCode.Success)
-        end
-        x1, x2, y1, y2, state = accept_step(alg, x1, x2, y1, y2, t, y3, state, nothing)
-        if nextfloat(x1) == x2
-            return build_bracketing_solution(prob, alg, x2, f(x2), x1, x2, ReturnCode.FloatingPointLimit)
-        end
-        i += 1
+    if old_right - old_left < 2 * abstol
+        return true, t, ft, old_left, old_right, ReturnCode.Success
+    elseif nextfloat(left) == right
+        return true, right, fr, left, right, ReturnCode.FloatingPointLimit
     end
-    return build_bracketing_solution(prob, alg, x1, y1, x1, x2, ReturnCode.MaxIters)
+    return false, t, ft, left, right, ReturnCode.Default
 end
