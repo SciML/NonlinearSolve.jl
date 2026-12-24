@@ -282,8 +282,13 @@ function InternalAPI.solve!(
             end
             A = cache.J
             if Utils.can_setindex(cache.rhs_cache)
-                cache.rhs_cache[1:length(fu)] .= Utils.safe_vec(fu)
-                cache.rhs_cache[(length(fu) + 1):end] .= false
+                fu_vec = Utils.safe_vec(fu)
+                if ReactantCore.within_compile()
+                    copyto!(cache.rhs_cache, vcat(fu_vec, zero(Utils.safe_vec(u))))
+                else
+                    cache.rhs_cache[1:length(fu)] .= fu_vec
+                    cache.rhs_cache[(length(fu) + 1):end] .= false
+                end
             else
                 cache.rhs_cache = vcat(Utils.safe_vec(fu), zero(Utils.safe_vec(u)))
             end

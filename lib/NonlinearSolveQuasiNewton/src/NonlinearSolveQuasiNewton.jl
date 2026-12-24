@@ -28,7 +28,7 @@ using ArrayInterface: ArrayInterface
 using StaticArraysCore: StaticArray, Size, MArray
 
 using CommonSolve: CommonSolve
-using LinearAlgebra: LinearAlgebra, Diagonal, dot, diag
+using LinearAlgebra: LinearAlgebra, Diagonal, dot, diag, diagind
 using LinearSolve: LinearSolve # Trigger Linear Solve extension in NonlinearSolveBase
 using MaybeInplace: @bb
 using NonlinearSolveBase: NonlinearSolveBase, AbstractNonlinearSolveAlgorithm,

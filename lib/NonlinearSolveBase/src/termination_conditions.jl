@@ -448,7 +448,11 @@ function check_and_update!(tc_cache, cache, fu, u, uprev, mode)
     cache.retcode = ifelse(converged, tc_cache.retcode, cache.retcode)
     cache.force_stop = converged | cache.force_stop
     if mode isa AbstractSafeBestNonlinearTerminationMode
-        update_from_termination_cache!(tc_cache, cache, mode, u; active = converged)
+        if ReactantCore.within_compile()
+            _restore_best_traced!(tc_cache, cache, converged)
+        elseif converged
+            update_from_termination_cache!(tc_cache, cache, mode, u)
+        end
     end
     return nothing
 end
@@ -472,7 +476,18 @@ function update_from_termination_cache!(
     # `Best` modes retain the lowest-objective iterate, which is usually the one the solve
     # ended on; only a genuine rollback needs the residual recomputed.
     tc_cache.u === nothing && return nothing
-    restore = active & (get_u(cache) != tc_cache.u)
+    ReactantCore.within_compile() && return _restore_best_traced!(tc_cache, cache, active)
+    (active && get_u(cache) != tc_cache.u) || return nothing
+    if SciMLBase.isinplace(cache)
+        copyto!(get_u(cache), tc_cache.u)
+    else
+        SciMLBase.set_u!(cache, copy(tc_cache.u))
+    end
+    return Utils.evaluate_f!(cache, get_u(cache), cache.p)
+end
+
+function _restore_best_traced!(tc_cache, cache, finished)
+    restore = finished & (get_u(cache) != tc_cache.u)
     ReactantCore.@trace track_numbers = false if restore
         if SciMLBase.isinplace(cache)
             copyto!(get_u(cache), tc_cache.u)
