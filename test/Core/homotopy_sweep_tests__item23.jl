@@ -695,3 +695,85 @@ let
         end
     end
 end
+
+# When inner-cache reinit! throws after mutating options (e.g. a custom termination norm
+# throwing after maxiters/tolerances were written), both an intervening valid keyword
+# restart and a tracking_abstol-enabled exempt-anchor solve must restore all retained
+# options rather than leaking the rejected option.
+let
+    h_opt(u, p, λ) = [only(u)^2 - (1 + 8λ)]
+    function make_opt_cache(alg; kwargs...)
+        reject = Ref(false)
+        checknorm(u) = reject[] ? throw(DomainError(only(u), "rejected restart")) : abs(only(u))
+        cache = init(
+            HomotopyProblem(h_opt, [1.0]), alg;
+            termination_condition = AbsNormSafeTerminationMode(checknorm),
+            maxiters = 60, kwargs...,
+        )
+        return cache, reject
+    end
+    function reject_opt_restart(f, reject)
+        reject[] = true
+        try
+            f()
+            return false
+        catch e
+            e isa DomainError || rethrow()
+            return true
+        finally
+            reject[] = false
+        end
+    end
+
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), nsteps = 2, adaptive = false),
+            KantorovichHomotopy(;
+                inner = NewtonRaphson(), nsteps = 2, strict = false
+            ),
+        )
+        for intervening_restart in (false, true)
+            c, reject = make_opt_cache(alg; abstol = 1.0e-10, reltol = 1.0e-12)
+            @test SciMLBase.successful_retcode(solve!(c))
+            @test reject_opt_restart(reject) do
+                reinit!(c, [1.0]; abstol = 0.1)
+            end
+            if intervening_restart
+                reinit!(c, [1.0]; reltol = 1.0e-13)
+            end
+            s = solve!(c)
+            @test SciMLBase.successful_retcode(s)
+            @test c.kwargs.abstol == 1.0e-10
+            @test NonlinearSolveBase.get_abstol(c.inner_cache) == 1.0e-10
+            @test abs(only(h_opt(s.u, nothing, 1.0))) <= 1.0e-10
+            @test only(s.u) ≈ 3.0 atol = 1.0e-10
+        end
+    end
+
+    for tracking_alg in (
+            HomotopySweep(;
+                inner = NewtonRaphson(), nsteps = 2, adaptive = false,
+                tracking_abstol = 1.0e-4,
+            ),
+            KantorovichHomotopy(;
+                inner = NewtonRaphson(), nsteps = 2, strict = false,
+                tracking_abstol = 1.0e-4,
+            ),
+        )
+        for intervening_restart in (false, true)
+            c, reject = make_opt_cache(tracking_alg; maxtime = 30.0)
+            @test SciMLBase.successful_retcode(solve!(c))
+            @test reject_opt_restart(reject) do
+                reinit!(c, [1.0]; maxiters = 1)
+            end
+            if intervening_restart
+                reinit!(c, [1.0]; maxtime = 20.0)
+            end
+            s = solve!(c)
+            @test SciMLBase.successful_retcode(s)
+            @test c.kwargs.maxiters == 60
+            @test c.inner_cache.maxiters == 60
+            @test NonlinearSolveBase.get_abstol(c.inner_cache) == 1.0e-4
+            @test only(s.u) ≈ 3.0 atol = 1.0e-8
+        end
+    end
+end

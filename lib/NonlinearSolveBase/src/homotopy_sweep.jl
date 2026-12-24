@@ -737,6 +737,29 @@ function _remake_homotopy_overrides(prob::SciMLBase.HomotopyProblem, u0, p)
         SciMLBase.remake(prob; u0 = _u0, p = _p)
 end
 
+_as_namedtuple(kw::NamedTuple) = kw
+_as_namedtuple(kw) = values(kw)::NamedTuple
+
+function _sweep_inner_kwargs(prob, alg, kwargs, fixλ, budget, cap_active, tol_active)
+    prob_kw = isempty(prob.kwargs) ? (;) : _as_namedtuple(prob.kwargs)
+    overrides = merge(
+        _fixed_postcondition_override(prob, kwargs, fixλ),
+        cap_active ? (; maxiters = budget) : (;),
+        tol_active ? (; abstol = alg.tracking_abstol) : (;),
+    )
+    return merge(prob_kw, _as_namedtuple(kwargs), overrides)
+end
+
+@noinline function _restore_dirty_inner_cache!(sweep_cache::HomotopySweepCache, guess)
+    (; prob, alg, kwargs, fixλ, inner_cache, budget, cap_active, tol_active) = sweep_cache
+    restore_kw = _sweep_inner_kwargs(
+        prob, alg, kwargs, fixλ, budget, cap_active, tol_active
+    )
+    SciMLBase.reinit!(inner_cache, guess; p = prob.p, restore_kw...)
+    sweep_cache.inner_options_dirty = false
+    return nothing
+end
+
 function _build_sweep_inner_cache(
         prob::SciMLBase.HomotopyProblem{uType, iip},
         alg::Union{HomotopySweep, KantorovichHomotopy}, args, kwargs,
@@ -752,14 +775,10 @@ function _build_sweep_inner_cache(
         )
     end
     inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
-    overrides = merge(
-        _fixed_postcondition_override(prob, kwargs, fixλ),
-        cap_active ? (; maxiters = budget) : (;),
-        tol_active ? (; abstol = alg.tracking_abstol) : (;),
+    inner_kw = _sweep_inner_kwargs(
+        prob, alg, kwargs, fixλ, budget, cap_active, tol_active
     )
-    inner_cache = init(
-        inner_prob, alg.inner, args...; prob.kwargs..., kwargs..., overrides...
-    )
+    inner_cache = init(inner_prob, alg.inner, args...; inner_kw...)
     return inner_cache, guess
 end
 
@@ -883,7 +902,15 @@ function SciMLBase.reinit!(
                 new_anchor_p = new_post === nothing ? cache.anchor_p :
                     _anchor_snapshot!(cache.anchor_p, p)
                 inner_reinit_started = true
-                SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
+                if cache.inner_options_dirty
+                    restore_kw = _sweep_inner_kwargs(
+                        prob, cache.alg, merged_kwargs, cache.fixλ,
+                        new_budget, cache.cap_active, cache.tol_active
+                    )
+                    SciMLBase.reinit!(cache.inner_cache, guess; p, restore_kw...)
+                else
+                    SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
+                end
                 cache.guess = guess
                 cache.anchor_u0 = new_anchor_u0
                 cache.anchor_p = new_anchor_p
@@ -974,13 +1001,7 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
     end
     if !tol_active
         if sweep_cache.inner_options_dirty
-            restore_kw = merge(
-                values(prob.kwargs), kwargs,
-                _fixed_postcondition_override(prob, kwargs, fixλ),
-                cap_active ? (; maxiters = budget) : (;),
-            )
-            SciMLBase.reinit!(inner_cache, guess; p = prob.p, restore_kw...)
-            sweep_cache.inner_options_dirty = false
+            _restore_dirty_inner_cache!(sweep_cache, guess)
         else
             SciMLBase.reinit!(inner_cache, guess; prob.p)
         end
@@ -1081,10 +1102,14 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
             _sweep_warmstart!(guess, u)
         end
         fixλ.λ = next_λ
-        # Retaining reinit!: a polyalgorithm inner resumes from the subalgorithm that
-        # won the previous solve (the anchor's full-ladder run discovers the winner)
-        # instead of re-failing the cheaper ladder members on every warm-started step.
-        reinit_retaining!(inner_cache, guess, prob.p)
+        if sweep_cache.inner_options_dirty
+            _restore_dirty_inner_cache!(sweep_cache, guess)
+        else
+            # Retaining reinit!: a polyalgorithm inner resumes from the subalgorithm that
+            # won the previous solve (the anchor's full-ladder run discovers the winner)
+            # instead of re-failing the cheaper ladder members on every warm-started step.
+            reinit_retaining!(inner_cache, guess, prob.p)
+        end
         last_sol, first_Θ, rejected_Θ, has_Θ, contraction_rejected =
             _homotopy_corrector!(inner_cache, alg, λT)
 
