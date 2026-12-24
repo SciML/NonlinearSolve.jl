@@ -29,7 +29,20 @@ function identity_jacobian(u::Number, fu::Number, α = true)
 end
 function identity_jacobian(u, fu, α = true)
     J = NLBUtils.safe_similar(u, promote_type(eltype(u), eltype(fu)), length(fu), length(u))
-    return NLBUtils.make_identity!!(J, α)
+    J = ArrayInterface.can_setindex(J) ? J : similar(J)
+    if ReactantCore.within_compile()
+        J .= ifelse.(axes(J, 1) .== axes(J, 2)', α, zero(α))
+        return J
+    end
+    fill!(J, false)
+    if ArrayInterface.fast_scalar_indexing(J)
+        @simd ivdep for i in axes(J, 1)
+            @inbounds J[i, i] = α
+        end
+    else
+        J[diagind(J)] .= α
+    end
+    return J
 end
 function identity_jacobian(u::StaticArray, fu, α = true)
     return SMatrix{length(fu), length(u), promote_type(eltype(fu), eltype(u))}(I * α)
