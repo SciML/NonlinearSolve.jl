@@ -43,7 +43,10 @@ These tolerances are interpreted by the termination condition.
   evaluates and differentiates, so termination and `sol.resid` are measured on it. `G`
   must be root-preserving: `G(r, u, p) = 0` if and only if `r = 0`.
 * `postcondition`: an iterate corrector `H` applied to every accepted iterate before the
-  residual is evaluated or convergence tested there, and once to the initial guess.
+  residual is evaluated or convergence tested there, and once to the initial guess
+  (homotopy continuation drivers may re-apply the initial-guess correction on fresh
+  anchor, retry, or landing solves and for un-snapshotted mutable or large dictionary
+  parameter containers).
   Out-of-place problems return the corrected iterate,
   `u_new = postcondition(u_proposed, u_prev, p, cache)`; in-place problems overwrite the
   first argument, `postcondition(u_proposed, u_prev, p, cache) -> nothing`. The fourth

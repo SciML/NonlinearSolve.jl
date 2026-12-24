@@ -1,6 +1,8 @@
 using NonlinearSolve
+using NonlinearSolveBase
 using CommonSolve
 using SciMLBase
+import SymbolicIndexingInterface as SII
 using Test
 
 function Hcache!(du, u, p, λ)
@@ -458,6 +460,29 @@ let
         @test first_target_u[] ≈ 5.0 atol = 1.0e-6
         @test s_re.u ≈ [5.0] atol = 1.0e-6
         @test u0_f32 == Float32[1]
+
+        # Nonrepresentable root detects Float32 truncation in accepted-state storage
+        h_sqrt(u, p, λ) = [u[1]^2 - (1.0f0 + λ)]
+        u0_sqrt = Float32[1]
+        c_sqrt = init(
+            HomotopyProblem(h_sqrt, u0_sqrt; λspan = (0.0f0, 1.0f0)), alg;
+            postcondition = guard_wide, abstol = 1.0e-10,
+        )
+        @test c_sqrt.u !== c_sqrt.u_prev
+        for _ in 1:2
+            s_sq = solve!(c_sqrt)
+            @test SciMLBase.successful_retcode(s_sq)
+            @test eltype(s_sq.u) === Float64
+            @test c_sqrt.u !== c_sqrt.u_prev
+            @test abs(only(s_sq.u)^2 - 2.0) <= 1.0e-10
+        end
+        reinit!(c_sqrt, u0_sqrt; abstol = 1.0e-10)
+        s_sq_re = solve!(c_sqrt)
+        @test SciMLBase.successful_retcode(s_sq_re)
+        @test eltype(s_sq_re.u) === Float64
+        @test c_sqrt.u !== c_sqrt.u_prev
+        @test abs(only(s_sq_re.u)^2 - 2.0) <= 1.0e-10
+        @test u0_sqrt == Float32[1]
     end
 end
 
@@ -585,5 +610,88 @@ let
         reinit!(c_strict, u0_s; abstol = 1.0e-8)
         @test solve!(c_strict).u ≈ [expected_root] atol = 1.0e-6
         @test u0_s == Float32[-1.0e-4]
+    end
+end
+
+# Read-only AbstractDict parameters implementing SII.remake_buffer must restart cleanly
+# without calling `empty!` / `setindex!`, and rejecting a restart with a looser candidate
+# tolerance must leave both outer and inner tolerances intact across subsequent solves.
+struct ReadOnlySweepRates <: AbstractDict{Symbol, Float64}
+    data::Dict{Symbol, Float64}
+end
+Base.length(r::ReadOnlySweepRates) = length(r.data)
+Base.iterate(r::ReadOnlySweepRates, s...) = iterate(r.data, s...)
+Base.getindex(r::ReadOnlySweepRates, k) = r.data[k]
+Base.get(r::ReadOnlySweepRates, k, d) = get(r.data, k, d)
+Base.copy(r::ReadOnlySweepRates) = ReadOnlySweepRates(copy(r.data))
+SII.remake_buffer(sys, r::ReadOnlySweepRates, ks, vs) =
+    ReadOnlySweepRates(merge(r.data, Dict(zip(ks, vs))))
+
+let
+    h_ro(u, p, λ) = [u[1]^2 - p[:rate] - 2 * λ]
+    id_ro(u, v, p, c) = u
+    reject_neg_rate(u, v, p, c) = (p[:rate] < 0 && throw(DomainError(p[:rate], "bad rate")); u)
+
+    for alg in (
+            HomotopySweep(; inner = NewtonRaphson(), nsteps = 2),
+            KantorovichHomotopy(; inner = NewtonRaphson(), nsteps = 2, strict = false),
+        )
+        r1 = ReadOnlySweepRates(Dict(:rate => 3.0))
+        r2 = ReadOnlySweepRates(Dict(:rate => 8.0))
+        c_ro = init(
+            HomotopyProblem(h_ro, [1.5], r1), alg;
+            postcondition = id_ro, abstol = 1.0e-10, reltol = 1.0e-12,
+        )
+        s1 = solve!(c_ro)
+        @test SciMLBase.successful_retcode(s1)
+        @test s1.u ≈ [sqrt(5.0)] atol = 1.0e-10
+
+        @test reinit!(c_ro, [2.5]; p = r2, abstol = 1.0e-3) === c_ro
+        s2 = solve!(c_ro)
+        @test SciMLBase.successful_retcode(s2)
+        @test s2.prob.p[:rate] == 8.0
+        @test abs(only(h_ro(s2.u, s2.prob.p, 1.0))) <= 1.0e-3
+        @test r1[:rate] == 3.0 && r2[:rate] == 8.0
+
+        # Rejected candidate with looser tolerance must keep both outer and inner abstol=1e-10
+        c_rej = init(
+            HomotopyProblem(h_ro, [1.5], ReadOnlySweepRates(Dict(:rate => 3.0))), alg;
+            postcondition = reject_neg_rate, abstol = 1.0e-10, reltol = 1.0e-12,
+        )
+        @test SciMLBase.successful_retcode(solve!(c_rej))
+        @test_throws DomainError reinit!(
+            c_rej, [2.5]; p = ReadOnlySweepRates(Dict(:rate => -1.0)), abstol = 1.0e-3,
+        )
+        @test c_rej.kwargs.abstol == 1.0e-10
+        @test NonlinearSolveBase.get_abstol(c_rej.inner_cache) == 1.0e-10
+        for _ in 1:2
+            s_rec = solve!(c_rej)
+            @test SciMLBase.successful_retcode(s_rec)
+            @test c_rej.kwargs.abstol == 1.0e-10
+            @test NonlinearSolveBase.get_abstol(c_rej.inner_cache) == 1.0e-10
+            @test s_rec.prob.p[:rate] == 3.0
+            @test abs(only(h_ro(s_rec.u, s_rec.prob.p, 1.0))) <= 1.0e-10
+        end
+
+        # Also check inner-cache rejection (e.g. residual DomainError with looser abstol)
+        h_dom(u, p, λ) = [u[1]^2 - sqrt(p[:rate]) - 2 * λ]
+        c_dom = init(
+            HomotopyProblem(h_dom, [1.5], ReadOnlySweepRates(Dict(:rate => 9.0))), alg;
+            postcondition = id_ro, abstol = 1.0e-10, reltol = 1.0e-12,
+        )
+        @test SciMLBase.successful_retcode(solve!(c_dom))
+        @test_throws DomainError reinit!(
+            c_dom, [2.5]; p = ReadOnlySweepRates(Dict(:rate => -1.0)), abstol = 1.0e-3,
+        )
+        @test c_dom.kwargs.abstol == 1.0e-10
+        @test NonlinearSolveBase.get_abstol(c_dom.inner_cache) == 1.0e-10
+        for _ in 1:2
+            s_dom = solve!(c_dom)
+            @test SciMLBase.successful_retcode(s_dom)
+            @test c_dom.kwargs.abstol == 1.0e-10
+            @test NonlinearSolveBase.get_abstol(c_dom.inner_cache) == 1.0e-10
+            @test s_dom.prob.p[:rate] == 9.0
+            @test abs(only(h_dom(s_dom.u, s_dom.prob.p, 1.0))) <= 1.0e-10
+        end
     end
 end

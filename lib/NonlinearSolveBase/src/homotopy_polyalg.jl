@@ -61,10 +61,11 @@ attempt.
 The handoff only engages when the natural-parameter stage made real progress (the
 backed-off `λ_h` lies strictly past `λspan[1]`); a stage that failed at the `λspan[1]`
 anchor itself, or within the backoff width of it, leaves the fallback stages with the
-current cold full-range behavior. A warm-handoff success is returned as a solution of
-the *original* problem (same `prob`, same `u` type); the stage's solution of the
-shrunken problem is attached as `original` only when `store_original = Val(true)` (see
-below) — by default it is dropped so the returned solution stays concretely typed.
+current cold full-range behavior. A warm-handoff success retains the full `λ` span and the effective solve-time `u0` and `p`
+(without overrides it retains the original problem object) with the same `u` type; the
+stage's solution of the shrunken problem is attached as `original` only when
+`store_original = Val(true)` (see below) — by default it is dropped so the returned solution
+stays concretely typed.
 
 ### Arguments
 
@@ -250,8 +251,9 @@ end
 # `_sweep_nonlinear_function` fixes `λ` across the residual and every derivative field it
 # carries (`jac`/`jac_prototype`/`sparsity`/`colorvec`) — the same λ-fixed
 # `NonlinearFunction` the sweep hands its own inner solver at each step. The result is
-# rebuilt against the original `HomotopyProblem` so the returned solution keeps its symbolic
-# indexing (`prob.f.sys`).
+# rebuilt against the effective `HomotopyProblem` (full `λ` span, solve-time `u0` and `p`,
+# and original problem object when no overrides are given) so the returned solution keeps
+# its symbolic indexing (`prob.f.sys`).
 function CommonSolve.solve(
         prob::SciMLBase.HomotopyProblem{uType, iip},
         alg::AbstractNonlinearSolveAlgorithm, args...;

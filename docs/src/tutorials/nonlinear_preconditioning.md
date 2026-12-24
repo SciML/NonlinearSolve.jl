@@ -276,10 +276,10 @@ contract:
     `λ` is left at its proposed value so the next Newton iteration restores the
     pseudo-arclength constraint without dividing by a vanishing `λ` tangent at folds.
   - The inner solver corrects accepted updates and its initial guess. Fresh anchor, retry,
-    and landing solves — as well as cached sweep starts with nested dictionaries or other
-    opaque mutable parameter containers that cannot be snapshotted — can therefore call
-    the corrector again with `cache === nothing`. Large flat dictionaries (currently more
-    than 128 entries) can also trigger a second initial correction even when unchanged.
+    and landing solves — as well as cached sweep starts with nested or custom dictionaries
+    or other opaque mutable parameter containers that cannot be snapshotted — can therefore
+    call the corrector again with `cache === nothing`. Large flat dictionaries (currently
+    more than 128 entries) can also trigger a second initial correction even when unchanged.
     Reused tracking steps start directly from their predictors: predictor extrapolations
     between continuation steps are not clipped, and each step's first Newton update sees
     the predicted warm start as `u_prev`.

@@ -311,7 +311,7 @@ struct _RecordSnapshot{T, F <: Tuple}
     fields::F
 end
 
-struct _DictSnapshot{D <: AbstractDict}
+struct _DictSnapshot{D <: Dict}
     entries::D
     valid::Bool
 end
@@ -352,7 +352,7 @@ function _anchor_snapshot(x::T) where {T}
     if _is_flat_anchor_tuple(T)
         return map(_anchor_snapshot, x)
     end
-    if x isa AbstractDict
+    if x isa Dict
         if _is_immutable_anchor_value(keytype(T)) && _is_immutable_anchor_value(valtype(T))
             return length(x) <= MAX_ANCHOR_DICT_ENTRIES ?
                 _DictSnapshot(copy(x), true) :
@@ -375,7 +375,7 @@ function _anchor_snapshot!(dst::A, src::A) where {A <: AbstractArray}
     end
     return _anchor_snapshot(src)
 end
-function _anchor_snapshot!(dst::_DictSnapshot{D}, src::D) where {D <: AbstractDict}
+function _anchor_snapshot!(dst::_DictSnapshot{D}, src::D) where {D <: Dict}
     if _is_immutable_anchor_value(keytype(D)) && _is_immutable_anchor_value(valtype(D)) &&
             dst.entries !== src
         empty!(dst.entries)
@@ -391,6 +391,9 @@ function _anchor_snapshot!(dst::_DictSnapshot{D}, src::D) where {D <: AbstractDi
 end
 _anchor_snapshot!(dst, src) = _anchor_snapshot(src)
 
+_invalidate_anchor_snapshot(snap::_DictSnapshot) = _DictSnapshot(snap.entries, false)
+_invalidate_anchor_snapshot(snap) = snap
+
 _anchor_matches(::_OpaqueAnchor, live) = false
 _anchor_matches(::Nothing, live) = live === nothing
 function _anchor_matches(snap::AbstractArray, live::AbstractArray)
@@ -403,7 +406,7 @@ end
 function _anchor_matches(snap::NamedTuple{K}, live::NamedTuple{K}) where {K}
     return _anchor_matches(values(snap), values(live))
 end
-function _anchor_matches(snap::_DictSnapshot, live::AbstractDict)
+function _anchor_matches(snap::_DictSnapshot, live::Dict)
     snap.valid || return false
     entries = snap.entries
     length(entries) == length(live) || return false
@@ -435,6 +438,7 @@ _anchor_matches(snap, live) = isequal(snap, live)
     cap_active::Bool
     tol_active::Bool
     anchor_guess_ready::Bool
+    inner_options_dirty::Bool
     anchor_u0
     anchor_p
 end
@@ -806,7 +810,7 @@ function _homotopy_sweep_init(
     return HomotopySweepCache(
         prob, alg, args, (; kwargs...), fixλ, inner_cache,
         u0_buf, u, u_prev, guess, virtual, budget, cap_active, tol_active,
-        has_post, anchor_u0, anchor_p
+        has_post, false, anchor_u0, anchor_p
     )
 end
 
@@ -839,6 +843,7 @@ function SciMLBase.reinit!(
         )
         old_λ = cache.fixλ.λ
         cache.fixλ.λ = float(first(prob.λspan))
+        inner_reinit_started = false
         try
             # Stage candidate starts in private `cache.u0_buf` (which retains the
             # pre-correction concrete start type and never aliases `cache.u` /
@@ -870,21 +875,33 @@ function SciMLBase.reinit!(
                         Val(SciMLBase.isinplace(prob))
                     )
                 end
+                # Stage potentially throwing snapshot work before mutating the active
+                # inner solver options so a failed snapshot never leaks candidate
+                # tolerances or budgets into subsequent solves.
+                new_anchor_u0 = new_post === nothing ? cache.anchor_u0 :
+                    _anchor_snapshot!(cache.anchor_u0, u0)
+                new_anchor_p = new_post === nothing ? cache.anchor_p :
+                    _anchor_snapshot!(cache.anchor_p, p)
+                inner_reinit_started = true
                 SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
                 cache.guess = guess
-                if new_post !== nothing
-                    cache.anchor_u0 = _anchor_snapshot!(cache.anchor_u0, u0)
-                    cache.anchor_p = _anchor_snapshot!(cache.anchor_p, p)
-                end
+                cache.anchor_u0 = new_anchor_u0
+                cache.anchor_p = new_anchor_p
             end
         catch
             cache.fixλ.λ = old_λ
+            cache.anchor_u0 = _invalidate_anchor_snapshot(cache.anchor_u0)
+            cache.anchor_p = _invalidate_anchor_snapshot(cache.anchor_p)
             cache.anchor_guess_ready = false
+            if inner_reinit_started
+                cache.inner_options_dirty = true
+            end
             rethrow()
         end
         cache.kwargs = merged_kwargs
         cache.budget = new_budget
         cache.anchor_guess_ready = new_post !== nothing
+        cache.inner_options_dirty = false
     else
         cache.anchor_guess_ready = false
     end
@@ -956,7 +973,17 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
         )
     end
     if !tol_active
-        SciMLBase.reinit!(inner_cache, guess; prob.p)
+        if sweep_cache.inner_options_dirty
+            restore_kw = merge(
+                values(prob.kwargs), kwargs,
+                _fixed_postcondition_override(prob, kwargs, fixλ),
+                cap_active ? (; maxiters = budget) : (;),
+            )
+            SciMLBase.reinit!(inner_cache, guess; p = prob.p, restore_kw...)
+            sweep_cache.inner_options_dirty = false
+        else
+            SciMLBase.reinit!(inner_cache, guess; prob.p)
+        end
     end
 
     # Anchor: solve the system at λ = λspan[1] from u0 BEFORE stepping. For the
