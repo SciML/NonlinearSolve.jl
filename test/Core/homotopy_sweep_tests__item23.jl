@@ -777,3 +777,111 @@ let
         end
     end
 end
+
+# Composable inner solvers are only required to support `init`/`reinit!`/`solve!`, not to
+# accept init-only keywords (such as `verbose`) inside `reinit!`. Dirty-cache recovery must
+# rebuild through `init` so both immediate `solve!` and intervening valid restarts succeed
+# without forwarding init-only options to `reinit!` or double-invoking initial postconditions.
+struct StrictReinitNewton <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
+struct StrictReinitCache{C} <: NonlinearSolveBase.AbstractNonlinearSolveCache
+    inner::C
+end
+
+function SciMLBase.__init(
+        prob::SciMLBase.AbstractNonlinearProblem, ::StrictReinitNewton, args...; kw...
+    )
+    return StrictReinitCache(SciMLBase.__init(prob, NewtonRaphson(), args...; kw...))
+end
+
+function CommonSolve.solve(
+        prob::SciMLBase.AbstractNonlinearProblem, ::StrictReinitNewton, args...; kw...
+    )
+    return CommonSolve.solve(prob, NewtonRaphson(), args...; kw...)
+end
+
+CommonSolve.solve!(c::StrictReinitCache) = CommonSolve.solve!(c.inner)
+
+function SciMLBase.reinit!(
+        c::StrictReinitCache, u0; p,
+        maxiters = c.inner.maxiters, maxtime = c.inner.maxtime,
+        abstol = NonlinearSolveBase.get_abstol(c.inner),
+        reltol = NonlinearSolveBase.get_reltol(c.inner),
+    )
+    maxiters > 0 || throw(ArgumentError("nonpositive Newton budget"))
+    SciMLBase.reinit!(c.inner, u0; p, maxiters, maxtime, abstol, reltol)
+    return c
+end
+
+let
+    h_strict(u, p, λ) = [only(u)^2 - (1 + 8λ)]
+    for alg in (
+            HomotopySweep(; inner = StrictReinitNewton(), nsteps = 2, adaptive = false),
+            HomotopySweep(;
+                inner = StrictReinitNewton(), nsteps = 2, adaptive = false,
+                tracking_abstol = 1.0e-4,
+            ),
+            KantorovichHomotopy(;
+                inner = StrictReinitNewton(), nsteps = 2, strict = false,
+                tracking_abstol = 1.0e-4,
+            ),
+        )
+        for prob_verbose in (false, true), intervening_restart in (false, true)
+            prob_kw = prob_verbose ? (; verbose = false) : (;)
+            init_kw = prob_verbose ? (;) : (; verbose = false)
+            c = init(
+                HomotopyProblem(h_strict, [1.0]; prob_kw...), alg;
+                maxiters = 60, maxtime = 30.0, init_kw...,
+            )
+            @test SciMLBase.successful_retcode(solve!(c))
+            @test_throws ArgumentError reinit!(c, [1.0]; maxiters = 0)
+            @test c.inner_cache.inner.maxiters == 60
+            if intervening_restart
+                reinit!(c, [1.0]; maxtime = 20.0)
+                @test c.inner_cache.inner.maxtime == 20.0
+                @test c.inner_cache.inner.maxiters == 60
+            end
+            s = solve!(c)
+            @test SciMLBase.successful_retcode(s)
+            @test c.inner_cache.inner.maxiters == 60
+            @test only(s.u) ≈ 3.0 atol = 1.0e-8
+        end
+    end
+
+    # Dirty rebuild via `init` must not double-apply the initial `postcondition`
+    # (`cache === nothing`) on either immediate recovery or an intervening valid restart.
+    for intervening_restart in (false, true)
+        init_post_calls = Ref(0)
+        reject = Ref(false)
+        checknorm(u) = reject[] ? throw(DomainError(only(u), "rejected restart")) : abs(only(u))
+        counting_post(u, u_prev, p, cache) = (cache === nothing && (init_post_calls[] += 1); u)
+
+        alg = HomotopySweep(; inner = NewtonRaphson(), nsteps = 2, adaptive = false)
+        c = init(
+            HomotopyProblem(h_strict, [1.0]), alg;
+            termination_condition = AbsNormSafeTerminationMode(checknorm),
+            postcondition = counting_post, abstol = 1.0e-10, reltol = 1.0e-12,
+            verbose = false,
+        )
+        @test init_post_calls[] == 1
+        @test SciMLBase.successful_retcode(solve!(c))
+        @test init_post_calls[] == 1
+
+        init_post_calls[] = 0
+        reject[] = true
+        @test_throws DomainError reinit!(c, [1.0]; abstol = 0.1)
+        reject[] = false
+        @test init_post_calls[] == 1
+
+        init_post_calls[] = 0
+        if intervening_restart
+            reinit!(c, [1.0]; reltol = 1.0e-13)
+            @test init_post_calls[] == 1
+        end
+        s = solve!(c)
+        @test SciMLBase.successful_retcode(s)
+        @test init_post_calls[] == 1
+        @test c.kwargs.abstol == 1.0e-10
+        @test NonlinearSolveBase.get_abstol(c.inner_cache) == 1.0e-10
+        @test only(s.u) ≈ 3.0 atol = 1.0e-10
+    end
+end
