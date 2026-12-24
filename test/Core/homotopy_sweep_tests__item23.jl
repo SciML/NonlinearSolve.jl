@@ -927,3 +927,80 @@ let
         @test only(s.u) ≈ 3.0 atol = 1.0e-10
     end
 end
+
+# A valid joint `(p, option)` restart after a rejected restart must not fail by pairing
+# candidate parameters with stale accepted options during staged cache initialization.
+struct ParamBudgetNewton <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
+struct ParamBudgetCache{C} <: NonlinearSolveBase.AbstractNonlinearSolveCache
+    inner::C
+end
+
+function _check_param_budget(p, maxiters)
+    maxiters >= p.min_budget ||
+        throw(ArgumentError("maxiters=$maxiters does not meet the minimum $(p.min_budget)"))
+    return nothing
+end
+
+function SciMLBase.__init(
+        prob::SciMLBase.AbstractNonlinearProblem, ::ParamBudgetNewton, args...;
+        maxiters = 1000, kwargs...,
+    )
+    _check_param_budget(prob.p, maxiters)
+    return ParamBudgetCache(
+        SciMLBase.__init(prob, NewtonRaphson(), args...; maxiters, kwargs...)
+    )
+end
+
+function CommonSolve.solve(
+        prob::SciMLBase.AbstractNonlinearProblem, alg::ParamBudgetNewton, args...; kwargs...,
+    )
+    return CommonSolve.solve!(CommonSolve.init(prob, alg, args...; kwargs...))
+end
+
+CommonSolve.solve!(c::ParamBudgetCache) = CommonSolve.solve!(c.inner)
+
+function SciMLBase.reinit!(c::ParamBudgetCache, u0; p, maxiters = c.inner.maxiters)
+    _check_param_budget(p, maxiters)
+    SciMLBase.reinit!(c.inner, u0; p, maxiters)
+    return c
+end
+
+let
+    h_pb(u, p, λ) = [only(u)^2 - (p.rate + 8λ)]
+    accepted = (; rate = 1.0, min_budget = 1)
+    candidate = (; rate = 4.0, min_budget = 70)
+    for alg in (
+            HomotopySweep(; inner = ParamBudgetNewton(), nsteps = 2, adaptive = false),
+            HomotopySweep(;
+                inner = ParamBudgetNewton(), nsteps = 2, adaptive = false,
+                tracking_abstol = 1.0e-4,
+            ),
+            KantorovichHomotopy(;
+                inner = ParamBudgetNewton(), nsteps = 2, strict = false,
+                tracking_abstol = 1.0e-4,
+            ),
+        )
+        for dirty in (false, true)
+            c = init(
+                HomotopyProblem(h_pb, [1.0], accepted), alg;
+                maxiters = 60, verbose = false,
+            )
+            @test SciMLBase.successful_retcode(solve!(c))
+            if dirty
+                for _ in 1:2
+                    @test_throws ArgumentError reinit!(
+                        c, [2.0]; p = candidate, maxiters = 0
+                    )
+                    @test c.prob.p == accepted
+                    @test c.kwargs.maxiters == c.inner_cache.inner.maxiters == 60
+                end
+            end
+            @test reinit!(c, [2.0]; p = candidate, maxiters = 80) === c
+            @test c.prob.p == candidate
+            @test c.kwargs.maxiters == c.inner_cache.inner.maxiters == 80
+            s = solve!(c)
+            @test SciMLBase.successful_retcode(s)
+            @test only(s.u) ≈ sqrt(12.0) atol = 1.0e-8
+        end
+    end
+end

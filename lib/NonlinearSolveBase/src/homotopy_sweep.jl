@@ -771,7 +771,7 @@ _sweep_inner_updates(; postcondition = nothing, kwargs...) = kwargs
 # Pass the requested updates through a freshly built inner cache's own `reinit!`, so a
 # restart that needs a rebuild is validated exactly like one that reuses the cache.
 function _validate_staged_inner_cache!(inner_cache, guess, p, updates)
-    isempty(updates) || SciMLBase.reinit!(inner_cache, guess; p, updates...)
+    SciMLBase.reinit!(inner_cache, guess; p, updates...)
     return inner_cache
 end
 
@@ -928,14 +928,14 @@ function SciMLBase.reinit!(
                 new_anchor_p = new_post === nothing ? cache.anchor_p :
                     _anchor_snapshot!(cache.anchor_p, p)
                 if cache.inner_options_dirty
-                    # Rebuild from the last ACCEPTED options, then apply the candidate
-                    # updates through `reinit!`: building straight from the candidate
-                    # would skip the inner solver's restart validation and let an
-                    # identical retry of a rejected restart succeed. The staged cache
-                    # is only installed once both steps return.
+                    # Rebuild from the consistent candidate `(prob, guess, merged_kwargs)`
+                    # (never mixing candidate parameters with stale accepted options), then
+                    # run the caller's restart updates through the staged cache's `reinit!`
+                    # so restart-only validation still rejects invalid retries and init-only
+                    # options stay out of `reinit!`. Publish only once both steps succeed.
                     new_inner_cache = _init_sweep_inner_cache(
-                        prob, cache.alg, cache.args, cache.kwargs, cache.fixλ,
-                        guess, cache.budget, cache.cap_active, cache.tol_active
+                        prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
+                        guess, new_budget, cache.cap_active, cache.tol_active
                     )
                     _validate_staged_inner_cache!(new_inner_cache, guess, p, inner_updates)
                     cache.inner_cache = new_inner_cache
