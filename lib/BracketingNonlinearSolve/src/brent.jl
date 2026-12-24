@@ -59,7 +59,7 @@ end
         # the step before last
         if 2 * p < min(3 * xm * q - abs(tol1 * q), abs(e * q))
             e = d
-            d = p / q
+            d = convert(typeof(xm), p / q)
         else
             d = xm
             e = d

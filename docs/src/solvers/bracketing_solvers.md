@@ -27,11 +27,12 @@ these three is likely to do best, and proceeds by doing a step according to that
 This gives a robust and fast method, which therefore enjoys considerable popularity.
 
 [`NewtonBracket`](@ref) is Newton's method safeguarded by any bracketing method (with
-[`NewtonBisection`](@ref) as the `NewtonBracket(Bisection())` shorthand). It needs the
-derivative of `f`, given as `IntervalNonlinearFunction(f; jac)`, and usually fewer
-evaluations of `f` than the methods above. It evaluates the derivative about as often as
-`f`, though, so it is faster only when the derivative costs a small fraction of `f`: for
-example when `f` is an integral and the derivative its integrand.
+[`NewtonBisection`](@ref) as the `NewtonBracket(Bisection())` shorthand). It uses `jac`
+when given as `IntervalNonlinearFunction(f; jac)`, and otherwise computes the derivative
+automatically via `autodiff` (defaulting to single-pass `AutoForwardDiff()` when
+`ForwardDiff.jl` is loaded, or bracket-safe `AutoFiniteDiff()` via `FiniteDiff.jl`
+otherwise). With a cheap analytic derivative it usually needs fewer evaluations of `f` than
+the methods above; without one, `ModAB` is usually faster.
 
 ## Full List of Methods
 
@@ -48,6 +49,6 @@ BracketingNonlinearSolve.jl directly to decrease the dependencies and improve lo
   - [`ModAB`](@ref): A non-allocating Modified Anderson-Bjork's method
   - [`Muller`](@ref): A non-allocating Muller's method
   - [`NewtonBracket`](@ref): A non-allocating Newton's method safeguarded by any
-    bracketing method, for problems that give the derivative of `f`
+    bracketing method, using `jac` or automatic differentiation (`ForwardDiff` / `FiniteDiff`)
   - [`NewtonBisection`](@ref): Shorthand for `NewtonBracket(Bisection())`
   - [`Ridder`](@ref): A non-allocating Ridder method
