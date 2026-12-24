@@ -60,6 +60,9 @@ end
         @test solve(prob, SimpleTrustRegion()).retcode === ReturnCode.InternalLinearSolveFailed
     end
 
+    triangular = NonlinearProblem{false}((u, p) -> [1.0 1.0; 0.0 0.0] * u .- [2.0, 0.0], zeros(2))
+    @test solve(triangular, SimpleTrustRegion()).retcode === ReturnCode.Success
+
     line_product(u, p) = SA[u[1] + 2u[2] - 3, u[1] * u[2] - 1]
     line_circle(u, p) = SA[u[1] + u[2] - 2, u[1]^2 + u[2]^2 - 2]
     for f in (line_product, line_circle), T in (Float32, Float64), rule in (Val(false), Val(true))

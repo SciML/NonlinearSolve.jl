@@ -290,12 +290,16 @@ function dogleg_newton_step(J, rhs)
     try
         return J \ rhs
     catch err
-        err isa LinearAlgebra.SingularException || rethrow()
+        singular = err isa LinearAlgebra.SingularException ||
+            (err isa LinearAlgebra.LAPACKException && err.info > 0)
+        singular || rethrow()
         return nothing
     end
 end
 
-function dogleg_newton_step(J::StaticArray{Tuple{N, N}}, rhs::StaticArray) where {N}
+function dogleg_newton_step(
+        J::Union{SArray{Tuple{N, N}}, MArray{Tuple{N, N}}}, rhs::StaticArray
+    ) where {N}
     N ≤ 3 && return J \ rhs
     N > 14 && return invoke(dogleg_newton_step, Tuple{Any, Any}, J, rhs)
     F = LinearAlgebra.lu(J; check = false)
