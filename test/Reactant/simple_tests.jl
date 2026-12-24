@@ -1,32 +1,5 @@
 using StaticArrays: SVector
 
-@testset "SimpleHalley distinguishes singular and small pivots" begin
-    function singular_halley(u, p)
-        return solve(
-            NonlinearProblem(nonlinear_function, u, p), SimpleHalley();
-            abstol = 1.0f-4, maxiters = 1
-        )
-    end
-    u = Float32[0, 1]
-    ru = Reactant.to_rarray(u)
-    compiled = Reactant.@compile singular_halley(ru, Reactant.to_rarray(Float32[1, 2]))
-    for p in (Float32[1.0f-5, 1], Float32[1, 2])
-        for sol in (singular_halley(u, p), compiled(ru, Reactant.to_rarray(p)))
-            @test sol.retcode == ReturnCode.Unstable
-            @test Array(sol.u) == u
-            @test Array(sol.resid) == u .^ 2 .- p
-        end
-    end
-    small = fill(1.0f-25, 2)
-    for sol in (
-            singular_halley(small, small),
-            compiled(Reactant.to_rarray(small), Reactant.to_rarray(small)),
-        )
-        @test sol.retcode == ReturnCode.Success
-        @test Array(sol.u) == small
-    end
-end
-
 @testset "SimpleBroyden takes a full step without a line search" begin
     function unit_broyden(u, p)
         return solve(
@@ -39,40 +12,6 @@ end
     @test sol.retcode == ReturnCode.Success
     @test Array(sol.u) == p
     @test iszero(Array(sol.resid))
-end
-
-@testset "SimpleLimitedMemoryBroyden low-rank iteration" begin
-    function low_rank_broyden(u, p)
-        prob = NonlinearProblem((x, y) -> x .^ 2 .- y, u, p)
-        return solve(prob, SimpleLimitedMemoryBroyden(; threshold = Val(2)))
-    end
-    u, p = ones(Float32, 4), Float32[2]
-    host = low_rank_broyden(u, p)
-    @test host.retcode == ReturnCode.Success
-    @test host.u ≈ fill(sqrt(2.0f0), 4)
-    @test_throws ArgumentError Reactant.@compile low_rank_broyden(
-        Reactant.to_rarray(u), Reactant.to_rarray(p)
-    )
-    function static_broyden(p)
-        initial = SVector(1.0f0, 1.0f0, 1.0f0, 1.0f0)
-        return solve(
-            NonlinearProblem((x, y) -> x .- y, initial, p),
-            SimpleLimitedMemoryBroyden(; threshold = Val(2))
-        )
-    end
-    static_host = static_broyden(2.0f0)
-    @test static_host.retcode == ReturnCode.Success
-    @test static_host.u == fill(2.0f0, 4)
-    @test_throws ArgumentError Reactant.@compile static_broyden(Reactant.ConcreteRNumber(2.0f0))
-end
-
-@testset "SimpleKlement with a nonfinite residual" begin
-    u, p = ones(Float32, 2), Float32[NaN]
-    host = solve_one_step(u, p)
-    sol = Reactant.@jit solve_one_step(Reactant.to_rarray(u), Reactant.to_rarray(p))
-    @test host.retcode == sol.retcode == ReturnCode.MaxIters
-    @test all(isnan, host.resid)
-    @test all(isnan, Array(sol.resid))
 end
 
 @testset "Simple Newton residual at the accepted iterate" begin
@@ -140,7 +79,7 @@ end
 
 @testset "Simple Broyden real and complex steps" begin
     f(x, p) = x ./ 2 .- p
-    for alg in (SimpleBroyden(; alpha = 1.0f0), SimpleLimitedMemoryBroyden(; alpha = 1.0f0))
+    for alg in (SimpleBroyden(; alpha = 1.0f0),)
         run(u, p) = solve(NonlinearProblem(f, u, p), alg; maxiters = 2)
         for (u, p, expected) in (
                 (Float32[0], Float32[2], Float32[4]),
@@ -169,7 +108,7 @@ end
         AbsNormSafeBestTerminationMode(Base.Fix1(maximum, abs)),
         RelNormSafeBestTerminationMode(Base.Fix1(maximum, abs)),
     )
-    algs = (SimpleNewtonRaphson(), SimpleBroyden(), SimpleKlement(), SimpleTrustRegion(), SimpleHalley())
+    algs = (SimpleNewtonRaphson(), SimpleBroyden(), SimpleTrustRegion())
     u = Float32[1, 1]
     @testset "$(nameof(typeof(alg))) $(nameof(typeof(mode)))" for alg in algs, mode in modes
         run(u, p) = solve(
@@ -187,35 +126,6 @@ end
                 @test host.u ≈ fill(sqrt(2.0f0), 2)
             end
         end
-    end
-end
-
-@testset "One-shot Simple solve with auxiliary initialization" begin
-    function simple_initialized_solve(u, target)
-        residual(x, p) = x .^ 2 .- p.value
-        aux = NonlinearProblem(
-            NonlinearFunction(residual; jac = (x, p) -> diagm(2 .* x)), one.(u),
-            AuxiliaryTarget(target); maxiters = 1
-        )
-        data = SciMLBase.OverrideInitData(aux, nothing, sol -> sol.u, nothing)
-        outer = NonlinearFunction(
-            (x, p) -> x .- 2; jac = (x, p) -> diagm(one.(x)), initialization_data = data
-        )
-        return solve(
-            NonlinearProblem(outer, u), SimpleNewtonRaphson();
-            initializealg = SciMLBase.OverrideInit()
-        )
-    end
-    u = fill(3.0f0, 2)
-    compiled = Reactant.@compile simple_initialized_solve(Reactant.to_rarray(u), Reactant.to_rarray(u))
-    for target in (-1.0f0, 1.0f0)
-        p = fill(target, 2)
-        host = simple_initialized_solve(u, p)
-        sol = compiled(Reactant.to_rarray(u), Reactant.to_rarray(p))
-        @test host.retcode == sol.retcode ==
-            (target < 0 ? ReturnCode.InitialFailure : ReturnCode.Success)
-        @test Array(sol.u) == host.u == fill(target < 0 ? 0.0f0 : 2.0f0, 2)
-        @test Array(sol.resid) == host.resid == host.u .- 2
     end
 end
 

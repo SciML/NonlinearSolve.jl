@@ -450,7 +450,6 @@ run_tests(;
         @safetestset "Non-finite objective protective break" include(
             "nonfinite_objective.jl"
         )
-        @safetestset "Moré host damping safeguard" include("more_update_lambda.jl")
 
         return @safetestset "Dense LU refactorization allocations" include(
             "lu_refactorization_allocs.jl"

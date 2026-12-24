@@ -499,9 +499,6 @@ end
 @generated function CommonSolve.solve!(cache::NonlinearSolvePolyAlgorithmCache{Val{N}}) where {N}
     calls = [
         quote
-            if ReactantCore.within_compile() && !(cache.retcode isa ReturnCode.T)
-                return _solve_initialized_polycache!(cache)
-            end
             1 ≤ cache.current ≤ $(N) || error("Current choices shouldn't get here!")
             # Compute concrete types from the cache to help inference on Julia 1.10
             # where the compiler can't track them across branches.
@@ -657,48 +654,6 @@ end
     return Expr(:block, calls...)
 end
 
-function _solve_initialized_polycache!(cache)
-    cache.alg.store_original isa Val{false} || throw(
-        ArgumentError(
-            "a data-dependent initializer requires store_original=Val(false) under Reactant compilation"
-        )
-    )
-    u = copy(cache.u0)
-    resid = Utils.evaluate_f(cache.prob, u)
-    retcode = cache.retcode
-    norm = oftype(_poly_resid_norm(cache.prob, resid), Inf)
-    done = retcode == ReturnCode.InitialFailure
-    current, best = cache.current, cache.best
-    start = cache.start_current
-    for wrap in (cache.retain_best ? (false, true) : (false,))
-        last = length(cache.caches) - Int(wrap)
-        for i in cache.alg.start_index:last
-            child = cache.caches[i]
-            active = !done & (wrap ? i < start : i >= start)
-            if cache.retain_best
-                _reinit_polychild_if!(active & (i != start), child, cache.deferred_u0, cache.deferred_p)
-            end
-            ReactantCore.@trace track_numbers = false if active
-                cache.alias_u0 && copyto!(cache.u0_aliased, cache.u0)
-                u, resid, retcode, norm, done = _poly_choose(
-                    cache.prob, CommonSolve.solve!(child), u, resid, retcode, norm, i == start
-                )
-                best = ifelse(done, i, best)
-                current = ifelse(done, i, i + 1)
-            end
-            if wrap
-                cache.wrapped = cache.wrapped | active
-            end
-        end
-    end
-    cache.current, cache.best = current, best
-    if cache.alias_u0
-        copyto!(cache.u0, u)
-        u = cache.u0
-    end
-    return build_solution_less_specialize(cache.prob, cache.alg, u, resid; retcode)
-end
-
 function _solve_without_solution!(cache::NonlinearSolvePolyAlgorithmCache)
     return CommonSolve.solve!(cache)
 end
@@ -707,138 +662,10 @@ function SciMLBase.__solve(
         prob::AbstractNonlinearProblem, alg::NonlinearSolvePolyAlgorithm,
         args...; kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("NonlinearSolvePolyAlgorithm is not supported under Reactant compilation; pass an explicit algorithm such as NewtonRaphson(), TrustRegion(; subproblem = Dogleg()), or Broyden().")
+    )
     return __generated_polysolve(prob, alg, args...; kwargs...)
-end
-
-const POLY_SUCCESS_CODES = filter(instances(ReturnCode.T)) do code
-    SciMLBase.successful_retcode(code) && code != ReturnCode.StalledSuccess
-end
-
-_poly_success(retcode) = mapreduce(code -> retcode == code, |, POLY_SUCCESS_CODES)
-
-function _poly_resid_norm(prob::AbstractNonlinearProblem, resid)
-    fx = if prob isa NonlinearLeastSquaresProblem
-        isempty(resid) && return zero(real(eltype(resid)))
-        scale = maximum(abs, resid)
-        divisor = ifelse(isfinite(scale) & !iszero(scale), scale, one(scale))
-        scale * sqrt(sum(abs2, resid ./ divisor))
-    else
-        maximum(abs, resid)
-    end
-    return ifelse(isnan(fx), oftype(fx, Inf), fx)
-end
-
-# Compile fallthrough for `__generated_polysolve`: same member chain and
-# `store_original` handling as the host early-return path. Entered only through
-# `within_compile()` inside that generated driver (not a separate `__solve`).
-function _polysolve_compile_path(
-        prob::AbstractNonlinearProblem, alg::NonlinearSolvePolyAlgorithm{Val{N}},
-        solve_args...;
-        stats = NLStats(0, 0, 0, 0, 0),
-        alias = NonlinearAliasSpecifier(alias_u0 = false),
-        verbose = NonlinearVerbosity(),
-        initializealg = NonlinearSolveDefaultInit(),
-        kwargs...
-    ) where {N}
-    alias_u0 = alias isa NonlinearAliasSpecifier ? alias.alias_u0 : false
-    if alias_u0 && !ArrayInterface.ismutable(prob.u0)
-        alias_u0 = false
-    end
-    # Heterogeneous member `NonlinearSolution` types cannot be `select`ed under
-    # Reactant when `store_original=Val(true)` needs the winning member payload.
-    if alg.store_original isa Val{true} && N > 1
-        throw(
-            ArgumentError(
-                "NonlinearSolvePolyAlgorithm with store_original=Val(true) and more \
-                 than one member is not supported under Reactant compilation; use a \
-                 single-member polyalgorithm or store_original=Val(false)."
-            )
-        )
-    end
-
-    # Keep traced member solves from rebinding the caller's device tolerances.
-    abstol_kw = haskey(kwargs, :abstol) ? (; abstol = dealias_traced!(kwargs[:abstol])) : (;)
-    reltol_kw = haskey(kwargs, :reltol) ? (; reltol = dealias_traced!(kwargs[:reltol])) : (;)
-    solve_kwargs = (; kwargs..., abstol_kw..., reltol_kw...)
-    prob, success = _initialize_polyproblem(prob, initializealg, solve_kwargs)
-    if !(success isa Bool)
-        alg.store_original isa Val{false} || throw(
-            ArgumentError(
-                "a data-dependent initializer requires store_original=Val(false) under Reactant compilation"
-            )
-        )
-        u, resid, retcode = _initialized_result(prob, success) do
-            _polysolve_compile_initialized(prob, alg, solve_args, stats, alias_u0, verbose, solve_kwargs)
-        end
-        return build_solution_less_specialize(prob, alg, u, resid; retcode)
-    elseif !success
-        u = SII.state_values(prob)
-        return build_solution_less_specialize(
-            prob, alg, u, Utils.evaluate_f(prob, u);
-            retcode = ReturnCode.InitialFailure, alg.store_original
-        )
-    end
-    return _polysolve_compile_initialized(prob, alg, solve_args, stats, alias_u0, verbose, solve_kwargs)
-end
-
-function _polysolve_compile_initialized(
-        prob, alg::NonlinearSolvePolyAlgorithm{Val{N}}, solve_args, stats, alias_u0, verbose, kwargs
-    ) where {N}
-    u0 = prob.u0
-    u0_aliased = alias_u0 ? zero(u0) : u0
-    member_prob = if alias_u0
-        copyto!(u0_aliased, u0)
-        SciMLBase.remake(prob; u0 = u0_aliased)
-    else
-        prob
-    end
-    best_sol = SciMLBase.__solve(
-        member_prob, alg.algs[alg.start_index], solve_args...;
-        stats, alias_u0, verbose, initializealg = SciMLBase.NoInit(), kwargs...
-    )
-    u, resid, retcode = copy(best_sol.u), copy(best_sol.resid), best_sol.retcode
-    best_norm = _poly_resid_norm(prob, resid)
-    done = _poly_success(retcode)
-    # Branch assigns only loop state (u/resid/retcode/…): a `NonlinearSolution`
-    # as `@trace if` output StackOverflows in Reactant `set_mlir_data!`.
-    for i in (alg.start_index + 1):N
-        alg_i = alg.algs[i]
-        ReactantCore.@trace track_numbers = false if !done
-            u, resid, retcode, best_norm, done = _polysolve_compile_member(
-                member_prob, alg_i, solve_args, stats, u0, alias_u0, verbose, kwargs,
-                u, resid, retcode, best_norm
-            )
-        end
-    end
-    if alias_u0
-        copyto!(u0, u)
-        u = u0
-    end
-    return build_solution_less_specialize(
-        prob, alg, u, resid;
-        retcode, original = best_sol, alg.store_original
-    )
-end
-
-function _polysolve_compile_member(
-        prob, alg, solve_args, stats, u0, alias_u0, verbose, kwargs,
-        u, resid, retcode, best_norm
-    )
-    alias_u0 && copyto!(prob.u0, u0)
-    sol = SciMLBase.__solve(
-        prob, alg, solve_args...;
-        stats, alias_u0, verbose, initializealg = SciMLBase.NoInit(), kwargs...
-    )
-    return _poly_choose(prob, sol, u, resid, retcode, best_norm, false)
-end
-
-function _poly_choose(prob, sol, u, resid, retcode, best_norm, first)
-    success = _poly_success(sol.retcode)
-    resid_norm = _poly_resid_norm(prob, sol.resid)
-    better = first | success | (resid_norm < best_norm)
-    return select(better, copy(sol.u), u), select(better, copy(sol.resid), resid),
-        ifelse(better, sol.retcode, retcode), ifelse(better, resid_norm, best_norm),
-        success
 end
 
 function SciMLBase.__solve(
@@ -891,11 +718,6 @@ end
     u_result_syms = [gensym("u_result") for _ in 1:N]
     calls = [
         quote
-            # One `__solve` entry: host early-returns below; compile uses the
-            # same options/`store_original` via `_polysolve_compile_path`.
-            ReactantCore.within_compile() && return _polysolve_compile_path(
-                prob, alg, args...; stats, alias, verbose, initializealg, kwargs...
-            )
             alias_u0 = alias.alias_u0
             current = alg.start_index
             if alias_u0 && !ArrayInterface.ismutable(prob.u0)
@@ -909,7 +731,7 @@ end
     push!(
         calls,
         quote
-            prob, success = _initialize_polyproblem(prob, initializealg, kwargs)
+            prob, success = $(run_initialization!)(prob, initializealg, prob)
             if !success
                 u = $(SII.state_values)(prob)
                 return build_solution_less_specialize(
@@ -1159,7 +981,7 @@ sol = NonlinearSolve.solve!(cache)
     kwargs::Any
     initializealg
 
-    retcode
+    retcode::ReturnCode.T
 
     verbose
 end
@@ -1199,42 +1021,19 @@ function SciMLBase.__init(
         kwargs...
     )
     cache = NonlinearSolveNoInitCache(
-        prob, alg, args, kwargs, initializealg, _initialization_retcode(prob, initializealg), verbose
+        prob, alg, args, kwargs, initializealg, ReturnCode.Default, verbose
     )
     run_initialization!(cache)
     return cache
 end
 
-function _initialized_result(run, prob, success)
-    ReactantCore.@trace track_numbers = false if success
-        u, resid, retcode = _solution_values(run())
-    else
-        u = SII.state_values(prob)
-        resid = Utils.evaluate_f(prob, u)
-        retcode = maybe_traced(ReturnCode.InitialFailure)
-    end
-    return u, resid, retcode
-end
-
-_solution_values(sol) = (sol.u, sol.resid, sol.retcode)
-
 function CommonSolve.solve!(cache::NonlinearSolveNoInitCache)
-    success = cache.retcode != ReturnCode.InitialFailure
-    if ReactantCore.within_compile() && !(success isa Bool)
-        u, resid, retcode = _initialized_result(cache.prob, success) do
-            _solve_noinit(cache)
-        end
-        return SciMLBase.build_solution(cache.prob, cache.alg, u, resid; retcode)
-    elseif !success
+    if cache.retcode == ReturnCode.InitialFailure
         u = SII.state_values(cache)
         return SciMLBase.build_solution(
             cache.prob, cache.alg, u, Utils.evaluate_f(cache.prob, u); cache.retcode
         )
     end
-    return _solve_noinit(cache)
-end
-
-function _solve_noinit(cache)
     # The initialization pipeline already ran during `init`; the inner solve must
     # not run it a second time.
     return CommonSolve.solve(

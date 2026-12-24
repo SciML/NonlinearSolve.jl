@@ -74,12 +74,16 @@ function InternalAPI.init(
         alias_J::Bool = true, shared::Val = Val(1),
         kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("DampedNewtonDescent is not supported under Reactant compilation.")
+    )
     length(fu) != length(u) &&
         @assert pre_inverted isa Val{false} "Precomputed Inverse for Non-Square Jacobian doesn't make sense."
 
     @bb δu = zero(u)
-    δus = Utils.unwrap_val(shared) ≤ 1 ? nothing :
-        collect(ntuple(_ -> zero(u), Utils.unwrap_val(shared) - 1))
+    δus = Utils.unwrap_val(shared) ≤ 1 ? nothing : map(2:Utils.unwrap_val(shared)) do i
+            @bb δu_ = zero(u)
+    end
 
     normal_form_damping = returns_norm_form_damping(alg.damping_fn)
     normal_form_linsolve = needs_square_A(alg.linsolve, u)
@@ -236,7 +240,6 @@ function InternalAPI.solve!(
     δu = SciMLBase.get_du(cache, idx)
     skip_solve && return DescentResult(; δu)
 
-    linsolve_success = true
     recompute_A = idx === Val(1)
 
     @static_timeit cache.timer "dampen" begin
@@ -277,18 +280,13 @@ function InternalAPI.solve!(
                     copyto!(@view(cache.J[1:size(J, 1), :]), J)
                     cache.J[(size(J, 1) + 1):end, :] .= sqrt.(D)
                 else
-                    cache.J = Utils.faster_vcat(J, sqrt_damping(D))
+                    cache.J = Utils.faster_vcat(J, sqrt.(D))
                 end
             end
             A = cache.J
             if Utils.can_setindex(cache.rhs_cache)
-                fu_vec = Utils.safe_vec(fu)
-                if ReactantCore.within_compile()
-                    copyto!(cache.rhs_cache, vcat(fu_vec, zero(Utils.safe_vec(u))))
-                else
-                    cache.rhs_cache[1:length(fu)] .= fu_vec
-                    cache.rhs_cache[(length(fu) + 1):end] .= false
-                end
+                cache.rhs_cache[1:length(fu)] .= Utils.safe_vec(fu)
+                cache.rhs_cache[(length(fu) + 1):end] .= false
             else
                 cache.rhs_cache = vcat(Utils.safe_vec(fu), zero(Utils.safe_vec(u)))
             end
@@ -337,10 +335,7 @@ function InternalAPI.solve!(
             @bb δu = transpose(J) × vec(z)
         end
         δu = Utils.restructure(SciMLBase.get_du(cache, idx), min_norm ? δu : linres.u)
-        if ReactantCore.within_compile()
-            linsolve_success = linres.success
-            δu = select(linsolve_success, δu, zero(δu))
-        elseif !linres.success
+        if !linres.success
             set_du!(cache, δu, idx)
             return DescentResult(;
                 δu, success = false, linsolve_success = false,
@@ -349,18 +344,10 @@ function InternalAPI.solve!(
         end
     end
 
-    if u isa Number
-        δu = -δu
-    else
-        @bb @. δu *= -1
-    end
+    @bb @. δu *= -1
     set_du!(cache, δu, idx)
-    return DescentResult(; δu, linsolve_success)
+    return DescentResult(; δu)
 end
-
-sqrt_damping(D::Number) = sqrt(D)
-sqrt_damping(D::Diagonal) = Diagonal(sqrt.(D.diag))
-sqrt_damping(D) = sqrt.(D)
 
 dampen_jacobian!!(::Any, J::Union{AbstractSciMLOperator, Number}, D) = J + D
 

@@ -40,6 +40,9 @@ function SciMLBase.__solve(
         prob::ImmutableNonlinearProblem, alg::SimpleLimitedMemoryBroyden,
         args...; termination_condition = nothing, verbose = NonlinearVerbosity(), kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("SimpleLimitedMemoryBroyden is not supported under Reactant compilation; use SimpleBroyden().")
+    )
     if prob.u0 isa SArray
         if termination_condition === nothing ||
                 termination_condition isa NonlinearSolveBase.AbsNormTerminationMode
@@ -86,12 +89,6 @@ end
         )
         return Utils.nonlinear_solution_new_alg(sol, alg)
     end
-    ReactantCore.within_compile() && throw(
-        ArgumentError(
-            "Reactant compilation does not support the low-rank iteration of " *
-                "SimpleLimitedMemoryBroyden. Use SimpleBroyden() for a dense solve."
-        )
-    )
 
     fx = NLBUtils.evaluate_f(prob, x)
 
@@ -161,10 +158,7 @@ function internal_static_solve(
         abstol = nothing, maxiters = 1000, kwargs...
     )
     ReactantCore.within_compile() && throw(
-        ArgumentError(
-            "Reactant compilation does not support the low-rank iteration of " *
-                "SimpleLimitedMemoryBroyden. Use SimpleBroyden() for a dense solve."
-        )
+        ArgumentError("SimpleLimitedMemoryBroyden is not supported under Reactant compilation; use SimpleBroyden().")
     )
     x = prob.u0
     fx = NLBUtils.evaluate_f(prob, x)
@@ -181,7 +175,7 @@ function internal_static_solve(
     if alg.alpha === nothing
         fx_norm = L2_NORM(fx)
         x_norm = L2_NORM(x)
-        init_α = T(ifelse(fx_norm ≥ 1.0e-5, max(x_norm, one(x_norm)) / (2 * fx_norm), one(x_norm)))
+        init_α = ifelse(fx_norm ≥ 1.0e-5, max(x_norm, T(true)) / (2 * fx_norm), T(true))
     else
         init_α = inv(alg.alpha)
     end

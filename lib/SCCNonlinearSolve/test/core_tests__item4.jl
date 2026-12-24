@@ -167,39 +167,3 @@ end
         @test subsol.retcode === solve(subprob, alg.nlalg).retcode
     end
 end
-
-scc_native_history_read(sols) = 10.0
-scc_native_history_read(sols::SubArray{<:Any, 1, <:Vector}) = only(sols[1].u)
-scc_native_history_transfer(p, sols) = (p[1] = scc_native_history_read(sols); nothing)
-
-@testset "Ordinary callbacks keep native history dispatch" begin
-    f = NonlinearFunction{false}((u, p) -> u .- p; jac = (u, p) -> ones(1, 1))
-    makeprob() = SciMLBase.SCCNonlinearProblem(
-        [NonlinearProblem(f, [0.0], [2.0]), NonlinearProblem(f, [0.0], [0.0])],
-        [Returns(nothing), scc_native_history_transfer]
-    )
-    alg = SCCNonlinearSolve.SCCAlg(; nlalg = NewtonRaphson())
-
-    function check_native_history_solution(sol)
-        @test sol.retcode === SciMLBase.ReturnCode.Success
-        @test sol.u == [2.0, 2.0]
-        @test iszero(sol.resid)
-    end
-
-    check_native_history_solution(solve(makeprob(), alg))
-    check_native_history_solution(solve!(init(makeprob(), alg)))
-
-    cache = init(makeprob(), alg)
-    step!(cache)
-    check_native_history_solution(solve!(cache))
-
-    stepped = init(makeprob(), alg)
-    step!(stepped)
-    step!(stepped)
-    check_native_history_solution(solve!(stepped))
-
-    reinitialized = init(makeprob(), alg)
-    step!(reinitialized)
-    SciMLBase.reinit!(reinitialized)
-    check_native_history_solution(solve!(reinitialized))
-end

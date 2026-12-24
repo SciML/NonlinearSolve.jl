@@ -100,8 +100,13 @@ called repeatedly with new initial values or parameters of the same shape.
 
 Algorithms follow their normal `solve` dispatch during Reactant compilation. There is no
 separate allowlist or fallback algorithm: unsupported operations report their errors from
-Reactant or the package that implements them. The Reactant test group covers first-order
-methods and polyalgorithms with out-of-place nonlinear and least-squares problems.
+Reactant or the package that implements them. The Reactant test group covers `NewtonRaphson()`, `TrustRegion(; subproblem = Dogleg())`,
+`GaussNewton()`, and dense/diagonal `Broyden()` with out-of-place nonlinear and least-squares
+problems. `MoreTrustRegionDescent` (the default `TrustRegion()` subproblem),
+`LevenbergMarquardt()`, `PseudoTransient()` (`DampedNewtonDescent`), `Klement()`, `LimitedMemoryBroyden()`,
+`NonlinearSolvePolyAlgorithm` (including default algorithm selection), and auxiliary
+initialization (`OverrideInitData` / `OverrideInit`) currently throw an `ArgumentError`
+under Reactant compilation.
 Compiled array solves that need a concrete automatic-differentiation Jacobian require an
 analytic `jac`: registered DifferentiationInterface cannot yet build array Jacobians under
 `@jit`/`@compile`
@@ -133,14 +138,10 @@ the traced non-monotone search provided by LineSearch.jl. Broyden configured wit
 an explicit AD line search (for example `BackTracking(autodiff = AutoForwardDiff())`) also
 fails loudly under compile, because dual numbers cannot wrap traced values.
 
-With Reactant 0.2.310 on CPU, scalar `ConcreteRNumber` problems using
-`SimpleBroyden`, `SimpleTrustRegion`, or `SimpleLimitedMemoryBroyden` can fail in GPUCompiler on
-Julia 1.12.4. These scalar solves were verified on Julia 1.12.5 through 1.12.7. For the one-element
-`ConcreteRArray` workaround, supply a vector residual and an analytic Jacobian for
-`SimpleTrustRegion`. Use the one-element array form for `SimpleKlement`.
+For `SimpleNonlinearSolve`, `SimpleNewtonRaphson()`, `SimpleTrustRegion()`, `SimpleBroyden()`,
+and `SimpleGaussNewton()` are supported under Reactant compilation; `SimpleHalley()`,
+`SimpleKlement()`, and `SimpleLimitedMemoryBroyden()` throw an `ArgumentError`.
 
-When a polyalgorithm uses a data-dependent auxiliary initializer, use the default
-`store_original=Val(false)`. Initialization failure returns the mapped state and its residual.
 
 The returned solution is an ordinary `NonlinearSolution`. `u` and `resid` are device
 arrays, and `retcode` is a `Reactant.ConcreteEnum{ReturnCode.T}` that can be
