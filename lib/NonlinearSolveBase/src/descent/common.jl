@@ -1,7 +1,8 @@
 """
     DescentResult(;
         δu = missing, u = missing, success::Bool = true, linsolve_success::Bool = true,
-        extras = (;)
+        extras = (;),
+        linsolve_retcode::ReturnCode.T = linsolve_success ? ReturnCode.Success : ReturnCode.Failure
     )
 
 Construct a `DescentResult` object.
@@ -12,10 +13,12 @@ Construct a `DescentResult` object.
   - `u`: The new iterate. This is provided only for multi-step methods currently.
   - `success`: Certain Descent Algorithms can reject a descent direction for example
     [`GeodesicAcceleration`](@ref).
-  - `linsolve_success`: Whether the line search was successful.
+  - `linsolve_success`: Whether the linear solve succeeded.
   - `extras`: A named tuple containing intermediates computed during the solve.
     For example, [`GeodesicAcceleration`](@ref) returns `NamedTuple{(:v, :a)}` containing
     the "velocity" and "acceleration" terms.
+  - `linsolve_retcode`: Return code of an unsuccessful linear solve, when available. Defaults
+    to `ReturnCode.Failure` if the linear solve failed and `ReturnCode.Success` otherwise.
 """
 @concrete struct DescentResult
     δu
@@ -23,14 +26,23 @@ Construct a `DescentResult` object.
     success::Bool
     linsolve_success::Bool
     extras
+    linsolve_retcode::ReturnCode.T
+end
+
+function DescentResult(δu, u, success::Bool, linsolve_success::Bool, extras)
+    return DescentResult(
+        δu, u, success, linsolve_success, extras,
+        linsolve_success ? ReturnCode.Success : ReturnCode.Failure
+    )
 end
 
 function DescentResult(;
         δu = missing, u = missing, success::Bool = true, linsolve_success::Bool = true,
-        extras = (;)
+        extras = (;),
+        linsolve_retcode::ReturnCode.T = linsolve_success ? ReturnCode.Success : ReturnCode.Failure
     )
     @assert δu !== missing || u !== missing
-    return DescentResult(δu, u, success, linsolve_success, extras)
+    return DescentResult(δu, u, success, linsolve_success, extras, linsolve_retcode)
 end
 
 """

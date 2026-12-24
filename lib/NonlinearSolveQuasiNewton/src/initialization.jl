@@ -126,9 +126,21 @@ function InternalAPI.init(
         prob, solver, prob.f, fu, u, p; stats, autodiff, linsolve
     )
     J = alg.structure(reused_jacobian(jac_cache, u))
+    initialized = jacobian_computed_at_construction(jac_cache)
     return InitializedApproximateJacobianCache(
-        J, alg.structure, alg, jac_cache, false, internalnorm
+        J, alg.structure, alg, jac_cache, initialized, internalnorm
     )
+end
+
+validate_initial_jacobian!(cache, p, force_refresh, check_parameters) = nothing
+function validate_initial_jacobian!(
+        cache::InitializedApproximateJacobianCache, p, force_refresh, check_parameters
+    )
+    if cache.alg isa TrueJacobianInitialization && cache.initialized
+        cache.initialized = !force_refresh &&
+            (!check_parameters || jacobian_computed_at_construction(cache.cache, p))
+    end
+    return nothing
 end
 
 function (cache::InitializedApproximateJacobianCache)(::TrueJacobianInitialization, fu, u)
