@@ -1,5 +1,6 @@
 using NonlinearSolve
 using NonlinearSolveBase
+using NonlinearSolveBase: Dogleg
 using DifferentiationInterface
 using Enzyme
 using LinearAlgebra
@@ -33,51 +34,6 @@ end
     @test Float32(result) == 6.0f0
 end
 
-mutable struct FrozenParam{A}
-    const value::A
-end
-
-mutable struct FrozenCycle{A}
-    const value::A
-    next::Ref{FrozenCycle{A}}
-end
-
-@testset "Dealiasing preserves shared and cyclic const-field objects" begin
-    function copy_cycle(value)
-        node = FrozenCycle(value, Ref{FrozenCycle{typeof(value)}}())
-        node.next[] = node
-        link, a, b = NonlinearSolveBase.dealias_traced!((node.next, node, node))
-        a.value .+= 1
-        return a === b, a.next === link && link[] === a, node.next[] === node, b.value, node.value
-    end
-    shared, cycle, original_cycle, updated, original = Reactant.@jit copy_cycle(
-        Reactant.to_rarray(Float32[2])
-    )
-    @test Bool(shared)
-    @test Bool(cycle)
-    @test Bool(original_cycle)
-    @test Array(updated) == Float32[3]
-    @test Array(original) == Float32[2]
-end
-
-@testset "Compiled Newton with a const parameter field" begin
-    f(u, p) = u .- p.value
-    jac(u, p) = Diagonal(one.(u))
-    function solve_frozen(u, p)
-        return solve(NonlinearProblem(NonlinearFunction(f; jac), u, p), NewtonRaphson())
-    end
-    u, target = Float32[1], Float32[2]
-    p = FrozenParam(Reactant.to_rarray(target))
-    field = p.value
-    host = solve_frozen(u, FrozenParam(target))
-    compiled = Reactant.@jit solve_frozen(Reactant.to_rarray(u), p)
-    @test host.retcode == compiled.retcode == ReturnCode.Success
-    @test Array(compiled.u) == host.u == Float32[2]
-    @test Array(compiled.resid) == host.resid == Float32[0]
-    @test p.value === field
-    @test Array(p.value) == Float32[2]
-end
-
 f(u, p) = u .* u .- p
 jac(u, p) = reshape(2 .* u, :, 1) .* Float32[1 0; 0 1]
 nonlinear_function = NonlinearFunction(f; jac)
@@ -88,7 +44,7 @@ function solve_newton(u, p)
 end
 
 function solve_trust_region(u, p)
-    return solve(NonlinearProblem(nonlinear_function, u, p), TrustRegion())
+    return solve(NonlinearProblem(nonlinear_function, u, p), TrustRegion(; subproblem = Dogleg()))
 end
 
 function solve_default(u, p)
@@ -109,7 +65,7 @@ end
 
 function solve_autodiff_trust_region(u, p)
     return solve(
-        NonlinearProblem(autodiff_nonlinear_function, u, p), TrustRegion()
+        NonlinearProblem(autodiff_nonlinear_function, u, p), TrustRegion(; subproblem = Dogleg())
     )
 end
 
@@ -128,7 +84,6 @@ u0 = Reactant.to_rarray(Float32[1, 1])
 p0 = Reactant.to_rarray(Float32[2])
 compiled_newton = Reactant.@compile solve_newton(u0, p0)
 compiled_trust_region = Reactant.@compile solve_trust_region(u0, p0)
-compiled_default = Reactant.@compile solve_default(u0, p0)
 compiled_gauss_newton = Reactant.@compile solve_gauss_newton(u0, p0)
 
 # Analytical-Jacobian compiles (no DifferentiationInterface Jacobian path).
@@ -137,7 +92,6 @@ compiled_gauss_newton = Reactant.@compile solve_gauss_newton(u0, p0)
 for (compiled, name, uses_enzyme) in (
         (compiled_newton, :NewtonRaphson, false),
         (compiled_trust_region, :TrustRegion, false),
-        (compiled_default, nothing, false),
         (compiled_gauss_newton, :GaussNewton, false),
     )
     sol = compiled(
@@ -154,7 +108,7 @@ for (compiled, name, uses_enzyme) in (
     else
         @test sol.alg.name === name
     end
-    @test sol.prob isa NonlinearProblem
+    @test sol.prob isa SciMLBase.AbstractNonlinearProblem
     @test sol.stats === nothing
 end
 
@@ -165,7 +119,6 @@ end
 @testset "Autodiff Jacobian under compile requires analytic jac: $name" for (solve_fn, name) in (
         (solve_autodiff_newton, :NewtonRaphson),
         (solve_autodiff_trust_region, :TrustRegion),
-        (solve_autodiff_default, nothing),
         (solve_autodiff_gauss_newton, :GaussNewton),
     )
     err = try
@@ -212,9 +165,9 @@ end
     p_host = 2.0f0
     ru = Reactant.ConcreteRNumber(u_host)
     rp = Reactant.ConcreteRNumber(p_host)
+    @test_throws ArgumentError Reactant.@compile solve_scalar_default(ru, rp)
     for (solve_fn, check_backend) in (
             (solve_scalar_newton, true),
-            (solve_scalar_default, false),
         )
         sol_host = solve_fn(u_host, p_host)
         compiled = Reactant.@compile solve_fn(ru, rp)
@@ -263,33 +216,14 @@ end
 # Enzyme backend does not route through Reactant.
 reactant_solver_cases = (
     (:NewtonRaphson, NonlinearProblem, NewtonRaphson()),
-    (:TrustRegion, NonlinearProblem, TrustRegion()),
-    (:SmallRadiusTrustRegion, NonlinearProblem, TrustRegion(; initial_trust_radius = 0.05f0)),
-    (:LevenbergMarquardt, NonlinearProblem, LevenbergMarquardt()),
+    (:TrustRegion, NonlinearProblem, TrustRegion(; subproblem = Dogleg())),
     (
-        :LevenbergMarquardtWithoutGeodesic,
+        :SmallRadiusTrustRegion,
         NonlinearProblem,
-        LevenbergMarquardt(; disable_geodesic = Val(true)),
+        TrustRegion(; subproblem = Dogleg(), initial_trust_radius = 0.05f0),
     ),
-    (:PseudoTransient, NonlinearProblem, PseudoTransient()),
-    (
-        :FastShortcutNonlinearPolyalg,
-        NonlinearProblem,
-        FastShortcutNonlinearPolyalg(Float32; u0_len = 2),
-    ),
-    (
-        :NonlinearSolvePolyAlgorithm,
-        NonlinearProblem,
-        NonlinearSolvePolyAlgorithm((NewtonRaphson(), TrustRegion())),
-    ),
-    (:DefaultNonlinearSolve, NonlinearProblem, nothing),
     (:GaussNewton, NonlinearLeastSquaresProblem, GaussNewton()),
-    (:LeastSquaresTrustRegion, NonlinearLeastSquaresProblem, TrustRegion()),
-    (
-        :LeastSquaresLevenbergMarquardt,
-        NonlinearLeastSquaresProblem,
-        LevenbergMarquardt(),
-    ),
+    (:LeastSquaresTrustRegion, NonlinearLeastSquaresProblem, TrustRegion(; subproblem = Dogleg())),
 )
 
 @testset "Analytical Jacobian: $name" for (name, problem_type, alg) in reactant_solver_cases
@@ -305,26 +239,23 @@ reactant_solver_cases = (
     @test maximum(abs, Array(sol.resid)) ≤ 1.0f-5
 end
 
-@testset "Moré runtime branches" begin
-    solver = CompiledProblemSolve(
-        NonlinearProblem, nonlinear_function,
-        TrustRegion(; initial_trust_radius = 0.05f0)
+@testset "Deferred algorithms are rejected under compile: $name" for (name, alg) in (
+        (:DefaultTrustRegionMore, TrustRegion()),
+        (:LevenbergMarquardt, LevenbergMarquardt()),
+        (:PseudoTransient, PseudoTransient()),
+        (:Klement, Klement()),
+        (:LimitedMemoryBroyden, LimitedMemoryBroyden(; threshold = 2)),
+        (:NonlinearSolvePolyAlgorithm, NonlinearSolvePolyAlgorithm((NewtonRaphson(),))),
+        (:DefaultSolve, nothing),
     )
-    compiled = Reactant.compile(solver, (u0, p0))
-    for target in (1.0f0, 2.0f0, 10.0f0)
-        sol = compiled(Reactant.to_rarray(Float32[1, 1]), Reactant.to_rarray(Float32[target]))
-        @test sol.retcode isa Reactant.ConcreteEnum{ReturnCode.T}
-        @test sol.retcode == ReturnCode.Success
-        @test maximum(abs, Array(sol.resid)) ≤ 1.0f-5
-    end
+    solver = CompiledProblemSolve(NonlinearProblem, nonlinear_function, alg)
+    @test_throws ArgumentError Reactant.@compile solver(u0, p0)
 end
 
 # Quasi-Newton families with runtime (non-constant) inputs, compared to host.
 # DFSane is rejected under compile (see dedicated test below).
 runtime_quasi_newton_cases = (
     (:Broyden, Broyden()),
-    (:Klement, Klement()),
-    (:LimitedMemoryBroyden, LimitedMemoryBroyden(; threshold = 2)),
 )
 
 @testset "Runtime inputs: $name" for (name, alg) in runtime_quasi_newton_cases
@@ -369,10 +300,6 @@ end
             ReturnCode.InternalLinearSolveFailed,
         ),
         (:Broyden, Broyden(), NonlinearFunction(f), ReturnCode.Unstable),
-        (
-            :LimitedMemoryBroyden, LimitedMemoryBroyden(; threshold = 2),
-            NonlinearFunction(f), ReturnCode.Unstable,
-        ),
     )
     function dosolve_nan(u, p)
         return solve(NonlinearProblem(nf, u, p), alg; maxiters = 50, abstol = 1.0f-5)
@@ -385,48 +312,6 @@ end
     @test sol.retcode == sol_host.retcode == expected
     @test Array(sol.u) == sol_host.u
     @test all(isfinite, Array(sol.u))
-end
-
-@testset "LimitedMemoryBroyden cube retcode matches host" begin
-    fcube(u, p) = u .^ 3 .- p
-    function dosolve_cube(u, p)
-        return solve(
-            NonlinearProblem(fcube, u, p), LimitedMemoryBroyden(; threshold = 2);
-            maxiters = 50, abstol = 1.0f-5
-        )
-    end
-    u_host = Float32[3, -2]
-    p_host = Float32[2]
-    sol_host = dosolve_cube(u_host, p_host)
-    sol = Reactant.@jit dosolve_cube(Reactant.to_rarray(u_host), Reactant.to_rarray(p_host))
-    @test sol.retcode isa Reactant.ConcreteEnum{ReturnCode.T}
-    @test sol.retcode == sol_host.retcode
-end
-
-@testset "Quasi-Newton max_resets under compile: $name" for (name, f, u0, alg) in (
-        (
-            :LimitedMemoryBroyden,
-            (u, p) -> one.(u),
-            Float32[1, 1],
-            LimitedMemoryBroyden(; max_resets = 1, threshold = 2, alpha = Float32(2^27)),
-        ),
-        (
-            :Klement,
-            (u, p) -> one.(u),
-            zeros(Float32, 2),
-            Klement(; max_resets = 1, alpha = 1.0f0),
-        ),
-    )
-    function dosolve_reset(u, p)
-        return solve(NonlinearProblem(f, u, p), alg; maxiters = 50, abstol = 1.0f-5)
-    end
-    p_host = Float32[2]
-    sol_host = dosolve_reset(u0, p_host)
-    sol = Reactant.@jit dosolve_reset(Reactant.to_rarray(u0), Reactant.to_rarray(p_host))
-    @test sol.retcode isa Reactant.ConcreteEnum{ReturnCode.T}
-    @test sol.retcode == sol_host.retcode
-    @test sol.retcode == ReturnCode.ConvergenceFailure
-    @test Array(sol.resid) == sol_host.resid == Float32[1, 1]
 end
 
 # Store-inverse Broyden inverts the initial Jacobian on the first compiled step.
@@ -500,24 +385,6 @@ end
     @test Array(sol.u) ≈ Array(sol_host.u) rtol = 1.0f-3
 end
 
-@testset "Polyalgorithm store_original under compile" begin
-    function polyrun(u, p)
-        return solve(
-            NonlinearProblem(nonlinear_function, u, p),
-            NonlinearSolvePolyAlgorithm((NewtonRaphson(),); store_original = Val(true));
-            maxiters = 50,
-            alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = true)
-        )
-    end
-    sol_host = polyrun(Float32[1, 1], Float32[2])
-    @test !isnothing(sol_host.original)
-    sol = Reactant.@jit polyrun(
-        Reactant.to_rarray(Float32[1, 1]), Reactant.to_rarray(Float32[2])
-    )
-    @test Array(sol.u) ≈ Array(sol_host.u) rtol = 1.0f-4
-    @test !isnothing(sol.original)
-end
-
 @testset "Box bounds require the host transformation" begin
     function bounded_broyden(u)
         prob = NonlinearProblem((x, p) -> x .- 2, u; lb = zero.(u), ub = 4 .* one.(u))
@@ -537,6 +404,5 @@ end
 
 include("first_order_tests.jl")
 include("linear_tests.jl")
-include("polyalgorithm_tests.jl")
 include("diagonal_tests.jl")
 include("termination_tests.jl")

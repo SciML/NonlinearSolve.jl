@@ -77,6 +77,9 @@ function InternalAPI.init(
         prob::AbstractNonlinearProblem, f::LevenbergMarquardtDampingFunction,
         initial_damping, J, fu, u, normal_form::Val; kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("LevenbergMarquardt is not supported under Reactant compilation.")
+    )
     T = promote_type(eltype(u), eltype(fu))
     DᵀD = init_levenberg_marquardt_diagonal(u, T(f.min_damping))
     if normal_form isa Val{true}
@@ -84,7 +87,7 @@ function InternalAPI.init(
     else
         @bb J_diag_cache = similar(u)
     end
-    J_damped = scale_levenberg_marquardt_diagonal(T(initial_damping), DᵀD)
+    J_damped = T(initial_damping) .* DᵀD
     return LevenbergMarquardtDampingCache(
         T(f.increase_factor), T(f.decrease_factor), T(f.min_damping),
         T(f.increase_factor), T(initial_damping), DᵀD, J_diag_cache, J_damped, f,
@@ -115,7 +118,7 @@ function InternalAPI.reinit!(cache::LevenbergMarquardtDampingCache, args...; kwa
             cache.DᵀD = Diagonal(ones(typeof(cache.DᵀD.diag)) * cache.min_damping)
         end
     end
-    _scale_levenberg_marquardt_damping!(cache)
+    cache.J_damped = cache.λ .* cache.DᵀD
     return
 end
 
@@ -149,21 +152,14 @@ function InternalAPI.solve!(
     if cache.J_diag_cache isa Number
         cache.J_diag_cache = abs2(J)
     elseif ArrayInterface.can_setindex(cache.J_diag_cache)
-        if ReactantCore.within_compile()
-            copyto!(
-                Utils.safe_vec(cache.J_diag_cache),
-                vec(sum(abs2, J; dims = 1))
-            )
-        else
-            sum!(abs2, Utils.safe_vec(cache.J_diag_cache), J')
-        end
+        sum!(abs2, Utils.safe_vec(cache.J_diag_cache), J')
     else
         cache.J_diag_cache = vec(sum(abs2, J; dims = 1))
     end
     cache.DᵀD = update_levenberg_marquardt_diagonal!!(
         cache.DᵀD, Utils.safe_vec(cache.J_diag_cache)
     )
-    _scale_levenberg_marquardt_damping!(cache)
+    @bb @. cache.J_damped = cache.λ * cache.DᵀD
     return cache.J_damped
 end
 
@@ -171,16 +167,17 @@ function InternalAPI.solve!(
         cache::LevenbergMarquardtDampingCache, JᵀJ, fu, ::Val{true}; kwargs...
     )
     cache.DᵀD = update_levenberg_marquardt_diagonal!!(cache.DᵀD, JᵀJ)
-    _scale_levenberg_marquardt_damping!(cache)
+    @bb @. cache.J_damped = cache.λ * cache.DᵀD
     return cache.J_damped
 end
 
 function NonlinearSolveBase.callback_into_cache!(
         topcache, cache::LevenbergMarquardtDampingCache, args...
     )
-    accepted = NonlinearSolveBase.last_step_accepted(topcache.trustregion_cache) &
-        NonlinearSolveBase.last_step_accepted(topcache.descent_cache)
-    cache.λ_factor = ifelse(accepted, 1 / cache.decrease_factor, cache.λ_factor)
+    if NonlinearSolveBase.last_step_accepted(topcache.trustregion_cache) &&
+            NonlinearSolveBase.last_step_accepted(topcache.descent_cache)
+        cache.λ_factor = 1 / cache.decrease_factor
+    end
     cache.λ *= cache.λ_factor
     return cache.λ_factor = cache.increase_factor
 end
@@ -220,13 +217,15 @@ function InternalAPI.init(
         f::NonlinearFunction, fu, u, p, args...;
         stats, internalnorm::F = L2_NORM, kwargs...
     ) where {F}
+    ReactantCore.within_compile() && throw(
+        ArgumentError("LevenbergMarquardt is not supported under Reactant compilation.")
+    )
     T = promote_type(eltype(u), eltype(fu))
     @bb v = copy(u)
     @bb u_cache = similar(u)
     @bb fu_cache = similar(fu)
-    last_step_accepted = NonlinearSolveBase.maybe_traced(false)
     return LevenbergMarquardtTrustRegionCache(
-        f, p, v, real(zero(T)), internalnorm, real(T(alg.β_uphill)), last_step_accepted,
+        f, p, v, real(zero(T)), internalnorm, real(T(alg.β_uphill)), false,
         u_cache, fu_cache, stats
     )
 end
@@ -239,7 +238,7 @@ end
     velocity_scale_old
     internalnorm
     β_uphill
-    last_step_accepted
+    last_step_accepted::Bool
     u_cache
     fu_cache
     stats::NLStats
@@ -265,68 +264,54 @@ function InternalAPI.solve!(
         LinearAlgebra.norm(v, Inf)
     end
 
-    compiling = ReactantCore.within_compile()
-    cache.u_cache = _trial_iterate!!(cache.u_cache, u, δu)
+    cache.last_step_accepted = false
+    @bb @. cache.u_cache = u + δu
     finite_iterate = cache.u_cache isa Number ? isfinite(cache.u_cache) :
         all(isfinite, cache.u_cache)
-    finite_velocity = isfinite(velocity_scale)
-    if !compiling && (!finite_iterate || !finite_velocity)
-        cache.last_step_accepted = false
+    if !finite_iterate || !isfinite(velocity_scale)
         return false, cache.u_cache, fu
     end
 
     cache.fu_cache = Utils.evaluate_f!!(cache.f, cache.fu_cache, cache.u_cache, cache.p)
-    compiling || (cache.stats.nf += 1)
+    cache.stats.nf += 1
     finite_residual = cache.fu_cache isa Number ? isfinite(cache.fu_cache) :
         all(isfinite, cache.fu_cache)
-    if !compiling && !finite_residual
-        cache.last_step_accepted = false
-        return false, cache.u_cache, cache.fu_cache
-    end
+    finite_residual || return false, cache.u_cache, cache.fu_cache
 
     loss = cache.internalnorm(cache.fu_cache)
     loss_old = cache.internalnorm(fu)
-    finite_trial = finite_iterate & finite_velocity & finite_residual & isfinite(loss)
-    downhill = loss < loss_old
-    accepted = if !compiling && (!finite_trial || downhill)
-        finite_trial
+
+    cache.last_step_accepted = if !isfinite(loss)
+        false
+    elseif loss < loss_old
+        true
     else
         velocity_scale_old = cache.velocity_scale_old
-        scales_nonzero = !iszero(velocity_scale_old) & !iszero(velocity_scale)
-        β = _lm_alignment(v, cache.v_cache, velocity_scale, velocity_scale_old, scales_nonzero)
-        moved = cache.u_cache isa Number ? (cache.u_cache != u) : !all(cache.u_cache .== u)
-        equal_ok = (β ≥ 0) & moved
-        uphill_ok = (β > 0) & (cache.β_uphill > 0) &
-            ((1 - β)^cache.β_uphill * loss < loss_old)
-        finite_trial & (downhill | ifelse(loss == loss_old, equal_ok, uphill_ok))
+        β = if iszero(velocity_scale_old) || iszero(velocity_scale)
+            zero(velocity_scale)
+        else
+            # Scale first so the Euclidean lengths are representable before normalization.
+            v_unit = v ./ velocity_scale
+            v_old_unit = cache.v_cache ./ velocity_scale_old
+            norm_v = LinearAlgebra.norm(v_unit)
+            norm_v_old = LinearAlgebra.norm(v_old_unit)
+            @bb @. v_unit = v_unit / norm_v
+            @bb @. v_old_unit = v_old_unit / norm_v_old
+            clamp(real(dot(v_unit, v_old_unit)), -1, 1)
+        end
+        if loss == loss_old
+            β ≥ 0 && cache.u_cache != u
+        else
+            β > 0 && cache.β_uphill > 0 && (1 - β)^cache.β_uphill * loss < loss_old
+        end
     end
-    cache.last_step_accepted = accepted
-    if compiling
-        cache.velocity_scale_old = ifelse(accepted, velocity_scale, cache.velocity_scale_old)
-        cache.v_cache = _accept_trial!!(cache.v_cache, v, accepted)
-    elseif accepted
+    if cache.last_step_accepted
         cache.velocity_scale_old = velocity_scale
         @bb copyto!(cache.v_cache, v)
     end
-    return accepted, cache.u_cache, cache.fu_cache
-end
 
-# Scale before normalizing so the Euclidean lengths stay representable.
-function _lm_alignment(v, v_old, scale, scale_old, scales_nonzero)
-    safe_s = ifelse(scales_nonzero, scale, one(scale))
-    safe_s_old = ifelse(scales_nonzero, scale_old, one(scale))
-    u1 = _lm_divide_velocity(v, safe_s)
-    u2 = _lm_divide_velocity(v_old, safe_s_old)
-    n1 = LinearAlgebra.norm(u1)
-    n2 = LinearAlgebra.norm(u2)
-    u1 = _lm_divide_velocity(u1, ifelse(iszero(n1), one(n1), n1))
-    u2 = _lm_divide_velocity(u2, ifelse(iszero(n2), one(n2), n2))
-    β = clamp(real(dot(u1, u2)), -1, 1)
-    return ifelse(scales_nonzero, β, zero(scale))
+    return cache.last_step_accepted, cache.u_cache, cache.fu_cache
 end
-
-_lm_divide_velocity(v::Number, scale) = v / scale
-_lm_divide_velocity(v, scale) = v ./ scale
 
 update_levenberg_marquardt_diagonal!!(y::Number, x::Number) = max(y, x)
 function update_levenberg_marquardt_diagonal!!(y::Diagonal, x::AbstractVecOrMat)
@@ -351,7 +336,7 @@ function update_levenberg_marquardt_diagonal!!(y::Diagonal, x::AbstractVecOrMat)
         return y
     end
     ndims(x) == 1 && return Diagonal(max.(y.diag, x))
-    return Diagonal(max.(y.diag, diag(x)))
+    return Diagonal(max.(y.diag, @view(x[diagind(x)])))
 end
 
 init_levenberg_marquardt_diagonal(u::Number, v) = oftype(u, v)
@@ -360,22 +345,4 @@ function init_levenberg_marquardt_diagonal(u, v)
     d = similar(vec(u))
     d .= v
     return Diagonal(d)
-end
-
-scale_levenberg_marquardt_diagonal(λ, DᵀD::Number) = λ * DᵀD
-function scale_levenberg_marquardt_diagonal(λ, DᵀD::Diagonal)
-    return Diagonal(λ .* DᵀD.diag)
-end
-
-# Host reuses `J_damped`. Under Reactant compilation the
-# allocating scale is used so traced buffers are not mutated through aliases.
-function _scale_levenberg_marquardt_damping!(cache::LevenbergMarquardtDampingCache)
-    if ReactantCore.within_compile() || cache.J_damped isa Number ||
-            !(cache.J_damped isa Diagonal) ||
-            !ArrayInterface.can_setindex(cache.J_damped.diag)
-        cache.J_damped = scale_levenberg_marquardt_diagonal(cache.λ, cache.DᵀD)
-        return cache.J_damped
-    end
-    @bb @. cache.J_damped = cache.λ * cache.DᵀD
-    return cache.J_damped
 end

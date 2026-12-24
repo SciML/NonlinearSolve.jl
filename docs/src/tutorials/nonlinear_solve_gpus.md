@@ -100,8 +100,13 @@ called repeatedly with new initial values or parameters of the same shape.
 
 Algorithms follow their normal `solve` dispatch during Reactant compilation. There is no
 separate allowlist or fallback algorithm: unsupported operations report their errors from
-Reactant or the package that implements them. The Reactant test group covers first-order
-methods and polyalgorithms with out-of-place nonlinear and least-squares problems.
+Reactant or the package that implements them. The Reactant test group covers `NewtonRaphson()`, `TrustRegion(; subproblem = Dogleg())`,
+`GaussNewton()`, and dense/diagonal `Broyden()` with out-of-place nonlinear and least-squares
+problems. `MoreTrustRegionDescent` (the default `TrustRegion()` subproblem),
+`LevenbergMarquardt()`, `PseudoTransient()` (`DampedNewtonDescent`), `Klement()`, `LimitedMemoryBroyden()`,
+`NonlinearSolvePolyAlgorithm` (including default algorithm selection), and auxiliary
+initialization (`OverrideInitData` / `OverrideInit`) currently throw an `ArgumentError`
+under Reactant compilation.
 Compiled array solves that need a concrete automatic-differentiation Jacobian require an
 analytic `jac`: registered DifferentiationInterface cannot yet build array Jacobians under
 `@jit`/`@compile`
@@ -132,9 +137,6 @@ step rather than recursively inside the same step.
 the traced non-monotone search provided by LineSearch.jl. Broyden configured with
 an explicit AD line search (for example `BackTracking(autodiff = AutoForwardDiff())`) also
 fails loudly under compile, because dual numbers cannot wrap traced values.
-
-When a polyalgorithm uses a data-dependent auxiliary initializer, use the default
-`store_original=Val(false)`. Initialization failure returns the mapped state and its residual.
 
 The returned solution is an ordinary `NonlinearSolution`. `u` and `resid` are device
 arrays, and `retcode` is a `Reactant.ConcreteEnum{ReturnCode.T}` that can be
