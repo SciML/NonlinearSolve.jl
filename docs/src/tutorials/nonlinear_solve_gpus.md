@@ -140,9 +140,7 @@ The returned solution is an ordinary `NonlinearSolution`. `u` and `resid` are de
 arrays, and `retcode` is a `Reactant.ConcreteEnum{ReturnCode.T}` that can be
 compared against `ReturnCode` values or converted with `ReturnCode.T(sol.retcode)`;
 `SciMLBase.successful_retcode(sol)` works as usual. `stats` is `nothing`, since `NLStats`
-counts host evaluations, which inside a compiled program only happen once while tracing,
-and `prob` is `nothing`, since a problem's keyword arguments cannot be returned from a
-compiled program.
+counts host evaluations, which inside a compiled program only happen once while tracing.
 
 ## GPU Acceleration over Large Parameter Searches using KernelAbstractions.jl
 

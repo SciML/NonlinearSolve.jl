@@ -154,7 +154,7 @@ for (compiled, name, uses_enzyme) in (
     else
         @test sol.alg.name === name
     end
-    @test sol.prob === nothing
+    @test sol.prob isa NonlinearProblem
     @test sol.stats === nothing
 end
 

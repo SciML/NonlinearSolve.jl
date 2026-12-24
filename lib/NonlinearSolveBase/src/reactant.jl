@@ -120,21 +120,38 @@ function _dealias_traced!(x, scalar, visited, rebuild)
     names = fieldnames(T)
     if ismutable(x)
         haskey(visited, x) && return visited[x]::T
-        # Register the shell before visiting its fields so back-references use the copy.
         copy_object = rebuild[x]
-        result = copy_object ? ccall(:jl_new_struct_uninit, Any, (Any,), T)::T : x
-        visited[x] = result
-        for (i, name) in pairs(names)
-            isdefined(x, name) || continue
+        if copy_object
+            if x isa Base.RefValue
+                result = Ref{eltype(T)}()
+                visited[x] = result
+                isassigned(x) && (result[] = _dealias_traced!(x[], scalar, visited, rebuild))
+                return result
+            end
+            # Rebuild with dealiased const fields first (keeping non-const fields as temporary
+            # placeholders) and register before recursing so back-references point to `result`.
+            init_vals = map(names) do name
+                field = getfield(x, name)
+                isconst(T, name) ? _dealias_traced!(field, scalar, visited, rebuild)::typeof(field) : field
+            end
+            result = ConstructionBase.setproperties(x, NamedTuple{names}(init_vals))
+            visited[x] = result
+            for name in names
+                (isdefined(x, name) && !isconst(T, name)) || continue
+                field = getfield(x, name)
+                value = _dealias_traced!(field, scalar, visited, rebuild)::typeof(field)
+                value !== getfield(result, name) && setfield!(result, name, value)
+            end
+            return result
+        end
+        visited[x] = x
+        for name in names
+            (isdefined(x, name) && !isconst(T, name)) || continue
             field = getfield(x, name)
             value = _dealias_traced!(field, scalar, visited, rebuild)::typeof(field)
-            if copy_object
-                ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), result, i - 1, value)
-            elseif value !== field
-                setfield!(x, name, value)
-            end
+            value !== field && setfield!(x, name, value)
         end
-        return result
+        return x
     end
     fields = map(name -> getfield(x, name), names)
     values = map(field -> _dealias_traced!(field, scalar, visited, rebuild), fields)
@@ -144,22 +161,6 @@ function _dealias_traced!(x, scalar, visited, rebuild)
     return ConstructionBase.setproperties(x, NamedTuple{names}(values))
 end
 
-"""
-    build_nonlinear_solution(prob, alg, u, resid; retcode, stats = nothing, trace = nothing)
-
-`SciMLBase.build_solution` for a nonlinear problem, except that during a Reactant
-compilation the solution stores `nothing` as its problem: a problem carries its keyword
-arguments as a `Base.Pairs`, which Reactant cannot rebuild when it returns the solution from
-the compiled program.
-"""
-function build_nonlinear_solution(
-        prob, alg, u, resid; retcode, stats = nothing, trace = nothing
-    )
-    stored_prob = ReactantCore.within_compile() ? nothing : prob
-    return SciMLBase.NonlinearSolution(
-        u, resid, stored_prob, alg, retcode, nothing, nothing, nothing, stats, trace
-    )
-end
 
 """
     select(cond, a, b)
