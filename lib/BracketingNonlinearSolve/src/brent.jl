@@ -13,125 +13,102 @@ on the same side of the root. Each iteration evaluates `f` once.
 """
 struct Brent <: AbstractBracketingAlgorithm end
 
-function SciMLBase.__solve(
-        prob::IntervalNonlinearProblem, alg::Brent, args...;
-        maxiters = 1000, abstol = nothing, verbose = NonlinearVerbosity(), kwargs...
-    )
-    @assert !SciMLBase.isinplace(prob) "`Brent` only supports out-of-place problems."
+@inline function _brent_normalize(a, fa, b, fb, c, fc, d, e)
+    # keep the root between b and c
+    if signbit(fb) == signbit(fc)
+        c, fc = a, fa
+        d = e = b - a
+    end
+    # keep b the better of the two
+    if abs(fc) < abs(fb)
+        a, b, c = b, c, b
+        fa, fb, fc = fb, fc, fb
+    end
+    return (; a, fa, b, fb, c, fc, d, e)
+end
 
-    if verbose isa Bool
-        if verbose
-            verbose = NonlinearVerbosity()
+@inline function init_bracketing_state(::Brent, left, right, fl, fr, abstol)
+    return _brent_normalize(left, fl, right, fr, right, fr, right - left, right - left)
+end
+
+@inline function propose_step(::Brent, left, right, fl, fr, state, abstol)
+    (; a, fa, b, fb, c, fc, d, e) = state
+    xm = (c - b) / 2
+    tol1 = 2 * eps(b) + abstol
+    if abs(xm) <= tol1
+        # The bracket is already at the resolution of the minimum step, which
+        # only happens with an `abstol` below a few ulps: bisect down to
+        # adjacent floats.
+        d = xm
+        e = d
+    elseif abs(e) ≥ tol1 && abs(fa) > abs(fb)
+        # interpolate: secant with two distinct points, else inverse quadratic
+        s = fb / fa
+        if a == c
+            p = 2 * xm * s
+            q = 1 - s
         else
-            verbose = NonlinearVerbosity(None())
+            q = fa / fc
+            r = fb / fc
+            p = s * (2 * xm * q * (q - r) - (b - a) * (r - 1))
+            q = (q - 1) * (r - 1) * (s - 1)
         end
-    elseif verbose isa AbstractVerbosityPreset
-        verbose = NonlinearVerbosity(verbose)
-    end
-
-    f = Base.Fix2(prob.f, prob.p)
-    left, right = prob.tspan
-    fl, fr = f(left), f(right)
-
-    abstol = NonlinearSolveBase.get_tolerance(
-        left, abstol, promote_type(eltype(left), eltype(right))
-    )
-
-    if iszero(fl)
-        return build_exact_solution(prob, alg, left, fl, ReturnCode.ExactSolutionLeft)
-    end
-
-    if iszero(fr)
-        return build_exact_solution(prob, alg, right, fr, ReturnCode.ExactSolutionRight)
-    end
-
-    if sign(fl) == sign(fr)
-        @SciMLMessage(
-            "The interval is not an enclosing interval, opposite signs at the \
-        boundaries are required.",
-            verbose, :non_enclosing_interval
-        )
-        return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.InitialFailure)
-    end
-
-    # `b` is the best estimate, `c` the contrapoint -- `f(b)` and `f(c)` have
-    # opposite signs -- and `a` the previous `b`. `d` is the step just taken and `e`
-    # the one before it. Every function value is carried with its point, so `f` is
-    # evaluated once per iteration.
-    a, fa = left, fl
-    b, fb = right, fr
-    c, fc = b, fb
-    d = e = b - a
-
-    for _ in 1:maxiters
-        # keep the root between b and c
-        if signbit(fb) == signbit(fc)
-            c, fc = a, fa
-            d = e = b - a
-        end
-        # keep b the better of the two
-        if abs(fc) < abs(fb)
-            a, b, c = b, c, b
-            fa, fb, fc = fb, fc, fb
-        end
-
-        xm = (c - b) / 2
-        if abs(xm) < abstol
-            return build_bracketing_solution(prob, alg, b, fb, b, c, ReturnCode.Success)
-        end
-        if nextfloat(min(b, c)) == max(b, c)
-            return build_bracketing_solution(
-                prob, alg, b, fb, b, c, ReturnCode.FloatingPointLimit
-            )
-        end
-
-        tol1 = 2 * eps(b) + abstol
-        if abs(xm) <= tol1
-            # The bracket is already at the resolution of the minimum step, which
-            # only happens with an `abstol` below a few ulps: bisect down to
-            # adjacent floats.
-            d = xm
+        p > 0 && (q = -q)
+        p = abs(p)
+        # accept it only if it stays inside the bracket and shrinks faster than
+        # the step before last
+        if 2 * p < min(3 * xm * q - abs(tol1 * q), abs(e * q))
             e = d
-        elseif abs(e) ≥ tol1 && abs(fa) > abs(fb)
-            # interpolate: secant with two distinct points, else inverse quadratic
-            s = fb / fa
-            if a == c
-                p = 2 * xm * s
-                q = 1 - s
-            else
-                q = fa / fc
-                r = fb / fc
-                p = s * (2 * xm * q * (q - r) - (b - a) * (r - 1))
-                q = (q - 1) * (r - 1) * (s - 1)
-            end
-            p > 0 && (q = -q)
-            p = abs(p)
-            # accept it only if it stays inside the bracket and shrinks faster than
-            # the step before last
-            if 2 * p < min(3 * xm * q - abs(tol1 * q), abs(e * q))
-                e = d
-                d = p / q
-            else
-                d = xm
-                e = d
-            end
+            d = p / q
         else
             d = xm
             e = d
         end
-
-        a, fa = b, fb
-        # The minimum step: never move by less than tol1, and when the step would be
-        # smaller, move by tol1 towards the contrapoint. Without it, once every
-        # interpolated iterate lands on the same side of the root, the far end of the
-        # bracket is only ever replaced by bisection. The minimum step is taken only
-        # when `abs(xm) > tol1`, so the new point stays strictly inside the bracket.
-        b += (abs(d) > tol1 || abs(xm) <= tol1) ? d : copysign(tol1, xm)
-        fb = f(b)
-        if iszero(fb)
-            return build_exact_solution(prob, alg, b, fb, ReturnCode.Success)
-        end
+    else
+        d = xm
+        e = d
     end
 
-    return build_bracketing_solution(prob, alg, b, fb, b, c, ReturnCode.MaxIters)
+    # The minimum step: never move by less than tol1, and when the step would be
+    # smaller, move by tol1 towards the contrapoint. Without it, once every
+    # interpolated iterate lands on the same side of the root, the far end of the
+    # bracket is only ever replaced by bisection. The minimum step is taken only
+    # when `abs(xm) > tol1`, so the new point stays strictly inside the bracket.
+    t = b + ((abs(d) > tol1 || abs(xm) <= tol1) ? d : copysign(tol1, xm))
+    return t, (; d, e)
+end
+
+@inline function accept_step(::Brent, left, right, fl, fr, t, ft, state, meta)
+    left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
+    new_state = _brent_normalize(
+        state.b, state.fb, t, ft, state.c, state.fc, meta.d, meta.e
+    )
+    return left, right, fl, fr, new_state
+end
+
+@inline function on_external_step(::Brent, left, right, fl, fr, t, ft, state)
+    left, right, fl, fr = update_bracket(left, right, fl, fr, t, ft)
+    new_state = _brent_normalize(
+        state.b, state.fb, t, ft, state.c, state.fc, t - state.b, state.d
+    )
+    return left, right, fl, fr, new_state
+end
+
+@inline function pre_step_check(::Brent, f, left, right, fl, fr, state, abstol)
+    if abs((state.c - state.b) / 2) < abstol
+        return true, state.b, state.fb, ReturnCode.Success
+    elseif nextfloat(left) == right
+        return true, state.b, state.fb, ReturnCode.FloatingPointLimit
+    end
+    return false, state.b, state.fb, ReturnCode.Default
+end
+
+@inline function post_step_check(
+        ::Brent, old_left, old_right, left, right, fl, fr, t, ft, state, abstol
+    )
+    return false, t, ft, left, right, ReturnCode.Default
+end
+
+@inline function final_solution(::Brent, left, right, fl, fr, state, abstol)
+    return state.b, state.fb, ReturnCode.MaxIters
 end

@@ -86,7 +86,7 @@ function CommonSolve.init(
     )
     concrete_prob = __scc_concretize(prob)
     return SCCNonlinearCache(
-        prob, concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1
+        prob, concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1, nothing
     )
 end
 
@@ -136,13 +136,12 @@ function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
     )
 
     _sol = if prob isa SciMLBase.LinearProblem
-        A = prob.A
-        b = prob.b
         # `remake` to recalculate `A` and `b` based on updated parameters from `explicitfun`.
         # Pass `A` and `b` to avoid unnecessarily copying them.
-        sol = SciMLBase.solve(SciMLBase.remake(prob; A, b), alg.linalg; kwargs...)
+        linprob = SciMLBase.remake(prob; prob.A, prob.b)
+        sol = SciMLBase.solve(linprob, alg.linalg; kwargs...)
         # LinearSolution may have resid=nothing, so compute it: resid = A*u - b
-        resid = isnothing(sol.resid) ? A * sol.u - b : sol.resid
+        resid = isnothing(sol.resid) ? linprob.A * sol.u - linprob.b : sol.resid
         nlprob = NonlinearProblem{true}(Returns(nothing), sol.u, prob.p)
         SciMLBase.strip_solution(
             SciMLBase.build_solution(nlprob, nothing, sol.u, resid; sol.retcode)
@@ -183,7 +182,9 @@ function __scc_vector_sol_type(probs::AbstractVector)
     }
 end
 
-function iteratively_build_sols(alg, probs::AbstractVector, explicitfuns::AbstractVector; kwargs...)
+function iteratively_build_sols(
+        alg, probs::AbstractVector, explicitfuns::Union{AbstractVector, Tuple}; kwargs...
+    )
     ST = __scc_vector_sol_type(probs)
     sols = Vector{ST}(undef, length(probs))
     for i in eachindex(probs)
@@ -211,13 +212,12 @@ function iteratively_build_sols(alg, sols, (prob, explicitfun), args...; kwargs.
     )
 
     _sol = if prob isa SciMLBase.LinearProblem
-        A = prob.A
-        b = prob.b
         # `remake` to recalculate `A` and `b` based on updated parameters from `explicitfun`.
         # Pass `A` and `b` to avoid unnecessarily copying them.
-        sol = SciMLBase.solve(SciMLBase.remake(prob; A, b), alg.linalg; kwargs...)
+        linprob = SciMLBase.remake(prob; prob.A, prob.b)
+        sol = SciMLBase.solve(linprob, alg.linalg; kwargs...)
         # LinearSolution may have resid=nothing, so compute it: resid = A*u - b
-        resid = isnothing(sol.resid) ? A * sol.u - b : sol.resid
+        resid = isnothing(sol.resid) ? linprob.A * sol.u - linprob.b : sol.resid
         SciMLBase.build_linear_solution(
             alg.linalg, sol.u, resid, nothing; sol.retcode
         )
@@ -312,6 +312,26 @@ block's own `explicitfuns!` receives.
     are chunked and distributed across blocks, and the `parameters_alias`
     requirement on `p`) before resetting progress on the updated problem.
 
+Zygote and ForwardDiff can differentiate the first `step!` on a fresh or
+reinitialized tuple-backed cache when the block solve supports the backend.
+The default ChainRules step rules reject vector-backed caches and caches
+with recorded block solutions. ForwardDiff rejects dual values when advancing
+a vector-backed or partly stepped cache. Enzyme rejects AD through `step!`
+for all cache states.
+
+Differentiate `solve!` on a fresh or reinitialized cache to include every block
+in the derivative. Differentiating `solve!` with Zygote or Enzyme
+throws an `ArgumentError` when the cache holds block solutions recorded before the
+differentiated call, because their derivatives are not available. Blocks solved
+earlier within the same differentiated call are included in the derivative. Zygote
+throws even if no derivative with respect to the cache is requested; wrap the call in
+`ChainRulesCore.ignore_derivatives` to treat such a cache as a constant.
+
+`ChainRulesCore.rrule(solve!, cache)` returns `nothing` for a fresh cache, so AD
+engines trace `solve!` or use a more specific downstream rule, and throws the same
+error once the cache has recorded block solutions. Differentiating `solve!` on a
+vector-backed cache requires an AD backend or rule that handles array mutation.
+
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
 block-sequential structure and the same limitation).
@@ -325,21 +345,59 @@ mutable struct SCCNonlinearCache{A, K}
     const kwargs::K
     sols
     idx::Int
+    # Identifies the differentiated call that recorded `sols`, or `nothing`.
+    ad_trace
 end
+
+function _step_ad_error()
+    throw(ArgumentError("Differentiating step! on an SCCNonlinearCache is unsupported. Differentiate solve! on a fresh or reinitialized cache instead."))
+end
+
+function _solve_ad_error()
+    throw(ArgumentError("Differentiating solve! on an SCCNonlinearCache with recorded block solutions is unsupported, including a completed cache. Call reinit!(cache) and differentiate solve! on the fresh cache."))
+end
+
+_has_recorded_sols(cache) = cache.idx != 1 || !isempty(cache.sols)
+
+# AD extensions hook these to reject block solutions recorded outside the current trace.
+# The write keeps the compiler from removing the call before Enzyme can apply its rule.
+function _check_solve_ad(cache)
+    cache.ad_trace = nothing
+    return nothing
+end
+
+function _check_solve_ad(cache, trace)
+    _has_recorded_sols(cache) && cache.ad_trace !== trace && _solve_ad_error()
+    cache.ad_trace = trace
+    return nothing
+end
+
+_check_step_ad(cache) = nothing
+_check_step_duals(x) = nothing
 
 function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
-    return _scc_step!(cache, cache.prob; kwargs...)
+    _check_step_ad(cache)
+    return _scc_step!(cache, cache.prob, Val(true); kwargs...)
 end
 
-function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem; kwargs...)
+function _scc_step!(
+        cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem,
+        ::Val{check_ad} = Val(false); kwargs...
+    ) where {check_ad}
     probs = prob.probs
     cache.idx > length(probs) && return cache
     i = cache.idx
+    block = probs[i]
+    check_step_duals = check_ad && (probs isa AbstractVector || i != 1 || !isempty(cache.sols))
+    if check_step_duals
+        _check_step_duals((prob.p, values(cache.kwargs), values(kwargs), block.p, probvec(block)))
+    end
     sols_so_far = probs isa Tuple ? cache.sols : view(cache.sols, 1:(i - 1))
     _sol = solve_single_scc(
-        cache.alg, probs[i], prob.explicitfuns![i], sols_so_far;
+        cache.alg, block, prob.explicitfuns![i], sols_so_far;
         cache.kwargs..., kwargs...
     )
+    check_step_duals && _check_step_duals(_sol.u)
     if probs isa Tuple
         cache.sols = (cache.sols..., _sol)
     else
@@ -349,7 +407,10 @@ function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProble
     return cache
 end
 
-CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve!(cache, cache.prob)
+function CommonSolve.solve!(cache::SCCNonlinearCache)
+    _check_solve_ad(cache)
+    return _scc_solve!(cache, cache.prob)
+end
 
 function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
     probs = prob.probs
@@ -403,6 +464,7 @@ function SciMLBase.reinit!(
     cache.prob = prob
     cache.sols = sols
     cache.idx = 1
+    cache.ad_trace = nothing
     return cache
 end
 

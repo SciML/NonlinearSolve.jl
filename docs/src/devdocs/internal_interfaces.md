@@ -15,6 +15,7 @@ NonlinearSolveBase.InternalAPI
 
 ```@docs
 NonlinearSolveBase.get_concrete_problem
+NonlinearSolveBase.prepare_autospecialized_problem
 ```
 
 ## SCC Interface
@@ -29,6 +30,9 @@ exactly as `solve` does); `solve!` solves every remaining block and returns the 
 first block. This mirrors `SteadyStateDiffEq.jl`'s `SteadyStateSCCCache` for the
 analogous case of a `SteadyStateProblem` whose `lowered_problem` is an
 `SCCNonlinearProblem`.
+
+The [`SCCNonlinearCache`](@ref SCCNonlinearSolve.SCCNonlinearCache) reference
+describes differentiation support for `step!` and `solve!`.
 
 ```jldoctest
 julia> using NonlinearSolve, SCCNonlinearSolve, SciMLBase
