@@ -34,6 +34,7 @@ else
         # --- Base-env groups (no extra deps; part of the "All" run) ---
         core = function ()
             @time @safetestset "NLLS Analytic Jacobian" include("Core/core_tests__item1.jl")
+            @time @safetestset "AlgSpec Metadata" include("Core/alg_spec.jl")
             @time @safetestset "PolyAlgorithm Type Inference" include("Core/core_tests__item3.jl")
             @time @safetestset "PolyAlgorithm Aliasing" include("Core/core_tests__item5.jl")
             @time @safetestset "BigFloat Support" include("Core/core_tests__item7.jl")
@@ -119,6 +120,8 @@ else
         groups = Dict(
             "PolyAlgorithms" => function ()
                 @time @safetestset "Bounded default polyalgorithm" include("PolyAlgorithms/bounded_defaults_tests.jl")
+                @time @safetestset "Initialization algorithm choice" include("PolyAlgorithms/initialization_nlsolve_tests.jl")
+                @time @safetestset "Initialization algorithm by problem size" include("PolyAlgorithms/initialization_alg_tests.jl")
                 @time @safetestset "SobolMultistart bounded recovery" include("PolyAlgorithms/sobol_multistart_tests.jl")
                 @time @safetestset "Initialization uses the solve tolerances" include("PolyAlgorithms/initialization_tolerance_tests.jl")
                 @time @safetestset "Basic PolyAlgorithms" include("PolyAlgorithms/core_tests__item2.jl")

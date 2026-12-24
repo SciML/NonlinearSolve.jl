@@ -2,10 +2,11 @@ using BracketingNonlinearSolve
 include("setup_rootfindingtestsnippet.jl")
 
 @testset for alg in (
-        Alefeld(), Bisection(), Brent(), Falsi(), ITP(), Muller(), Ridder(), ModAB(), nothing,
+        Alefeld(), Bisection(), Brent(), Falsi(), ITP(), Muller(), Ridder(), ModAB(),
+        NewtonBisection(), nothing,
     )
-    f1(u, p) = u * u - p
-    f2(u, p) = p - u * u
+    f1 = IntervalNonlinearFunction((u, p) -> u * u - p; jac = (u, p) -> 2u)
+    f2 = IntervalNonlinearFunction((u, p) -> p - u * u; jac = (u, p) -> -2u)
 
     for p in 1:4
         sol1 = solve(IntervalNonlinearProblem(f1, (1.0, 2.0), p), alg)

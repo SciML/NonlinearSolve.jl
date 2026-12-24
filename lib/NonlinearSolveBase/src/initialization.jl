@@ -40,7 +40,11 @@ function _run_initialization!(
     else
         autodiff = ADTypes.AutoForwardDiff()
     end
-    alg = initialization_alg(prob.f.initialization_data.initializeprob, autodiff)
+    # `get_initial_values` prefers its `nlsolve_alg` keyword to `initalg.nlsolve`.
+    alg = initalg.nlsolve
+    if alg === nothing
+        alg = initialization_alg(prob.f.initialization_data.initializeprob, autodiff)
+    end
     if alg === nothing && cache isa AbstractNonlinearSolveCache
         alg = cache.alg
     end
