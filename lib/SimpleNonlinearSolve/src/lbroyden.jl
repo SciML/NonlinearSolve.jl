@@ -86,9 +86,12 @@ end
         )
         return Utils.nonlinear_solution_new_alg(sol, alg)
     end
-    ReactantCore.within_compile() && throw(ArgumentError(
-        "Reactant compilation does not support the low-rank iteration of " *
-            "SimpleLimitedMemoryBroyden. Use SimpleBroyden() for a dense solve."))
+    ReactantCore.within_compile() && throw(
+        ArgumentError(
+            "Reactant compilation does not support the low-rank iteration of " *
+                "SimpleLimitedMemoryBroyden. Use SimpleBroyden() for a dense solve."
+        )
+    )
 
     fx = NLBUtils.evaluate_f(prob, x)
 
@@ -157,9 +160,12 @@ function internal_static_solve(
         prob::ImmutableNonlinearProblem{<:SArray}, alg::SimpleLimitedMemoryBroyden, args...;
         abstol = nothing, maxiters = 1000, kwargs...
     )
-    ReactantCore.within_compile() && throw(ArgumentError(
-        "Reactant compilation does not support the low-rank iteration of " *
-            "SimpleLimitedMemoryBroyden. Use SimpleBroyden() for a dense solve."))
+    ReactantCore.within_compile() && throw(
+        ArgumentError(
+            "Reactant compilation does not support the low-rank iteration of " *
+                "SimpleLimitedMemoryBroyden. Use SimpleBroyden() for a dense solve."
+        )
+    )
     x = prob.u0
     fx = NLBUtils.evaluate_f(prob, x)
 
