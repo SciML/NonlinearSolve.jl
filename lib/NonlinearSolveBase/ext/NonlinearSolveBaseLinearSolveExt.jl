@@ -13,7 +13,11 @@ using NonlinearSolveBase: NonlinearSolveBase, LinearSolveJLCache, LinearSolveRes
 
 Utils.is_extension_loaded(::Val{:LinearSolve}) = true
 
-function (cache::LinearSolveJLCache)(;
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
+    nothing
+
+@inline function (cache::LinearSolveJLCache)(;
         A = nothing, b = nothing, linu = nothing,
         reuse_A_if_factorization = false, kwargs...
     )
@@ -24,11 +28,15 @@ function (cache::LinearSolveJLCache)(;
     linu !== nothing && NonlinearSolveBase.set_lincache_u!(cache, linu)
 
     linres = solve!(cache.lincache)
-    if linres.retcode === ReturnCode.Failure
-        return LinearSolveResult(; linres.u, success = false)
+    retcode = linres.retcode
+    success = if retcode === ReturnCode.Infeasible
+        # SimpleGMRES can supply a usable partial Newton direction on a singular system.
+        cache.lincache.alg isa LinearSolve.SimpleGMRES && all(isfinite, linres.u)
     else
-        return LinearSolveResult(; linres.u)
+        retcode !== ReturnCode.Failure && retcode !== SINGULAR_RETCODE &&
+            retcode !== ReturnCode.APosterioriSafetyFailure
     end
+    return LinearSolveResult(; linres.u, success, retcode)
 end
 
 function NonlinearSolveBase.needs_square_A(linsolve::SciMLLinearSolveAlgorithm, ::Any)
@@ -64,7 +72,7 @@ function NonlinearSolveBase.needs_concrete_A(linsolve::SciMLLinearSolveAlgorithm
 end
 
 update_A!(cache::LinearSolveJLCache, ::Nothing, reuse) = cache
-function update_A!(cache::LinearSolveJLCache, A, reuse)
+@inline function update_A!(cache::LinearSolveJLCache, A, reuse)
     # Dispatch on the *resolved* algorithm stored in the LinearSolve cache.
     # `cache.linsolve` is the user-passed object (e.g. `KLUFactorization()`), which has
     # no `alg` field, so the old `safe_getproperty(cache.linsolve, Val(:alg))` returned
@@ -86,11 +94,10 @@ function update_A!(cache::LinearSolveJLCache, ::LinearSolve.AbstractFactorizatio
     cache.stats.nfactors += 1
     return cache
 end
-function update_A!(
+@inline function update_A!(
         cache::LinearSolveJLCache, alg::LinearSolve.DefaultLinearSolver, A, reuse
     )
-    if alg ==
-            LinearSolve.DefaultLinearSolver(LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES)
+    if alg.alg === LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES
         # Force a reset of the cache. This is not properly handled in LinearSolve.jl
         set_lincache_A!(cache.lincache, A)
         return cache
@@ -132,7 +139,8 @@ function InternalAPI.reinit!(cache::LinearSolveJLCache, args...; u = missing, p 
         cur.u
     end
     p_new = p === missing ? cur.p : p
-    return SciMLBase.reinit!(cache.lincache; p = LinearSolveParameters(u_fixed, p_new))
+    cache.lincache.p = LinearSolveParameters(u_fixed, p_new)
+    return nothing
 end
 
 end

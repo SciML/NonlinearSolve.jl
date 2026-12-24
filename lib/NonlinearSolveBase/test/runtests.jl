@@ -263,6 +263,21 @@ run_tests(;
             @test outp === adp
         end
 
+        @safetestset "AutoSpecialize preparation preserves explicit ForwardDiff tags" begin
+            using ADTypes, DifferentiationInterface, ForwardDiff, NonlinearSolveBase, SciMLBase
+
+            resid!(r, u, p) = (r .= u .^ 2 .- p; nothing)
+            prob = NonlinearProblem(resid!, ones(2), [4.0, 9.0])
+            ad = AutoForwardDiff(; tag = ForwardDiff.Tag(identity, Float64))
+            prepared, prepared_ad = NonlinearSolveBase.prepare_autospecialized_problem(
+                prob, ad, true
+            )
+            @test prepared_ad === ad
+            @test DifferentiationInterface.jacobian(
+                (r, u) -> prepared.f(r, u, prepared.p), zeros(2), prepared_ad, ones(2)
+            ) == [2.0 0.0; 0.0 2.0]
+        end
+
         @safetestset "AutoDePSpecialize opaque-p" include("autodepspecialize.jl")
 
         @safetestset "AutoDespecialize dynamic-p" include("autodespecialize.jl")
@@ -311,6 +326,13 @@ run_tests(;
             @test NonlinearSolveBase.is_fw_wrapped(
                 NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_3d)
             )
+
+            # Solver buffers are not `typeof(u0)` — must NOT wrap: a view state is
+            # copied into an `Array`, and the residual is allocated from `resid_prototype`.
+            prob_view = NonlinearProblem(f3, view([1.0, 2.0, 3.0], 1:2), [0.5, 0.25])
+            @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_view) === f3.f
+            prob_mixed = NonlinearLeastSquaresProblem(f, Float32[1, 2], [0.5, 0.25])
+            @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_mixed) === f.f
         end
 
         @safetestset "maybe_wrap_nonlinear_f rebuilds a pre-wrapped f whose signatures do not match u0" begin
@@ -319,6 +341,10 @@ run_tests(;
             # types the wrapper must not be reused as-is: it is rebuilt for a new value
             # eltype, and dropped in favour of the raw callable for an outer-AD Dual eltype.
             using NonlinearSolveBase, SciMLBase, ForwardDiff
+
+            if isdefined(Base, :ispublic)
+                @test Base.ispublic(NonlinearSolveBase, :prepare_autospecialized_problem)
+            end
 
             resid!(du, u, p) = (du .= u .^ 2 .- p.k; nothing)
             DualF = ForwardDiff.Dual{ForwardDiff.Tag{typeof(identity), Float64}, Float64, 1}
@@ -333,6 +359,12 @@ run_tests(;
                     wrapped.f.f, (wrapped.u0, wrapped.u0, wrapped.p)
                 )
                 @test NonlinearSolveBase.maybe_wrap_f(wrapped) === wrapped
+
+                if spec === SciMLBase.AutoSpecialize
+                    f_matrix = SciMLBase.remake(wrapped.f; resid_prototype = zeros(2, 1))
+                    prob_matrix = NonlinearLeastSquaresProblem(f_matrix, wrapped.u0, wrapped.p)
+                    @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_matrix) === resid!
+                end
 
                 # Different value eltype: the old wrapper has no signature, a new one is built.
                 u0 = Float32[1, 2]
@@ -404,6 +436,12 @@ run_tests(;
         )
         @safetestset "Jacobian evaluation leaves the residual untouched" include(
             "jacobian_private_fu.jl"
+        )
+        @safetestset "jacobian_computed_at_construction" include(
+            "jacobian_computed_at_construction.jl"
+        )
+        @safetestset "sibling compatibility excludes NonlinearSolveBase 2.57" include(
+            "sibling_base_compat.jl"
         )
         @safetestset "Non-finite objective protective break" include(
             "nonfinite_objective.jl"
