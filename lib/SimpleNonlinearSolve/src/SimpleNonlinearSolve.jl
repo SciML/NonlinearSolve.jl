@@ -181,7 +181,7 @@ function traced_initialized_solve(
             prob.kwargs..., kwargs...
         )
     end
-    return NonlinearSolveBase.build_nonlinear_solution(prob, alg, u, resid; retcode)
+    return SciMLBase.build_solution(prob, alg, u, resid; retcode)
 end
 
 function simplenonlinearsolve_solve_up(

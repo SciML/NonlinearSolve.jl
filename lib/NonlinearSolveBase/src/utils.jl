@@ -324,8 +324,7 @@ end
 function traced_matrix_solve_with_success(A, b)
     if size(A, 1) == size(A, 2)
         F = LinearAlgebra.lu(A; check = false)
-        _, sign = LinearAlgebra.logabsdet(F)
-        ReactantCore.@trace if iszero(sign)
+        ReactantCore.@trace if !LinearAlgebra.issuccess(F)
             x = LinearAlgebra.svd(A) \ b
         else
             x = F \ b

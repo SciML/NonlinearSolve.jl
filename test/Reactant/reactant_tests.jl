@@ -157,7 +157,7 @@ for (compiled, Alg) in (
     @test sol.retcode == ReturnCode.Success
     @test SciMLBase.successful_retcode(sol)
     @test sol.alg isa Alg
-    @test sol.prob === nothing
+    @test sol.prob isa SciMLBase.AbstractNonlinearProblem
     @test sol.stats === nothing
 
     @test Array(sol_far.u) ≈ fill(sqrt(2.0f0), 2)
@@ -187,7 +187,7 @@ for (compiled, name, uses_enzyme) in (
     else
         @test sol.alg.name === name
     end
-    @test sol.prob === nothing
+    @test sol.prob isa SciMLBase.AbstractNonlinearProblem
     @test sol.stats === nothing
 end
 

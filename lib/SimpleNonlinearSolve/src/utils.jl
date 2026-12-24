@@ -275,13 +275,7 @@ _typed_update(old, new) = ReactantCore.within_compile() ? oftype(old, new) : new
 compiled_model_buffer(::Number, ::Type{T}) where {T} = zero(T)
 compiled_model_buffer(x, ::Type{T}) where {T} = NLBUtils.safe_similar(x, T)
 
-function factorization_succeeded(fact)
-    if ReactantCore.within_compile()
-        # The determinant sign detects a zero LU pivot without multiplying pivot magnitudes.
-        return !iszero(last(LinearAlgebra.logabsdet(fact)))
-    end
-    return LinearAlgebra.issuccess(fact)
-end
+factorization_succeeded(fact) = LinearAlgebra.issuccess(fact)
 
 """
     simple_solution(prob, alg, x, fx, x_sol, fx_sol, retcode, solved)
@@ -304,7 +298,7 @@ function simple_solution(
     )::typeof(retcode)
     u = NonlinearSolveBase.select(solved, x_sol, x)::typeof(x)
     resid = NonlinearSolveBase.select(solved, fx_sol, fx)::typeof(fx)
-    return NonlinearSolveBase.build_nonlinear_solution(prob, alg, u, resid; retcode)
+    return SciMLBase.build_solution(prob, alg, u, resid; retcode)
 end
 
 end

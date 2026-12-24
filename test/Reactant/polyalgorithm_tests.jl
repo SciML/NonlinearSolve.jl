@@ -6,7 +6,7 @@ function SciMLBase.__solve(
         prob::NonlinearLeastSquaresProblem, alg::FixedCandidate, args...; kwargs...
     )
     u = one.(prob.u0) .* alg.value
-    return NonlinearSolveBase.build_nonlinear_solution(
+    return SciMLBase.build_solution(
         prob, alg, u, prob.f(u, prob.p); retcode = NonlinearSolveBase.maybe_traced(ReturnCode.MaxIters)
     )
 end
@@ -40,7 +40,7 @@ function SciMLBase.__solve(
     )
     u = alias_u0 ? prob.u0 : copy(prob.u0)
     u .= alg.value
-    return NonlinearSolveBase.build_nonlinear_solution(
+    return SciMLBase.build_solution(
         prob, alg, u, prob.f(u, prob.p); retcode = NonlinearSolveBase.maybe_traced(alg.retcode)
     )
 end

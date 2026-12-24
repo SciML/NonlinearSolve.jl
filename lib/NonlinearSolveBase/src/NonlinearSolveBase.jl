@@ -119,7 +119,7 @@ include("forward_diff.jl")
 )
 
 @compat(public, (get_abstol, get_reltol))
-@compat(public, (within_compile, maybe_traced, dealias_traced!, select, build_nonlinear_solution))
+@compat(public, (within_compile, maybe_traced, dealias_traced!, select))
 @compat(public, (AbstractNonlinearTerminationMode, AbstractSafeNonlinearTerminationMode))
 @compat(public, (nonlinearsolve_forwarddiff_solve, nonlinearsolve_dual_solution))
 @compat(

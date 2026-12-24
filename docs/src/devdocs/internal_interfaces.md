@@ -222,5 +222,4 @@ NonlinearSolveBase.within_compile
 NonlinearSolveBase.maybe_traced
 NonlinearSolveBase.dealias_traced!
 NonlinearSolveBase.select
-NonlinearSolveBase.build_nonlinear_solution
 ```

@@ -126,7 +126,11 @@ function broyden_inverse_update!!(J⁻¹, J⁻¹δf, xᵀJ⁻¹, δJ⁻¹n, δJ�
 
     δJ⁻¹n_ = NLBUtils.safe_vec(δJ⁻¹n)
     xᵀJ⁻¹_ = NLBUtils.safe_vec(xᵀJ⁻¹)
-    @bb δJ⁻¹ = δJ⁻¹n_ × transpose(xᵀJ⁻¹_)
+    if ReactantCore.within_compile() && δJ⁻¹ isa AbstractMatrix
+        @bb @. δJ⁻¹ = δJ⁻¹n_ * transpose(xᵀJ⁻¹_)
+    else
+        @bb δJ⁻¹ = δJ⁻¹n_ × transpose(xᵀJ⁻¹_)
+    end
     @bb J⁻¹ .+= δJ⁻¹
     return J⁻¹, J⁻¹δf, xᵀJ⁻¹, δJ⁻¹n, δJ⁻¹
 end

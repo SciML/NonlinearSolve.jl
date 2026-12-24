@@ -431,7 +431,7 @@ function _solution_from_cache(cache::AbstractNonlinearSolveCache; transform_boun
     # `NLStats` holds plain integers, so under Reactant it would only count trace-time
     # evaluations.
     stats = ReactantCore.within_compile() ? nothing : cache.stats
-    sol = build_nonlinear_solution(
+    sol = SciMLBase.build_solution(
         cache.prob, cache.alg, get_u(cache), get_fu(cache);
         cache.retcode, stats, cache.trace
     )
@@ -1224,10 +1224,10 @@ function CommonSolve.solve!(cache::NonlinearSolveNoInitCache)
         u, resid, retcode = _initialized_result(cache.prob, success) do
             _solve_noinit(cache)
         end
-        return build_nonlinear_solution(cache.prob, cache.alg, u, resid; retcode)
+        return SciMLBase.build_solution(cache.prob, cache.alg, u, resid; retcode)
     elseif !success
         u = SII.state_values(cache)
-        return build_nonlinear_solution(
+        return SciMLBase.build_solution(
             cache.prob, cache.alg, u, Utils.evaluate_f(cache.prob, u); cache.retcode
         )
     end
