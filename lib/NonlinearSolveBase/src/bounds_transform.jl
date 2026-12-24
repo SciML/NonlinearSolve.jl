@@ -288,8 +288,9 @@ function run_bounded_initialization(prob, alg; abstol = nothing, reltol = nothin
     iip = SciMLBase.isinplace(prob)
     u0, p, _ = SciMLBase.get_initial_values(
         prob, prob, prob.f, SciMLBase.OverrideInit(), Val(iip);
-        nlsolve_alg = alg, abstol = abstol === nothing ? get_abstol(prob) : abstol,
-        reltol = reltol === nothing ? get_reltol(prob) : reltol
+        nlsolve_alg = alg,
+        abstol = abstol === nothing ? get_abstol(prob) : round_up_tolerance(abstol, prob),
+        reltol = reltol === nothing ? get_reltol(prob) : round_up_tolerance(reltol, prob)
     )
     return remake(prob; u0, p, build_initializeprob = Val{false})
 end

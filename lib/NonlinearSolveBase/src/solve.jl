@@ -976,7 +976,10 @@ function SciMLBase.__init(
     cache = NonlinearSolveNoInitCache(
         prob, alg, args, kwargs, initializealg, ReturnCode.Default, verbose
     )
-    run_initialization!(cache)
+    run_initialization!(
+        cache;
+        abstol = get(kwargs, :abstol, nothing), reltol = get(kwargs, :reltol, nothing)
+    )
     return cache
 end
 

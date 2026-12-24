@@ -1,4 +1,4 @@
-using NonlinearSolve, NonlinearSolveBase, SciMLBase
+using ForwardDiff, NonlinearSolve, NonlinearSolveBase, SciMLBase
 
 # The auxiliary initialization problem has a residual floor of 1e-10 (a stand-in for
 # round-off in a stiff algebraic constraint): it cannot meet the default tolerance, but
@@ -88,4 +88,65 @@ end
         @test SciMLBase.successful_retcode(sol)
         @test sol.u ≈ [0.75]
     end
+end
+
+# A least-squares initialization has to end with a residual norm within `abstol`. The Float32
+# floor 1.0f-7 is slightly above the Float64 value 1.0e-7, so the tolerance has to be rounded
+# to the element type of the state, as in a solver cache.
+@testset "Float32 initialization rounds the solve tolerances" begin
+    function residual!(du, u, p)
+        du[1] = u[1] - 0.75f0
+        du[2] = 1.0f-7
+        return nothing
+    end
+    initprob = NonlinearLeastSquaresProblem(
+        NonlinearFunction(residual!; resid_prototype = zeros(Float32, 2)), [0.5f0]
+    )
+    initdata = SciMLBase.OverrideInitData(initprob, nothing, nothing, (_, sol) -> sol.u[1])
+    nf = NonlinearFunction((u, p) -> u .- p; initialization_data = initdata)
+    bounds = (; lb = 0.0f0, ub = 1.0f0)
+    cases = (
+        "default" => ((;), ()),
+        "bounded default" => (bounds, ()),
+        "FastShortcutBoundedPolyalg" => (bounds, (FastShortcutBoundedPolyalg(),)),
+    )
+    for (name, (probkw, args)) in cases, (abstol, retcode) in (
+                (1.0e-7, ReturnCode.Success), (1.0e-8, ReturnCode.InitialFailure),
+            )
+        @testset "$name, abstol = $abstol, cached = $cached" for cached in (false, true)
+            run(prob; kw...) = cached ? solve!(init(prob, args...; kw...)) : solve(prob, args...; kw...)
+            in_problem = NonlinearProblem(nf, [0.1f0], 0.0f0; probkw..., abstol)
+            in_call = NonlinearProblem(nf, [0.1f0], 0.0f0; probkw...)
+            @test run(in_problem).retcode == retcode
+            @test run(in_call; abstol).retcode == retcode
+        end
+    end
+end
+
+# `Float16(1.0e-8)` is zero and `Float32(1.0e-8)` is slightly below 1.0e-8, but a Float64
+# initialization with a residual norm of 1.0e-8 still meets `abstol = 1.0e-8`.
+@testset "Low-precision states do not tighten the solve tolerances: $T" for T in (Float16, Float32)
+    initprob = NonlinearLeastSquaresProblem((u, p) -> [u[1] - 0.75, 1.0e-8], [0.5])
+    initdata = SciMLBase.OverrideInitData(initprob, nothing, nothing, nothing)
+    nf = NonlinearFunction((u, p) -> u .- p; initialization_data = initdata)
+    prob = NonlinearProblem(nf, T[0.1], T(0))
+    for alg in (FastShortcutNonlinearPolyalg(), SobolMultistart())
+        @test SciMLBase.successful_retcode(solve(prob, alg; TOL...))
+    end
+end
+
+# The state becomes dual with the parameters, but a dual tolerance cannot be used in a Float64
+# initialization. `sol -> sol.u` keeps the duals of the state out of `SobolMultistart`.
+@testset "Derivatives through a Float64 initialization: $name" for (name, alg, cached, u0map) in (
+        ("cached SimpleNewtonRaphson", SimpleNewtonRaphson(), true, nothing),
+        ("SobolMultistart", SobolMultistart(), false, sol -> sol.u),
+    )
+    initprob = NonlinearProblem((u, p) -> u .- 0.75, [0.5])
+    initdata = SciMLBase.OverrideInitData(initprob, nothing, u0map, nothing)
+    nf = NonlinearFunction((u, p) -> u .- p; initialization_data = initdata)
+    function solution(p)
+        prob = NonlinearProblem(nf, [0.1], p)
+        return only((cached ? solve!(init(prob, alg; TOL...)) : solve(prob, alg; TOL...)).u)
+    end
+    @test ForwardDiff.derivative(solution, 0.25) ≈ 1
 end

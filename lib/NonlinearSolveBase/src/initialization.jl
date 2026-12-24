@@ -9,8 +9,8 @@ Run `initializealg` on `prob` and write the initialized values into `cache`.
 `cache` may be the problem itself when initialization runs before a solver cache exists
 (polyalgorithm `solve`, multistart, bounds transform). Pass the `abstol`/`reltol` given to
 `solve` in that case: a problem only carries the tolerances stored in `prob.kwargs`, so
-without them initialization falls back to the default tolerances. `nothing` uses
-`get_abstol(cache)`/`get_reltol(cache)`.
+without them initialization falls back to the default tolerances. They are rounded up to the
+precision of the state. `nothing` uses `get_abstol(cache)`/`get_reltol(cache)`.
 """
 function run_initialization!(
         cache, initializealg = cache.initializealg, prob = cache.prob;
@@ -50,8 +50,8 @@ function _run_initialization!(
     end
     u0, p, success = SciMLBase.get_initial_values(
         prob, cache, prob.f, initalg, Val(isinplace); nlsolve_alg = alg,
-        abstol = abstol === nothing ? get_abstol(cache) : abstol,
-        reltol = reltol === nothing ? get_reltol(cache) : reltol
+        abstol = abstol === nothing ? get_abstol(cache) : round_up_tolerance(abstol, prob),
+        reltol = reltol === nothing ? get_reltol(cache) : round_up_tolerance(reltol, prob)
     )
     cache = update_initial_values!(cache, u0, p)
     if cache isa AbstractNonlinearSolveCache && isdefined(cache, :retcode) && !success
@@ -59,6 +59,16 @@ function _run_initialization!(
     end
 
     return cache, success
+end
+
+# A solver cache holds `tol` rounded to the element type of the state. Initialization compares
+# the residual norm with `tol` as given, and `1.0f-7 <= 1.0e-7` is false, so round it here too.
+# Never round down: `Float16(1.0e-8)` is zero, and the initialization problem can be more
+# precise than `prob`.
+function round_up_tolerance(tol, prob)
+    T = eltype(SII.state_values(prob))
+    T <: Union{AbstractFloat, Complex{<:AbstractFloat}} || return tol
+    return max(tol, get_tolerance(tol, T))
 end
 
 function get_abstol(prob::AbstractNonlinearProblem)
