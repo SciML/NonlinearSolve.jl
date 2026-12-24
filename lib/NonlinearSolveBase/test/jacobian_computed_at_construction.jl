@@ -76,9 +76,12 @@ end
     matches(cache, sp)
     @test @allocated(matches(cache, sp)) == 0
 
-    # The value-type check must not walk `fieldtypes` at runtime on every `init`.
+    # The value-type check must not walk `fieldtypes` at runtime on every `init`. It is
+    # queried through a caller with a concrete argument, as in the package: Julia 1.14 does
+    # not infer a generated function for the abstract argument type `Type{T}`.
+    is_value(::Val{T}) where {T} = NonlinearSolveBase.is_parameter_value_type(T)
     for T in (SVector{2, Float64}, Float64, Vector{Float64}, Ptr{Float64})
-        ci = first(only(code_typed(NonlinearSolveBase.is_parameter_value_type, (Type{T},))))
+        ci = first(only(code_typed(is_value, (Val{T},))))
         ret = ci.code[end]
         @test ret isa Core.ReturnNode && ret.val isa Bool
     end
