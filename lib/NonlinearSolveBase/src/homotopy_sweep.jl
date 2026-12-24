@@ -763,6 +763,18 @@ function _init_sweep_inner_cache(
     return init(inner_prob, alg.inner, args...; inner_kw...)
 end
 
+# Restart updates forwarded to the inner `reinit!`. The inner cache holds the λ-aware
+# `FixedLambdaPostcondition`, so the user's bare `postcondition` is never forwarded: an
+# unchanged callback is already installed and a new one is installed through `init`.
+_sweep_inner_updates(; postcondition = nothing, kwargs...) = kwargs
+
+# Pass the requested updates through a freshly built inner cache's own `reinit!`, so a
+# restart that needs a rebuild is validated exactly like one that reuses the cache.
+function _validate_staged_inner_cache!(inner_cache, guess, p, updates)
+    isempty(updates) || SciMLBase.reinit!(inner_cache, guess; p, updates...)
+    return inner_cache
+end
+
 @noinline function _restore_dirty_inner_cache!(sweep_cache::HomotopySweepCache, guess)
     (; prob, alg, args, kwargs, fixλ, budget, cap_active, tol_active) = sweep_cache
     new_inner_cache = _init_sweep_inner_cache(
@@ -874,6 +886,7 @@ function SciMLBase.reinit!(
         old_λ = cache.fixλ.λ
         cache.fixλ.λ = float(first(prob.λspan))
         inner_reinit_started = false
+        inner_updates = _sweep_inner_updates(; kwargs...)
         try
             # Stage candidate starts in private `cache.u0_buf` (which retains the
             # pre-correction concrete start type and never aliases `cache.u` /
@@ -887,6 +900,7 @@ function SciMLBase.reinit!(
                     prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
                     guess, u_buf, new_budget, cache.cap_active, cache.tol_active
                 )
+                _validate_staged_inner_cache!(new_inner_cache, new_guess, p, inner_updates)
                 new_anchor_u0 = new_post === nothing ? cache.anchor_u0 :
                     _anchor_snapshot!(cache.anchor_u0, u0)
                 new_anchor_p = new_post === nothing ? cache.anchor_p :
@@ -914,14 +928,20 @@ function SciMLBase.reinit!(
                 new_anchor_p = new_post === nothing ? cache.anchor_p :
                     _anchor_snapshot!(cache.anchor_p, p)
                 if cache.inner_options_dirty
+                    # Rebuild from the last ACCEPTED options, then apply the candidate
+                    # updates through `reinit!`: building straight from the candidate
+                    # would skip the inner solver's restart validation and let an
+                    # identical retry of a rejected restart succeed. The staged cache
+                    # is only installed once both steps return.
                     new_inner_cache = _init_sweep_inner_cache(
-                        prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
-                        guess, new_budget, cache.cap_active, cache.tol_active
+                        prob, cache.alg, cache.args, cache.kwargs, cache.fixλ,
+                        guess, cache.budget, cache.cap_active, cache.tol_active
                     )
+                    _validate_staged_inner_cache!(new_inner_cache, guess, p, inner_updates)
                     cache.inner_cache = new_inner_cache
                 else
                     inner_reinit_started = true
-                    SciMLBase.reinit!(cache.inner_cache, guess; p, kwargs...)
+                    SciMLBase.reinit!(cache.inner_cache, guess; p, inner_updates...)
                 end
                 cache.guess = guess
                 cache.anchor_u0 = new_anchor_u0

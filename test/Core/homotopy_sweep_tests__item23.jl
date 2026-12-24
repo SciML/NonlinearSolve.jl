@@ -847,6 +847,48 @@ let
         end
     end
 
+    # The inner solver's `reinit!` validation applies to every keyword restart: an identical
+    # retry of a rejected restart is rejected again, and replacing the `postcondition`
+    # (which rebuilds the inner cache) does not bypass it on a clean or a dirty cache.
+    h_retry(u, p, λ) = [only(u)^2 - (p + 8λ)]
+    for tracking_abstol in (nothing, 1.0e-4), replace_post in (false, true)
+        calls = (Ref(0), Ref(0))
+        make_post(n) = (u, u_prev, p, cache) -> (calls[n][] += 1; u)
+        post_a, post_b = make_post(1), make_post(2)
+        alg = HomotopySweep(;
+            inner = StrictReinitNewton(), nsteps = 2, adaptive = false, tracking_abstol,
+        )
+        c = init(
+            HomotopyProblem(h_retry, [1.0], 1.0), alg;
+            postcondition = post_a, maxiters = 60, maxtime = 30.0, verbose = false,
+        )
+        @test SciMLBase.successful_retcode(solve!(c))
+        post_kw = (; postcondition = replace_post ? post_b : post_a)
+        for _ in 1:3
+            @test_throws ArgumentError reinit!(c, [2.0]; p = 4.0, maxiters = 0, post_kw...)
+            @test c.prob.p == 1.0
+            @test c.kwargs.maxiters == c.inner_cache.inner.maxiters == 60
+            @test c.kwargs.postcondition === post_a
+        end
+        calls[1][] = calls[2][] = 0
+        s = solve!(c)
+        @test SciMLBase.successful_retcode(s)
+        @test only(s.u) ≈ 3.0 atol = 1.0e-8
+        @test calls[1][] > 0 && calls[2][] == 0
+
+        # A valid restart after the rejections commits, and later rejections roll back to it.
+        @test_throws ArgumentError reinit!(c, [2.0]; p = 4.0, maxiters = 0, post_kw...)
+        reinit!(c, [2.0]; p = 4.0, maxiters = 50, post_kw...)
+        @test c.kwargs.maxiters == c.inner_cache.inner.maxiters == 50
+        @test_throws ArgumentError reinit!(c, [1.0]; p = 1.0, maxiters = 0)
+        calls[1][] = calls[2][] = 0
+        s = solve!(c)
+        @test SciMLBase.successful_retcode(s)
+        @test only(s.u) ≈ sqrt(12.0) atol = 1.0e-8
+        @test c.inner_cache.inner.maxiters == 50
+        @test (calls[1][] > 0, calls[2][] > 0) == (!replace_post, replace_post)
+    end
+
     # Dirty rebuild via `init` must not double-apply the initial `postcondition`
     # (`cache === nothing`) on either immediate recovery or an intervening valid restart.
     for intervening_restart in (false, true)
