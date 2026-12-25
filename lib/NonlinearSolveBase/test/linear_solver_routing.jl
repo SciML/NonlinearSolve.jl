@@ -156,3 +156,37 @@ end
         end
     end
 end
+
+@testset "NativeJLLinearSolveCache reports singular Diagonal without throwing" begin
+    expected_retcode = @static isdefined(ReturnCode, :Singular) ?
+        ReturnCode.Singular : ReturnCode.Failure
+    for (A, b, u) in (
+            (Diagonal([0.0, 4.0]), [1.0, 2.0], zeros(2)),
+            (Diagonal([2.0, 0.0]), [1.0, 2.0], zeros(2)),
+            (Diagonal(Float32[0.0, 4.0]), Float32[1.0, 2.0], zeros(Float32, 2)),
+            (Diagonal(ComplexF64[0.0, 4.0]), [1.0, 2.0], zeros(ComplexF64, 2)),
+            (Diagonal(SA[0.0, 4.0]), SA[1.0, 2.0], SA[0.0, 0.0]),
+        )
+        lc = NonlinearSolveBase.construct_linear_solver(
+            nothing, nothing, A, b, u, nothing; stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        @test lc isa NonlinearSolveBase.NativeJLLinearSolveCache
+        res_linu = @inferred lc(; A, b, linu = u)
+        @test !res_linu.success
+        @test res_linu.retcode === expected_retcode
+        res_nolinu = @inferred lc(; A, b)
+        @test !res_nolinu.success
+        @test res_nolinu.retcode === expected_retcode
+        @test typeof(res_nolinu.u) == typeof(Diagonal(one.(A.diag)) \ b)
+    end
+    A_ok = Diagonal([2.0, 4.0])
+    b_ok = [1.0, 2.0]
+    u_ok = zeros(2)
+    lc_ok = NonlinearSolveBase.construct_linear_solver(
+        nothing, nothing, A_ok, b_ok, u_ok, nothing; stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+    )
+    res_ok = @inferred lc_ok(; A = A_ok, b = b_ok, linu = u_ok)
+    @test res_ok.success
+    @test res_ok.retcode === ReturnCode.Success
+    @test res_ok.u == [0.5, 0.5]
+end

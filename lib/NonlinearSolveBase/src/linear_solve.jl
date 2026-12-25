@@ -128,6 +128,10 @@ algorithms whose `solve!` has an in-place refactorization path on the given `A` 
 """
 alias_A_for_refactorization(linsolve, A) = false
 
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const NATIVE_SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ?
+    ReturnCode.Singular : ReturnCode.Failure
+
 function (cache::NativeJLLinearSolveCache)(;
         A = nothing, b = nothing, linu = nothing, kwargs...
     )
@@ -139,9 +143,20 @@ function (cache::NativeJLLinearSolveCache)(;
 
     if linu !== nothing && ArrayInterface.can_setindex(linu) &&
             applicable(ldiv!, linu, cache.A, cache.b) && applicable(ldiv!, cache.A, linu)
+        if cache.A isa Diagonal && any(iszero, cache.A.diag)
+            return LinearSolveResult(;
+                u = linu, success = false, retcode = NATIVE_SINGULAR_RETCODE
+            )
+        end
         ldiv!(linu, cache.A, cache.b)
         res = linu
     else
+        if cache.A isa Diagonal && any(iszero, cache.A.diag)
+            return LinearSolveResult(;
+                u = zero(cache.b) ./ oneunit(eltype(cache.A)),
+                success = false, retcode = NATIVE_SINGULAR_RETCODE
+            )
+        end
         res = cache.A \ cache.b
     end
     return LinearSolveResult(; u = res)
