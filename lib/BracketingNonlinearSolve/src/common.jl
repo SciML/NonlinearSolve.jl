@@ -151,15 +151,34 @@ function SciMLBase.__solve(
         left, abstol, promote_type(eltype(left), eltype(right))
     )
 
-    fl = f(left)
-    iszero(fl) && return build_exact_solution(prob, alg, left, fl, exact_left)
-    isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
-    dfl = df === nothing ? nothing : df(left)
+    return _solve_bracketing(
+        prob, alg, f, df, left, right, exact_left, exact_right, abstol, maxiters, verbose
+    )
+end
 
-    fr = f(right)
-    iszero(fr) && return build_exact_solution(prob, alg, right, fr, exact_right)
-    isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
-    dfr = df === nothing ? nothing : df(right)
+@inline function _solve_bracketing(
+        prob, alg, f::F, df::DF, left, right, exact_left, exact_right, abstol, maxiters, verbose
+    ) where {F, DF}
+
+    if _is_single_pass_deriv(df)
+        fl, dfl = _eval_val_and_deriv(df, f, left)
+        iszero(fl) && return build_exact_solution(prob, alg, left, fl, exact_left)
+        isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
+
+        fr, dfr = _eval_val_and_deriv(df, f, right)
+        iszero(fr) && return build_exact_solution(prob, alg, right, fr, exact_right)
+        isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
+    else
+        fl = f(left)
+        iszero(fl) && return build_exact_solution(prob, alg, left, fl, exact_left)
+        isnan(fl) && return build_bracketing_solution(prob, alg, left, fl, left, right, ReturnCode.Failure)
+        dfl = df === nothing ? nothing : _eval_deriv(df, f, left, fl, left, right)
+
+        fr = f(right)
+        iszero(fr) && return build_exact_solution(prob, alg, right, fr, exact_right)
+        isnan(fr) && return build_bracketing_solution(prob, alg, right, fr, left, right, ReturnCode.Failure)
+        dfr = df === nothing ? nothing : _eval_deriv(df, f, right, fr, left, right)
+    end
 
     left, right = promote_bracket(alg, left, right, fl, fr)
 
