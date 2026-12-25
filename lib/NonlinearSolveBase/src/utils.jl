@@ -3,8 +3,7 @@ module Utils
 using ArrayInterface: ArrayInterface
 using ConcreteStructs: @concrete
 using FastClosures: @closure
-using LinearAlgebra: LinearAlgebra, Diagonal, Symmetric, norm, dot, cond, diagind, isdiag,
-    pinv
+using LinearAlgebra: LinearAlgebra, Diagonal, Symmetric, norm, dot, cond, diagind, pinv
 using MaybeInplace: @bb
 using RecursiveArrayTools: AbstractVectorOfArray, ArrayPartition, recursivecopy!
 using SciMLOperators: AbstractSciMLOperator
@@ -286,14 +285,6 @@ function linsolve_identity!!(workspace, A::SMatrix{S1, S2, T, L}) where {S1, S2,
         SciMLBase.LinearProblem(A, SMatrix{S1, S2, Tinv}(LinearAlgebra.I))
     ).u
 end
-# `pinv(A)`, except that the diagonal case (the usual initial Jacobian) broadcasts no closure
-# over a type: the one in LinearAlgebra on Julia 1.14 does, and GPU kernels reject it.
-function native_pinv(A::AbstractMatrix)
-    isdiag(A) || return pinv(A)
-    T = real(eltype(A))
-    tol = eps(float(T)) * size(A, 1) * maximum(abs, A; init = zero(T))
-    return pinv.(A) .* (abs.(A) .> tol)
-end
 function linsolve_identity!!(workspace, A::AbstractMatrix)
     LinearAlgebra.checksquare(A)
     # a `nothing` workspace (the preinverted-init path in NonlinearSolveQuasiNewton)
@@ -302,7 +293,7 @@ function linsolve_identity!!(workspace, A::AbstractMatrix)
     # arrays that cannot use the cached matrix-RHS solve stay on their native `pinv`.
     if workspace === nothing
         workspace, workspace_A = linsolve_workspace(A)
-        workspace === nothing && return native_pinv(workspace_A)
+        workspace === nothing && return pinv(workspace_A)
     end
     # the previous solve may have consumed the RHS buffer, so refill it with I. The
     # lincache call copies A into its internal buffer before overwriting the solution

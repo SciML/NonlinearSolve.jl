@@ -55,6 +55,8 @@ end
     @test Array(X) == Diagonal([0.5, 0.0, 0.0])
     # the inverse of a subnormal number overflows
     @test iszero(Utils.linsolve_identity!!(nothing, jl(fill(1.0e-310, 1, 1))))
+    # like `pinv`, promotes to floating point
+    @test Array(Utils.linsolve_identity!!(nothing, jl(fill(1 // 3, 1, 1)))) isa Matrix{Float64}
 end
 
 @testset "singular input takes the pivoted-QR rescue" begin
