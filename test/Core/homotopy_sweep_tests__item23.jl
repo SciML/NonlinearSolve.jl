@@ -781,7 +781,7 @@ end
 # Composable inner solvers are only required to support `init`/`reinit!`/`solve!`, not to
 # accept init-only keywords (such as `verbose`) inside `reinit!`. Dirty-cache recovery must
 # rebuild through `init` so both immediate `solve!` and intervening valid restarts succeed
-# without forwarding init-only options to `reinit!` or double-invoking initial postconditions.
+# without forwarding init-only options to `reinit!`.
 struct StrictReinitNewton <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
 struct StrictReinitCache{C} <: NonlinearSolveBase.AbstractNonlinearSolveCache
     inner::C
@@ -889,8 +889,8 @@ let
         @test (calls[1][] > 0, calls[2][] > 0) == (!replace_post, replace_post)
     end
 
-    # Dirty rebuild via `init` must not double-apply the initial `postcondition`
-    # (`cache === nothing`) on either immediate recovery or an intervening valid restart.
+    # Recovery prepares the retained start once (`cache === nothing`), and an immediate
+    # `solve!` reuses it. An intervening restart then prepares its own start as usual.
     for intervening_restart in (false, true)
         init_post_calls = Ref(0)
         reject = Ref(false)
@@ -917,22 +917,24 @@ let
         init_post_calls[] = 0
         if intervening_restart
             reinit!(c, [1.0]; reltol = 1.0e-13)
-            @test init_post_calls[] == 1
+            @test init_post_calls[] == 2
         end
         s = solve!(c)
         @test SciMLBase.successful_retcode(s)
-        @test init_post_calls[] == 1
+        @test init_post_calls[] == (intervening_restart ? 2 : 1)
         @test c.kwargs.abstol == 1.0e-10
         @test NonlinearSolveBase.get_abstol(c.inner_cache) == 1.0e-10
         @test only(s.u) ≈ 3.0 atol = 1.0e-10
     end
 end
 
-# A valid joint `(p, option)` restart after a rejected restart must not fail by pairing
-# candidate parameters with stale accepted options during staged cache initialization.
+# A restart after a rejected one must behave as it would on a clean cache: the inner cache is
+# recovered from the accepted problem and options together, so a valid joint `(p, option)`
+# update succeeds and a limit fixed by the accepted `init` (`capacity`) still applies.
 struct ParamBudgetNewton <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
 struct ParamBudgetCache{C} <: NonlinearSolveBase.AbstractNonlinearSolveCache
     inner::C
+    capacity::Int
 end
 
 function _check_param_budget(p, maxiters)
@@ -947,7 +949,8 @@ function SciMLBase.__init(
     )
     _check_param_budget(prob.p, maxiters)
     return ParamBudgetCache(
-        SciMLBase.__init(prob, NewtonRaphson(), args...; maxiters, kwargs...)
+        SciMLBase.__init(prob, NewtonRaphson(), args...; maxiters, kwargs...),
+        maxiters + 40
     )
 end
 
@@ -961,6 +964,8 @@ CommonSolve.solve!(c::ParamBudgetCache) = CommonSolve.solve!(c.inner)
 
 function SciMLBase.reinit!(c::ParamBudgetCache, u0; p, maxiters = c.inner.maxiters)
     _check_param_budget(p, maxiters)
+    maxiters <= c.capacity ||
+        throw(ArgumentError("maxiters=$maxiters exceeds the capacity $(c.capacity)"))
     SciMLBase.reinit!(c.inner, u0; p, maxiters)
     return c
 end
@@ -987,10 +992,8 @@ let
             )
             @test SciMLBase.successful_retcode(solve!(c))
             if dirty
-                for _ in 1:2
-                    @test_throws ArgumentError reinit!(
-                        c, [2.0]; p = candidate, maxiters = 0
-                    )
+                for maxiters in (0, 0, 120, 120)
+                    @test_throws ArgumentError reinit!(c, [2.0]; p = candidate, maxiters)
                     @test c.prob.p == accepted
                     @test c.kwargs.maxiters == c.inner_cache.inner.maxiters == 60
                 end

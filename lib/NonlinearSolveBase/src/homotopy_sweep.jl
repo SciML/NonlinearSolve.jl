@@ -740,50 +740,10 @@ end
 _as_namedtuple(kw::NamedTuple) = kw
 _as_namedtuple(kw) = values(kw)::NamedTuple
 
-function _sweep_inner_kwargs(prob, alg, kwargs, fixλ, budget, cap_active, tol_active)
-    prob_kw = isempty(prob.kwargs) ? (;) : _as_namedtuple(prob.kwargs)
-    overrides = merge(
-        _fixed_postcondition_override(prob, kwargs, fixλ),
-        cap_active ? (; maxiters = budget) : (;),
-        tol_active ? (; abstol = alg.tracking_abstol) : (;),
-    )
-    return merge(prob_kw, _as_namedtuple(kwargs), overrides)
-end
-
-function _init_sweep_inner_cache(
-        prob::SciMLBase.HomotopyProblem{uType, iip},
-        alg::Union{HomotopySweep, KantorovichHomotopy}, args, kwargs,
-        fixλ, guess, budget, cap_active, tol_active,
-        fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
-    ) where {uType, iip}
-    inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
-    inner_kw = _sweep_inner_kwargs(
-        prob, alg, kwargs, fixλ, budget, cap_active, tol_active
-    )
-    return init(inner_prob, alg.inner, args...; inner_kw...)
-end
-
 # Restart updates forwarded to the inner `reinit!`. The inner cache holds the λ-aware
 # `FixedLambdaPostcondition`, so the user's bare `postcondition` is never forwarded: an
 # unchanged callback is already installed and a new one is installed through `init`.
 _sweep_inner_updates(; postcondition = nothing, kwargs...) = kwargs
-
-# Pass the requested updates through a freshly built inner cache's own `reinit!`, so a
-# restart that needs a rebuild is validated exactly like one that reuses the cache.
-function _validate_staged_inner_cache!(inner_cache, guess, p, updates)
-    SciMLBase.reinit!(inner_cache, guess; p, updates...)
-    return inner_cache
-end
-
-@noinline function _restore_dirty_inner_cache!(sweep_cache::HomotopySweepCache, guess)
-    (; prob, alg, args, kwargs, fixλ, budget, cap_active, tol_active) = sweep_cache
-    new_inner_cache = _init_sweep_inner_cache(
-        prob, alg, args, kwargs, fixλ, guess, budget, cap_active, tol_active
-    )
-    sweep_cache.inner_cache = new_inner_cache
-    sweep_cache.inner_options_dirty = false
-    return sweep_cache.inner_cache
-end
 
 function _build_sweep_inner_cache(
         prob::SciMLBase.HomotopyProblem{uType, iip},
@@ -799,10 +759,38 @@ function _build_sweep_inner_cache(
             guess, u0_buf, SciMLBase.unwrap_parameters(prob.p), post, Val(iip)
         )
     end
-    inner_cache = _init_sweep_inner_cache(
-        prob, alg, args, kwargs, fixλ, guess, budget, cap_active, tol_active, fλ
+    inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
+    prob_kw = isempty(prob.kwargs) ? (;) : _as_namedtuple(prob.kwargs)
+    overrides = merge(
+        _fixed_postcondition_override(prob, kwargs, fixλ),
+        cap_active ? (; maxiters = budget) : (;),
+        tol_active ? (; abstol = alg.tracking_abstol) : (;),
     )
+    inner_kw = merge(prob_kw, _as_namedtuple(kwargs), overrides)
+    inner_cache = init(inner_prob, alg.inner, args...; inner_kw...)
     return inner_cache, guess
+end
+
+# An inner `reinit!` that throws may leave the inner cache partially updated. Rebuild it
+# from the installed problem and options, as `init` does, so that the next `solve!` or
+# `reinit!` proceeds exactly as if the failed restart had never happened.
+@noinline function _recover_inner_cache!(cache::HomotopySweepCache)
+    (; prob, kwargs, fixλ) = cache
+    fixλ.λ = float(first(prob.λspan))
+    u_buf = _sweep_warmstart!(cache.u0_buf, prob.u0)
+    inner_cache, guess = _build_sweep_inner_cache(
+        prob, cache.alg, cache.args, kwargs, fixλ, _sweep_warmstart!(copy(cache.guess), u_buf),
+        u_buf, cache.budget, cache.cap_active, cache.tol_active
+    )
+    if get_postcondition(prob, kwargs) !== nothing
+        cache.anchor_u0 = _anchor_snapshot!(cache.anchor_u0, prob.u0)
+        cache.anchor_p = _anchor_snapshot!(cache.anchor_p, prob.p)
+        cache.anchor_guess_ready = true
+    end
+    cache.inner_cache = inner_cache
+    cache.guess = guess
+    cache.inner_options_dirty = false
+    return nothing
 end
 
 function CommonSolve.solve(
@@ -883,6 +871,9 @@ function SciMLBase.reinit!(
         new_budget = first(
             _tracking_budget(cache.alg.tracking_maxiters, prob.kwargs, merged_kwargs)
         )
+        # A new `postcondition` builds a new inner cache below, so only a restart that
+        # reuses the inner cache needs it recovered first.
+        cache.inner_options_dirty && new_post === old_post && _recover_inner_cache!(cache)
         old_λ = cache.fixλ.λ
         cache.fixλ.λ = float(first(prob.λspan))
         inner_reinit_started = false
@@ -900,7 +891,7 @@ function SciMLBase.reinit!(
                     prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
                     guess, u_buf, new_budget, cache.cap_active, cache.tol_active
                 )
-                _validate_staged_inner_cache!(new_inner_cache, new_guess, p, inner_updates)
+                SciMLBase.reinit!(new_inner_cache, new_guess; p, inner_updates...)
                 new_anchor_u0 = new_post === nothing ? cache.anchor_u0 :
                     _anchor_snapshot!(cache.anchor_u0, u0)
                 new_anchor_p = new_post === nothing ? cache.anchor_p :
@@ -910,13 +901,12 @@ function SciMLBase.reinit!(
                 cache.anchor_u0 = new_anchor_u0
                 cache.anchor_p = new_anchor_p
             else
-                guess_dst = cache.inner_options_dirty ? copy(cache.guess) : cache.guess
                 guess = if new_post === nothing
-                    _sweep_warmstart!(guess_dst, u_buf)
+                    _sweep_warmstart!(cache.guess, u_buf)
                 else
                     _check_nonlinear_kwargs(prob, merged_kwargs)
                     _sweep_apply_initial_post!(
-                        guess_dst, u_buf, SciMLBase.unwrap_parameters(p), new_post,
+                        cache.guess, u_buf, SciMLBase.unwrap_parameters(p), new_post,
                         Val(SciMLBase.isinplace(prob))
                     )
                 end
@@ -927,22 +917,8 @@ function SciMLBase.reinit!(
                     _anchor_snapshot!(cache.anchor_u0, u0)
                 new_anchor_p = new_post === nothing ? cache.anchor_p :
                     _anchor_snapshot!(cache.anchor_p, p)
-                if cache.inner_options_dirty
-                    # Rebuild from the consistent candidate `(prob, guess, merged_kwargs)`
-                    # (never mixing candidate parameters with stale accepted options), then
-                    # run the caller's restart updates through the staged cache's `reinit!`
-                    # so restart-only validation still rejects invalid retries and init-only
-                    # options stay out of `reinit!`. Publish only once both steps succeed.
-                    new_inner_cache = _init_sweep_inner_cache(
-                        prob, cache.alg, cache.args, merged_kwargs, cache.fixλ,
-                        guess, new_budget, cache.cap_active, cache.tol_active
-                    )
-                    _validate_staged_inner_cache!(new_inner_cache, guess, p, inner_updates)
-                    cache.inner_cache = new_inner_cache
-                else
-                    inner_reinit_started = true
-                    SciMLBase.reinit!(cache.inner_cache, guess; p, inner_updates...)
-                end
+                inner_reinit_started = true
+                SciMLBase.reinit!(cache.inner_cache, guess; p, inner_updates...)
                 cache.guess = guess
                 cache.anchor_u0 = new_anchor_u0
                 cache.anchor_p = new_anchor_p
@@ -999,6 +975,7 @@ function _homotopy_sweep_solve(
 end
 
 function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
+    sweep_cache.inner_options_dirty && _recover_inner_cache!(sweep_cache)
     (; prob, alg, args, kwargs, fixλ, inner_cache, budget, cap_active, tol_active) =
         sweep_cache
     λ0, λ1 = prob.λspan
@@ -1032,11 +1009,7 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
         )
     end
     if !tol_active
-        if sweep_cache.inner_options_dirty
-            inner_cache = _restore_dirty_inner_cache!(sweep_cache, guess)
-        else
-            SciMLBase.reinit!(inner_cache, guess; prob.p)
-        end
+        SciMLBase.reinit!(inner_cache, guess; prob.p)
     end
 
     # Anchor: solve the system at λ = λspan[1] from u0 BEFORE stepping. For the
@@ -1134,14 +1107,10 @@ function _homotopy_sweep_solve!(sweep_cache::HomotopySweepCache, return_λ::Val)
             _sweep_warmstart!(guess, u)
         end
         fixλ.λ = next_λ
-        if sweep_cache.inner_options_dirty
-            inner_cache = _restore_dirty_inner_cache!(sweep_cache, guess)
-        else
-            # Retaining reinit!: a polyalgorithm inner resumes from the subalgorithm that
-            # won the previous solve (the anchor's full-ladder run discovers the winner)
-            # instead of re-failing the cheaper ladder members on every warm-started step.
-            reinit_retaining!(inner_cache, guess, prob.p)
-        end
+        # Retaining reinit!: a polyalgorithm inner resumes from the subalgorithm that won
+        # the previous solve (the anchor's full-ladder run discovers the winner) instead
+        # of re-failing the cheaper ladder members on every warm-started step.
+        reinit_retaining!(inner_cache, guess, prob.p)
         last_sol, first_Θ, rejected_Θ, has_Θ, contraction_rejected =
             _homotopy_corrector!(inner_cache, alg, λT)
 
