@@ -3,7 +3,6 @@ include("setup_corerootfindtesting.jl")
 
 using ADTypes, LineSearch, LinearAlgebra, Random, LinearSolve
 using LineSearches: LineSearches
-using BenchmarkTools: @ballocated
 using StaticArrays: @SVector
 using SciMLOperators: MatrixOperator
 using Zygote, ForwardDiff, FiniteDiff
@@ -55,7 +54,7 @@ end
             cache = init(
                 NonlinearProblem{false}(quadratic_f, u0, 2.0), solver, abstol = 1.0e-9
             )
-            @test (@ballocated solve!($cache)) < 200
+            @test alloc_solve!(cache) < 200
         end
 
         @testset "[IIP] u0: $(typeof(u0))" for u0 in ([1.0, 1.0],)
@@ -89,7 +88,7 @@ end
                 cache = init(
                     NonlinearProblem{true}(quadratic_f!, u0, 2.0), solver, abstol = 1.0e-9
                 )
-                @test (@ballocated solve!($cache)) ≤ 64
+                @test alloc_solve!(cache) ≤ 64
             end
         end
     end

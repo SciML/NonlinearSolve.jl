@@ -1,7 +1,6 @@
 using NonlinearSolveSpectralMethods
 include("setup_corerootfindtesting.jl")
 
-using BenchmarkTools: @ballocated
 using StaticArrays: @SVector
 
 u0s = ([1.0, 1.0], @SVector[1.0, 1.0], 1.0)
@@ -13,7 +12,7 @@ u0s = ([1.0, 1.0], @SVector[1.0, 1.0], 1.0)
     @test err < 1.0e-9
 
     cache = init(NonlinearProblem{false}(quadratic_f, u0, 2.0), DFSane(), abstol = 1.0e-9)
-    @test (@ballocated solve!($cache)) < 200
+    @test alloc_solve!(cache) < 200
 end
 
 @testset "[IIP] u0: $(typeof(u0))" for u0 in ([1.0, 1.0],)
@@ -23,5 +22,5 @@ end
     @test err < 1.0e-9
 
     cache = init(NonlinearProblem{true}(quadratic_f!, u0, 2.0), DFSane(), abstol = 1.0e-9)
-    @test (@ballocated solve!($cache)) ≤ 64
+    @test alloc_solve!(cache) ≤ 64
 end

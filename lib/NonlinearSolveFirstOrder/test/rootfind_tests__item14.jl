@@ -2,7 +2,6 @@ using NonlinearSolveFirstOrder
 include("setup_corerootfindtesting.jl")
 
 using ADTypes, LinearSolve, LinearAlgebra
-using BenchmarkTools: @ballocated
 using StaticArrays: SVector, @SVector
 using Zygote, ForwardDiff, FiniteDiff
 
@@ -30,7 +29,7 @@ end
             NonlinearProblem{false}(quadratic_f, u0, 2.0),
             LevenbergMarquardt(), abstol = 1.0e-9
         )
-        @test (@ballocated solve!($cache)) < 200
+        @test alloc_solve!(cache) < 200
     end
 
     @testset "[IIP] u0: $(typeof(u0))" for u0 in ([1.0, 1.0],)
@@ -45,6 +44,6 @@ end
             NonlinearProblem{true}(quadratic_f!, u0, 2.0),
             LevenbergMarquardt(), abstol = 1.0e-9
         )
-        @test (@ballocated solve!($cache)) ≤ 64
+        @test alloc_solve!(cache) ≤ 64
     end
 end
