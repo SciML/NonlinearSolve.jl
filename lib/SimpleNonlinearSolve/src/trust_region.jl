@@ -27,7 +27,8 @@ unknowns and the residual, e.g. `u = [real(z); imag(z)]` with residual
     automatic backend selection). Valid choices include jacobian backends from
     `DifferentiationInterface.jl`.
   - `max_trust_radius`: the maximum radius of the trust region. Defaults to
-    `max(norm(f(u0)), maximum(u0) - minimum(u0))`.
+    `max(norm(f(u0)), maximum(u0) - minimum(u0))`. An explicit value also caps
+    alternate-rule radius growth. Automatic alternate-rule updates stay adaptive.
   - `initial_trust_radius`: the initial trust region radius. Defaults to
     `max_trust_radius / 11`.
   - `step_threshold`: the threshold for taking a step. In every iteration, the threshold is
@@ -154,6 +155,7 @@ function SciMLBase.__solve(
     )
 
     # Set default trust region radius if not specified by user.
+    explicit_max_radius = alg.max_trust_radius !== nothing && !iszero(alg.max_trust_radius)
     iszero(Δₘₐₓ) && (Δₘₐₓ = max(L2_NORM(fx), maximum(x) - minimum(x)))
     if iszero(Δ)
         if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
@@ -233,6 +235,9 @@ function SciMLBase.__solve(
                 Δ = t₂ * L2_NORM(δ)
             elseif r > T(0.5)
                 Δ = max(Δ, t₂ * L2_NORM(δ))
+            end
+            if explicit_max_radius
+                Δ = min(Δ, Δₘₐₓ)
             end
         end
     end
