@@ -98,14 +98,17 @@ for algT in (Bisection, Brent, Alefeld, Falsi, ITP, Ridder, ModAB, NewtonBracket
             (t, p) -> ForwardDiff.value(f_orig.jac(t, p)) : nothing
         newf = IntervalNonlinearFunction{false}(f_stripped; jac = jac_stripped)
         newprob = IntervalNonlinearProblem{false}(newf, tspan, prob.p; prob.kwargs...)
-        sol = CommonSolve.solve(newprob, alg, args...; kwargs...)
+        # Without `jac`, avoid injecting a foreign AD tag into a closure that may
+        # capture Dual{T} state by solving the primal bracket with `alg.alg`.
+        sol_alg = (alg isa NewtonBracket && !SciMLBase.has_jac(f_orig)) ? alg.alg : alg
+        sol = CommonSolve.solve(newprob, sol_alg, args...; kwargs...)
 
         # Check if f's closure captures Dual-valued state (mixed case).
         # Both calls use Float64 time inputs, so they pass through ODE interpolants
         # without type conflicts. The Dual return comes from the closure's state.
         f_at_root = f_orig(sol.u, prob.p)
 
-        if f_at_root isa Dual{T, V, P} && alg isa NewtonBracket
+        if f_at_root isa Dual{T, V, P} && alg isa NewtonBracket && SciMLBase.has_jac(f_orig)
             # Mixed case, with ∂f/∂t from `jac`
             partials = -ForwardDiff.partials(f_at_root) / ForwardDiff.value(T, f_orig.jac(sol.u, prob.p))
         elseif f_at_root isa Dual{T, V, P}
