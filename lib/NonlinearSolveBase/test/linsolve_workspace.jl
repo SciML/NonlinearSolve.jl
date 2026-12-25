@@ -46,6 +46,17 @@ end
     @test Utils.linsolve_identity!!(workspace, A) ≈ pinv(A.data)
 end
 
+@testset "diagonal GPU arrays" begin
+    using JLArrays
+    A = Diagonal([2.0, 0.0, 1.0e-20])
+    X = Utils.linsolve_identity!!(nothing, jl(Matrix(A)))
+    @test X isa JLMatrix{Float64}
+    # `pinv` treats entries below its default tolerance as zero
+    @test Array(X) == Diagonal([0.5, 0.0, 0.0])
+    # the inverse of a subnormal number overflows
+    @test iszero(Utils.linsolve_identity!!(nothing, jl(fill(1.0e-310, 1, 1))))
+end
+
 @testset "singular input takes the pivoted-QR rescue" begin
     # The result is the LinearSolve default algorithm's least-squares generalized
     # inverse from its singular-LU → pivoted-QR rescue, NOT the SVD `pinv` (an
