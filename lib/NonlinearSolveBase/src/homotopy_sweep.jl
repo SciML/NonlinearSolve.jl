@@ -817,7 +817,7 @@ function _homotopy_sweep_init(
     u = copy(u0_concrete)
     u_prev = copy(u)
     guess = copy(u)
-    virtual = Utils.safe_similar(u)
+    virtual = u isa Number ? u : Utils.safe_similar(u)
     inner_cache, guess = _build_sweep_inner_cache(
         prob, alg, args, kwargs, fixλ, guess, u0_buf, budget, cap_active, tol_active, fλ
     )
