@@ -128,6 +128,10 @@ algorithms whose `solve!` has an in-place refactorization path on the given `A` 
 """
 alias_A_for_refactorization(linsolve, A) = false
 
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const NATIVE_SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ?
+    ReturnCode.Singular : ReturnCode.Failure
+
 function (cache::NativeJLLinearSolveCache)(;
         A = nothing, b = nothing, linu = nothing, kwargs...
     )
@@ -139,10 +143,36 @@ function (cache::NativeJLLinearSolveCache)(;
 
     if linu !== nothing && ArrayInterface.can_setindex(linu) &&
             applicable(ldiv!, linu, cache.A, cache.b) && applicable(ldiv!, cache.A, linu)
-        ldiv!(linu, cache.A, cache.b)
+        try
+            ldiv!(linu, cache.A, cache.b)
+        catch err
+            if cache.A isa Diagonal && err isa LinearAlgebra.SingularException
+                return LinearSolveResult(;
+                    u = linu, success = false, retcode = NATIVE_SINGULAR_RETCODE
+                )
+            end
+            rethrow()
+        end
         res = linu
     else
-        res = cache.A \ cache.b
+        try
+            res = cache.A \ cache.b
+        catch err
+            if cache.A isa Diagonal && err isa LinearAlgebra.SingularException
+                return LinearSolveResult(;
+                    u = zero(cache.b) ./ oneunit(eltype(cache.A)),
+                    success = false, retcode = NATIVE_SINGULAR_RETCODE
+                )
+            end
+            rethrow()
+        end
+        if cache.A isa Diagonal{<:Any, <:SArray} &&
+                cache.b isa Union{Array, SArray} && any(iszero, diag(cache.A)) &&
+                !all(isfinite, res)
+            return LinearSolveResult(;
+                u = zero.(res), success = false, retcode = NATIVE_SINGULAR_RETCODE
+            )
+        end
     end
     return LinearSolveResult(; u = res)
 end
