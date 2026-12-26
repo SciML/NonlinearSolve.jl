@@ -108,6 +108,30 @@ _accum_nested!(::Nothing, ::Any) = nothing
 _accum_nested!(::Nothing, ::NamedTuple) = nothing
 _accum_nested!(::Nothing, ::Nothing) = nothing
 
+# The solution's `prob.p` is the `p` argument, so what the loss computed from it (an observed
+# variable, for example) left its derivative in `dval.prob.p`. The pullback takes the `prob.p`
+# of a solution for parameter values and does not read it, so its tunable part goes into the
+# shadow of `p` here, and is zeroed so that it counts once. Mirrors DiffEqBase.
+function _accum_solution_p!(p, dval, runtime_activity)
+    p isa Union{Enzyme.Duplicated, MixedDuplicated} || return nothing
+    (hasproperty(dval, :prob) && hasproperty(dval.prob, :p)) || return nothing
+    dp = p isa MixedDuplicated ? p.dval[] : p.dval
+    runtime_activity && dp === p.val && return nothing
+    dp, ds = SciMLBase.unwrap_parameters(dp), SciMLBase.unwrap_parameters(dval.prob.p)
+    if dp isa AbstractArray{<:Number} && ds isa AbstractArray{<:Number}
+        dp .+= ds
+        fill!(ds, false)
+    elseif typeof(dp) === typeof(ds) && SciMLStructures.isscimlstructure(dp)
+        tp, _, aliases = SciMLStructures.canonicalize(SciMLStructures.Tunable(), dp)
+        ts, _, aliases_s = SciMLStructures.canonicalize(SciMLStructures.Tunable(), ds)
+        if aliases && aliases_s
+            tp .+= ts
+            fill!(ts, false)
+        end
+    end
+    return nothing
+end
+
 # `solve_up`'s differentiable inputs (prob/u0/p) are positional; its keyword
 # arguments are solver configuration (abstol/reltol/saveat/sensealg/...). Mark
 # them inactive so the custom rule applies when this `solve_up` is reached under
@@ -186,6 +210,7 @@ function Enzyme.EnzymeRules.reverse(
     dres, clos = tape
     # unwrap the Ref-wrapped MixedDuplicated shadow produced by augmented_primal
     dval = dres isa Base.RefValue ? dres[] : dres
+    _accum_solution_p!(p, dval, Enzyme.EnzymeRules.runtime_activity(config))
     dargs = clos(dval)
     # Mirror the `diff_tunables` choice the inner adjoint will make. When the
     # user passes a concrete sensealg, honor its `diff_tunables` field. When
