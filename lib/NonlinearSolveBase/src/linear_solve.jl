@@ -132,6 +132,25 @@ alias_A_for_refactorization(linsolve, A) = false
 const NATIVE_SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ?
     ReturnCode.Singular : ReturnCode.Failure
 
+const StaticDiagonalInteger = Union{
+    Bool, Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128, BigInt,
+}
+const StaticDiagonalReal = Union{
+    StaticDiagonalInteger, Rational{<:StaticDiagonalInteger}, Float16, Float32, Float64, BigFloat,
+}
+const StaticDiagonalScalar = Union{StaticDiagonalReal, Complex{<:StaticDiagonalReal}}
+
+has_native_static_zero_pivot(A, b) = false
+function has_native_static_zero_pivot(
+        A::Diagonal{<:StaticDiagonalScalar, <:SVector},
+        b::Union{Array{<:StaticDiagonalScalar}, SArray{<:Tuple, <:StaticDiagonalScalar}},
+    )
+    # StaticArrays broadcasts scalar division for SDiagonal, so a zero pivot may not throw.
+    any(iszero, diag(A)) || return false
+    native = parentmodule(\, Tuple{Diagonal{<:Any, <:SVector}, AbstractVector})
+    return nameof(native) === :StaticArrays && parentmodule(\, Tuple{typeof(A), typeof(b)}) === native
+end
+
 function (cache::NativeJLLinearSolveCache)(;
         A = nothing, b = nothing, linu = nothing, kwargs...
     )
@@ -166,9 +185,7 @@ function (cache::NativeJLLinearSolveCache)(;
             end
             rethrow()
         end
-        if cache.A isa Diagonal{<:Any, <:SArray} &&
-                cache.b isa Union{Array, SArray} && any(iszero, diag(cache.A)) &&
-                !all(isfinite, res)
+        if has_native_static_zero_pivot(cache.A, cache.b)
             return LinearSolveResult(;
                 u = zero.(res), success = false, retcode = NATIVE_SINGULAR_RETCODE
             )

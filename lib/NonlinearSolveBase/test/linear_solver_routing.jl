@@ -191,6 +191,23 @@ end
     @test res_ok.u == [0.5, 0.5]
 end
 
+function static_diagonal_solve_allocations(cache)
+    cache()
+    return @allocated cache()
+end
+
+@testset "Nonsingular static diagonal solve is allocation-free" begin
+    A = Diagonal(SA[2.0, 4.0])
+    b = SA[1.0, 2.0]
+    cache = NonlinearSolveBase.construct_linear_solver(
+        nothing, nothing, A, b, zero(b), nothing; stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+    )
+    result = @inferred cache()
+    @test result.success
+    @test result.u === SA[0.5, 0.5]
+    @test static_diagonal_solve_allocations(cache) == 0
+end
+
 @testset "Default GMRES takes a new operator even when factorization reuse is requested" begin
     A = [4.0 1.0; 1.0 3.0]
     b = [1.0, 2.0]
@@ -254,4 +271,43 @@ Base.:\(::Diagonal{Float64, SVector{2, Float64}}, ::Vector{RankRevealingElement}
     result = cache(; A, b)
     @test result.success
     @test result.u == [0.0, 1.0]
+end
+
+struct PresetDiagonalRHS{T} <: Real
+    solution::T
+end
+Base.:\(::Diagonal{Float64, SVector{2, Float64}}, b::Vector{<:PresetDiagonalRHS}) =
+    first(b).solution
+Base.:\(::Diagonal{Float64, SVector{2, Float64}}, b::SVector{2, <:PresetDiagonalRHS}) =
+    first(b).solution
+
+@testset "Static diagonal solves preserve custom return values" begin
+    A = Diagonal(SA[0.0, 2.0])
+    values = RankRevealingElement.((0.0, 1.0))
+    for expected in (collect(values), SVector(values), [Inf, 1.0], SA[NaN, 1.0])
+        entry = PresetDiagonalRHS(expected)
+        @testset "$(typeof(expected)) with $(typeof(b))" for b in ([entry, entry], SA[entry, entry])
+            cache = NonlinearSolveBase.construct_linear_solver(
+                nothing, nothing, A, b, zeros(2), nothing;
+                stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+            )
+            result = cache(; A, b)
+            @test result.success
+            @test result.retcode === ReturnCode.Success
+            @test result.u === expected
+        end
+    end
+end
+
+@testset "Native diagonal solves propagate dimension errors" begin
+    for (A, b) in (
+            (Diagonal([0.0, 2.0]), ones(3, 2)),
+            (Diagonal(SA[0.0, 2.0]), SA[1.0, 2.0, 3.0]),
+        )
+        cache = NonlinearSolveBase.construct_linear_solver(
+            nothing, nothing, A, b, zeros(2), nothing;
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        @test_throws DimensionMismatch cache(; A, b)
+    end
 end
