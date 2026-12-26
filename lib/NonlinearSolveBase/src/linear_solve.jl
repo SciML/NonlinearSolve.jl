@@ -166,8 +166,9 @@ function (cache::NativeJLLinearSolveCache)(;
             end
             rethrow()
         end
-        if cache.A isa Diagonal && cache.A.diag isa SArray &&
-                cache.b isa Union{Array, SArray} && any(iszero, cache.A.diag)
+        if cache.A isa Diagonal{<:Any, <:SArray} &&
+                cache.b isa Union{Array, SArray} && any(iszero, diag(cache.A)) &&
+                !all(isfinite, res)
             return LinearSolveResult(;
                 u = zero.(res), success = false, retcode = NATIVE_SINGULAR_RETCODE
             )
