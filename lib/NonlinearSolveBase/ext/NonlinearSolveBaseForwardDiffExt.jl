@@ -320,8 +320,10 @@ function _dual_zero_runtime(x, seen)
     D === Nothing && return false
     D === _UnorderableDual && return _UnorderableDual()
     D !== Any && return zero(D)
-    x in seen && return false
-    push!(seen, x)
+    if ismutable(x)
+        x in seen && return false
+        push!(seen, x)
+    end
     acc = false
     if x isa AbstractArray
         for i in eachindex(x)
@@ -396,6 +398,13 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
             return Base.ImmutableDict{keytype(T), _strip_type(g, V)}
         end
         return AbstractDict
+    end
+    if T <: Tuple && T isa DataType && isconcretetype(T)
+        return Tuple{map(S -> _strip_type(g, S), T.parameters)...}
+    end
+    if T <: NamedTuple && T isa DataType && isconcretetype(T)
+        names, vals = T.parameters
+        return NamedTuple{names, _strip_type(g, vals)}
     end
     return T
 end
@@ -555,16 +564,15 @@ end
 
 function _map_duals(g::G, x::Base.ImmutableDict, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
-    state !== nothing && haskey(state.memo, x) && return state.memo[x]
+    # `IdDict` hashes immutable values recursively; skip memoizing `ImmutableDict` nodes
+    # while still threading `state` down so mutable children share identity and break cycles.
     st = state === nothing ? _MapState() : state
     K = keytype(x)
     V_in = valtype(x)
     if isempty(x)
         V_out = V_in <: Dual ? (isconcretetype(V_in) ? typeof(g(zero(V_in))) : Any) :
             _strip_type(g, V_in)
-        out = Base.ImmutableDict{K, V_out}()
-        st.memo[x] = out
-        return out
+        return Base.ImmutableDict{K, V_out}()
     end
     entries = Any[]
     changed = false
@@ -573,17 +581,12 @@ function _map_duals(g::G, x::Base.ImmutableDict, state = nothing) where {G}
         push!(entries, (k, nv))
         changed |= nv !== v
     end
-    if !changed
-        st.memo[x] = x
-        return x
-    end
+    changed || return x
     V_out = _strip_type(g, V_in)
     if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
         V_out = mapreduce(e -> typeof(e[2]), promote_type, entries)
     end
-    out = _build_immutable_dict(K, V_out, entries)
-    st.memo[x] = out
-    return out
+    return _build_immutable_dict(K, V_out, entries)
 end
 
 function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
@@ -644,9 +647,10 @@ const FD_PORTIONS = (
 
 function _map_duals(g::G, x, state = nothing) where {G}
     SciMLStructures.isscimlstructure(x) && _has_duals(x) || return x
-    state !== nothing && haskey(state.memo, x) && return state.memo[x]
+    mut = ismutable(x)
+    mut && state !== nothing && haskey(state.memo, x) && return state.memo[x]
     out = _map_portions(g, x, FD_PORTIONS, state)
-    state !== nothing && (state.memo[x] = out)
+    mut && state !== nothing && (state.memo[x] = out)
     return out
 end
 
@@ -661,9 +665,13 @@ end
 # portion is read off `canonicalize`.
 function _map_portion(g::G, x, portion::S, state) where {G, S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(x)}) || return x
-    buf = SciMLStructures.canonicalize(portion, x)[1]
-    _has_duals(buf) || return x
-    return SciMLStructures.replace(portion, x, _map_duals(g, buf, state))
+    buf, repack, _ = SciMLStructures.canonicalize(portion, x)
+    (buf === x || !_has_duals(buf)) && return x
+    mapped = _map_duals(g, buf, state)
+    if hasmethod(SciMLStructures.replace, Tuple{S, typeof(x), typeof(mapped)})
+        return SciMLStructures.replace(portion, x, mapped)
+    end
+    return repack(mapped)
 end
 
 # Remove the outermost Dual level of `x`.
@@ -851,6 +859,11 @@ function _alias_u0(prob, kwargs)
     return alias_u0 === true
 end
 
+_dual_or_nothing(::Nothing, _, _) = nothing
+function _dual_or_nothing(x, partials, proto)
+    return NonlinearSolveBase.nonlinearsolve_dual_solution(x, partials, proto)
+end
+
 function _build_dual_solution(
         prob, alg, sol, p, values_p, d, u = sol.u;
         alias_u0::Bool = false, postcondition = nothing
@@ -858,9 +871,7 @@ function _build_dual_solution(
     partials = sol.retcode != SciMLBase.ReturnCode.InitialFailure && _has_duals(p) ?
         _root_partials(prob, sol, p, values_p, u, postcondition) :
         _zero_partials(u, d)
-    to_dual(x) = NonlinearSolveBase.nonlinearsolve_dual_solution(x, partials, d)
-    to_dual(::Nothing) = nothing
-    dual_u = to_dual(u)
+    dual_u = _dual_or_nothing(u, partials, d)
     if alias_u0 && !(prob isa IntervalNonlinearProblem) &&
             prob.u0 isa AbstractArray && ArrayInterface.can_setindex(prob.u0) &&
             eltype(prob.u0) === eltype(dual_u) && axes(prob.u0) == axes(dual_u)
@@ -870,7 +881,8 @@ function _build_dual_solution(
     # Bracketing endpoints approximate the root, so they share its partials.
     return SciMLBase.build_solution(
         prob, alg, dual_u, sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
-        left = to_dual(sol.left), right = to_dual(sol.right)
+        left = _dual_or_nothing(sol.left, partials, d),
+        right = _dual_or_nothing(sol.right, partials, d)
     )
 end
 
@@ -1000,11 +1012,15 @@ function _lift_portion(template, p, portion::S) where {S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(template)}) || return p
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(p)}) || return p
     tbuf = SciMLStructures.canonicalize(portion, template)[1]
-    pbuf = SciMLStructures.canonicalize(portion, p)[1]
+    pbuf, repack, _ = SciMLStructures.canonicalize(portion, p)
     (tbuf === template && pbuf === p) && return p
     typeof(pbuf) === typeof(tbuf) && return p
     _has_duals(tbuf) || return p
-    return SciMLStructures.replace(portion, p, _lift_to_dual_p(tbuf, pbuf))
+    lifted = _lift_to_dual_p(tbuf, pbuf)
+    if hasmethod(SciMLStructures.replace, Tuple{S, typeof(p), typeof(lifted)})
+        return SciMLStructures.replace(portion, p, lifted)
+    end
+    return repack(lifted)
 end
 
 function InternalAPI.reinit!(
@@ -1115,19 +1131,25 @@ function InternalAPI.forwarddiff_solve(
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     ad_prob, newprob = probs
+    d_post = _dual_zero(ad_prob.p)
+    d_post isa Dual && (d = d_post)
     alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     if newprob === nothing
-        resid = if SciMLBase.isinplace(ad_prob)
-            proto = ad_prob.f.resid_prototype === nothing ? ad_prob.u0 :
-                ad_prob.f.resid_prototype
-            fu = Utils.safe_similar(proto, promote_type(eltype(proto), typeof(d)))
-            ad_prob.f(fu, ad_prob.u0, ad_prob.p)
+        failed_primal = _primal_problem(ad_prob)
+        eval_prob = failed_primal === nothing ? ad_prob : failed_primal
+        resid = if SciMLBase.isinplace(eval_prob)
+            proto = eval_prob.f.resid_prototype === nothing ? eval_prob.u0 :
+                eval_prob.f.resid_prototype
+            fu = Utils.safe_similar(proto, promote_type(eltype(proto), eltype(eval_prob.u0)))
+            eval_prob.f(fu, eval_prob.u0, eval_prob.p)
             fu
         else
-            ad_prob.f(ad_prob.u0, ad_prob.p)
+            eval_prob.f(eval_prob.u0, eval_prob.p)
         end
+        u_out = failed_primal === nothing || _has_duals(ad_prob.u0) ? ad_prob.u0 :
+            _dual_or_nothing(ad_prob.u0, _zero_partials(ad_prob.u0, d), d)
         return SciMLBase.build_solution(
-            ad_prob, alg_in, ad_prob.u0, resid;
+            ad_prob, alg_in, u_out, resid;
             retcode = SciMLBase.ReturnCode.InitialFailure
         )
     end
@@ -1264,8 +1286,15 @@ function _interval_time_derivative(f_orig, p, u, f_at_root, t_lo, t_hi)
     # Zero-width degenerate bracket (`t_lo == t_hi`) or adjacent-float bracket where all
     # in-bracket samples rounded to zero: fall back to a one-sided backward secant step.
     delta = sqrt(eps(U)) * scale
-    t_prev = uu - delta
-    return (eval_f(t_prev) - f0) / (t_prev - uu)
+    t_other = uu - delta
+    f_other = try
+        eval_f(t_other)
+    catch e
+        e isa DomainError || rethrow()
+        t_other = uu + delta
+        eval_f(t_other)
+    end
+    return (f_other - f0) / (t_other - uu)
 end
 
 function _interval_secant_solve(
@@ -1312,21 +1341,24 @@ function _interval_secant_solve(
             _interval_time_derivative(f_orig, prob.p, u, f_at_root, t_lo, t_hi)
         partials = (!iszero(dfdt) && isfinite(dfdt)) ?
             -ForwardDiff.partials(f_at_root) / dfdt : zero(ForwardDiff.partials(f_at_root))
-        proto = f_at_root
+        return SciMLBase.build_solution(
+            prob, alg, _dual_or_nothing(u, partials, f_at_root), sol.resid;
+            sol.retcode, sol.stats, sol.original, sol.trace,
+            left = _dual_or_nothing(sol.left, partials, f_at_root),
+            right = _dual_or_nothing(sol.right, partials, f_at_root)
+        )
     elseif input_d isa Dual && _same_tag(d, input_d)
         partials = zero(ForwardDiff.partials(d))
-        proto = d
-    else
         return SciMLBase.build_solution(
-            prob, alg, u, sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
-            left = sol.left, right = sol.right
+            prob, alg, _dual_or_nothing(u, partials, d), sol.resid;
+            sol.retcode, sol.stats, sol.original, sol.trace,
+            left = _dual_or_nothing(sol.left, partials, d),
+            right = _dual_or_nothing(sol.right, partials, d)
         )
     end
-    to_dual(x) = NonlinearSolveBase.nonlinearsolve_dual_solution(x, partials, proto)
-    to_dual(::Nothing) = nothing
     return SciMLBase.build_solution(
-        prob, alg, to_dual(u), sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
-        left = to_dual(sol.left), right = to_dual(sol.right)
+        prob, alg, u, sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
+        left = sol.left, right = sol.right
     )
 end
 
@@ -1341,7 +1373,7 @@ function InternalAPI.forwarddiff_solve(
     d_f = _dual_zero(_unwrap_f(prob).f.f)
     input_d = _combine_dual(d_p, d_t)
     d = _combine_dual(input_d, d_f)
-    if d isa _UnorderableDual && d_t isa Dual
+    if d isa _UnorderableDual && d_t isa Dual && !(d_p isa Dual)
         return _interval_secant_solve(primal, prob, d_t, t1, t2, d_t, args...; kwargs...)
     end
     d isa Dual || return nothing
@@ -1377,6 +1409,8 @@ function InternalAPI.forwarddiff_init(
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     ad_prob, newprob = probs
+    d_post = _dual_zero(ad_prob.p)
+    d_post isa Dual && (d = d_post)
     alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     alias_u0 = _alias_u0(prob, kwargs)
     postcondition = NonlinearSolveBase.get_postcondition(prob, kwargs)
@@ -1394,7 +1428,7 @@ function InternalAPI.forwarddiff_init(
             Val(false), alias_u0, postcondition
         )
     end
-    native = primal !== init && prob isa NonlinearProblem && p isa Union{NamedTuple, Tuple} &&
+    native = primal !== init && prob isa NonlinearProblem && ad_prob.p isa Union{NamedTuple, Tuple} &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
         _supports_native_dual_stepping(alg_in)

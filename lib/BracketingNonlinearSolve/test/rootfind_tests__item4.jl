@@ -397,3 +397,32 @@ end
     end
     @test d_mul ≈ 1.0 atol = 1.0e-6
 end
+
+
+@testset "Dual tspan zero-alloc inference, unorderable tags, and forward zero-width" begin
+    D_iv = ForwardDiff.Dual{ForwardDiff.Tag{:p3, Float64}, Float64, 1}
+    for alg in (ModAB(), Bisection())
+        prob_iv = IntervalNonlinearProblem{false}(
+            (u, p) -> u^2 - p, (D_iv(0.0, Partials((1.0,))), D_iv(2.0, Partials((1.0,)))), 2.0
+        )
+        sol_iv = @inferred solve(prob_iv, alg)
+        @test SciMLBase.successful_retcode(sol_iv)
+        @test (@allocated solve(prob_iv, alg)) == 0
+    end
+
+    prob_unord = IntervalNonlinearProblem(
+        (t, p) -> t - p,
+        (ForwardDiff.Dual{:t}(0.0, 1.0), ForwardDiff.Dual{:t}(5.0, 1.0)),
+        ForwardDiff.Dual{:p}(2.0, 1.0),
+    )
+    @test_throws ForwardDiff.DualMismatchError solve(prob_unord, Bisection())
+
+    d_zw_fwd = ForwardDiff.derivative(0.5) do p
+        function f(t, _)
+            t < 0.5 && throw(DomainError(t))
+            return t - p
+        end
+        return solve(IntervalNonlinearProblem{false}(f, (0.5, 0.5)), Bisection()).u
+    end
+    @test d_zw_fwd ≈ 1.0 atol = 1.0e-6
+end

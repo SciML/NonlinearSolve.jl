@@ -182,4 +182,12 @@ Aqua.test_deps_compat(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
         (du, u, p) -> (du .= u .^ 3 .+ u .- p.a; nothing), [1.0], (; a = [d_jet], b = [2.0])
     )
     JET.test_opt(solve, Tuple{typeof(prob_nt2), typeof(Broyden())}; target_modules = targetmods)
+    D_iv = ForwardDiff.Dual{ForwardDiff.Tag{:p3, Float64}, Float64, 1}
+    prob_iv_dual_tspan = IntervalNonlinearProblem{false}(
+        (u, p) -> u^2 - p, (D_iv(0.0, ForwardDiff.Partials((1.0,))), D_iv(2.0, ForwardDiff.Partials((1.0,)))), 2.0
+    )
+    JET.test_opt(
+        solve, Tuple{typeof(prob_iv_dual_tspan), typeof(NonlinearSolve.ModAB())};
+        target_modules = targetmods,
+    )
 end

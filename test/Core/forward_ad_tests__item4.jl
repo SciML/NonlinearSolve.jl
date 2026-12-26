@@ -1135,3 +1135,127 @@ end
     sol = @inferred solve(prob_view, NewtonRaphson())
     @test SciMLBase.successful_retcode(sol)
 end
+
+
+struct CanonOnlyImm{T}
+    vals::T
+end
+SciMLStructures.isscimlstructure(::CanonOnlyImm) = true
+function SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::CanonOnlyImm)
+    return (p.vals, v -> CanonOnlyImm(v), false)
+end
+
+struct SelfCanonStruct{T}
+    val::T
+end
+SciMLStructures.isscimlstructure(::SelfCanonStruct) = true
+function SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::SelfCanonStruct)
+    return (p, identity, true)
+end
+
+@testset "SciMLStructures without replace and self-canonicalizing" begin
+    for alg in (NewtonRaphson(), Broyden())
+        d_co = ForwardDiff.derivative(4.0) do x
+            only(
+                solve(
+                    NonlinearProblem(
+                        (u, p) -> [u[1]^2 - p.vals[1]], [1.0], CanonOnlyImm([x])
+                    ), alg,
+                ).u
+            )
+        end
+        @test d_co ≈ 0.25 atol = 1.0e-10
+
+        d_sc = ForwardDiff.derivative(4.0) do x
+            only(
+                solve(
+                    NonlinearProblem(
+                        (u, p) -> [u[1]^2 - p.val], [1.0], SelfCanonStruct(x)
+                    ), alg,
+                ).u
+            )
+        end
+        @test d_sc ≈ 0.25 atol = 1.0e-10
+    end
+
+    d4 = ForwardDiff.Dual{:canon_reinit}(4.0, 1.0)
+    c_co = init(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.vals[1]], [1.0], CanonOnlyImm([d4])),
+        Broyden(),
+    )
+    @test ForwardDiff.partials(only(solve!(c_co).u), 1) ≈ 0.25
+    SciMLBase.reinit!(c_co, [1.0]; p = CanonOnlyImm([9.0]))
+    sol_co = solve!(c_co)
+    @test ForwardDiff.value(only(sol_co.u)) ≈ 3.0
+    @test iszero(ForwardDiff.partials(only(sol_co.u), 1))
+end
+
+@testset "OverrideInitData introducing nested or replaced Dual tag" begin
+    for run in (solve, (prob, alg) -> solve!(init(prob, alg)))
+        d2 = ForwardDiff.derivative(2.0) do a
+            ForwardDiff.derivative(3.0) do b
+                initp = NonlinearProblem((v, p) -> v - p, 1.0, b)
+                data = SciMLBase.OverrideInitData(
+                    initp, nothing, nothing, (vp, isol) -> (; a = vp.p.a, b = isol.u)
+                )
+                fn = NonlinearFunction(
+                    (u, p) -> [u[1] - p.a * p.b]; initialization_data = data
+                )
+                prob = NonlinearProblem(fn, [1.0], (; a))
+                only(run(prob, NewtonRaphson()).u)
+            end
+        end
+        @test d2 ≈ 1.0 atol = 1.0e-10
+
+        d_rep = ForwardDiff.derivative(3.0) do b
+            initp = NonlinearProblem((v, p) -> v - p, 1.0, b)
+            data = SciMLBase.OverrideInitData(
+                initp, nothing, nothing, (vp, isol) -> (; val = isol.u)
+            )
+            fn = NonlinearFunction((u, p) -> [u[1] - 2p.val]; initialization_data = data)
+            prob = NonlinearProblem(
+                fn, [1.0], (; val = ForwardDiff.Dual{:other_tag}(2.0, 1.0))
+            )
+            only(run(prob, NewtonRaphson()).u)
+        end
+        @test d_rep ≈ 2.0 atol = 1.0e-10
+    end
+end
+
+@testset "Deep ImmutableDict chain and Tuple/NamedTuple _strip_type" begin
+    d = ForwardDiff.Dual{:imm_scale}(2.0, 1.0)
+    ch = Base.ImmutableDict{Symbol, Any}(:v, d)
+    for _ in 1:400
+        ch = Base.ImmutableDict{Symbol, Any}(:next, ch)
+    end
+    stripped = NonlinearSolveBase.nodual_value(ch)
+    @test typeof(stripped) === Base.ImmutableDict{Symbol, Any}
+    cur = stripped
+    for _ in 1:400
+        cur = cur[:next]
+    end
+    @test cur[:v] === 2.0
+
+    # Cyclic Dict with Tuple{D} in Union value type
+    D = typeof(d)
+    dc = Dict{Symbol, Union{Tuple{D}, AbstractDict}}()
+    dc[:t] = (d,)
+    dc[:self] = dc
+    sd = NonlinearSolveBase.nodual_value(dc)
+    @test sd[:t] === (2.0,)
+    @test sd[:self] === sd
+
+    # Empty NamedTuple{(:x,), Tuple{D}}[] does not break Broyden partials
+    d_rb = ForwardDiff.Dual{:nt_empty}(1.0, 1.0)
+    function rosenbrock_nte!(du, u, p)
+        du[1] = p.tunable[1] - u[1]
+        du[2] = 10.0 * (u[2] - u[1]^2)
+        return nothing
+    end
+    p_nte = (; tunable = [d_rb], extra = NamedTuple{(:x,), Tuple{typeof(d_rb)}}[])
+    sol_nte = solve(
+        NonlinearProblem(rosenbrock_nte!, [-1.2, 1.0], p_nte), Broyden();
+        abstol = 1.0e-12, reltol = 1.0e-12,
+    )
+    @test ForwardDiff.partials.(sol_nte.u, 1) ≈ [1.0, 2.0] atol = 1.0e-10
+end
