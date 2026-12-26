@@ -49,15 +49,43 @@ function _dealias_traced!(x, scalar, visited)
     names = fieldnames(T)
     isempty(names) && return x
     if ismutable(x)
-        haskey(visited, x) && return x
-        visited[x] = x
+        haskey(visited, x) && return visited[x]::T
+        if x isa Base.RefValue
+            result = Ref{eltype(T)}()
+            visited[x] = result
+            isassigned(x) && (result[] = _dealias_traced!(x[], scalar, visited))
+            return result
+        end
+        has_const = any(name -> isconst(T, name), names)
+        if !has_const
+            visited[x] = x
+            for name in names
+                isdefined(x, name) || continue
+                field = getfield(x, name)
+                value = _dealias_traced!(field, scalar, visited)
+                value !== field && setfield!(x, name, value)
+            end
+            return x
+        end
+        const_changed = false
+        init_vals = map(names) do name
+            if isdefined(x, name) && isconst(T, name)
+                field = getfield(x, name)
+                value = _dealias_traced!(field, scalar, visited)
+                value !== field && (const_changed = true)
+                return value
+            end
+            return isdefined(x, name) ? getfield(x, name) : nothing
+        end
+        result = const_changed ? ConstructionBase.setproperties(x, NamedTuple{names}(init_vals)) : x
+        visited[x] = result
         for name in names
             (isdefined(x, name) && !isconst(T, name)) || continue
             field = getfield(x, name)
             value = _dealias_traced!(field, scalar, visited)
-            value !== field && setfield!(x, name, value)
+            value !== getfield(result, name) && setfield!(result, name, value)
         end
-        return x
+        return result
     end
     fields = map(name -> getfield(x, name), names)
     values = map(field -> _dealias_traced!(field, scalar, visited), fields)
