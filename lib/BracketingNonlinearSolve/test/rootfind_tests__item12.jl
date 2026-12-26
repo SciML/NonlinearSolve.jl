@@ -9,3 +9,12 @@ f(u, p) = u - 1
     end
     @test solve(IntervalNonlinearProblem(f, (0.0, 4.0)), alg).u ≈ 1.0
 end
+
+fn_jac = IntervalNonlinearFunction(f; jac = (u, p) -> one(u))
+@testset for alg in (NewtonBisection(), NewtonBracket(ModAB()))
+    for prob in (NonlinearProblem(f, 1.0), NonlinearProblem(f, 0.0, 4.0))
+        @test_throws ArgumentError solve(prob, alg)
+        @test_throws ArgumentError solve!(init(prob, alg))
+    end
+    @test solve(IntervalNonlinearProblem(fn_jac, (0.0, 4.0)), alg).u ≈ 1.0
+end

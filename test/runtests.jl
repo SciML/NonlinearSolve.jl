@@ -96,6 +96,7 @@ else
             @time @safetestset "HomotopySweep regrows the step after bisecting a hard region" include("Core/homotopy_sweep_tests__item21.jl")
             @time @safetestset "Continuation drivers return concretely-typed solutions (no Any-typed original)" include("Core/homotopy_sweep_tests__item22.jl")
             @time @safetestset "HomotopySweep init/reinit!/solve! cache reuse" include("Core/homotopy_sweep_tests__item23.jl")
+            @time @safetestset "HomotopySweep and ArcLengthContinuation accept scalar (Number) states" include("Core/homotopy_sweep_tests__item24.jl")
             @time @safetestset "Kantorovich homotopy controller" include("Core/kantorovich_homotopy_tests__item1.jl")
             @time @safetestset "ArcLengthContinuation construction + defaults" include("Core/arclength_tests__item1.jl")
             @time @safetestset "ArcLengthContinuation happy path (fold-free, matches sweep)" include("Core/arclength_tests__item2.jl")
@@ -122,6 +123,8 @@ else
         groups = Dict(
             "PolyAlgorithms" => function ()
                 @time @safetestset "Bounded default polyalgorithm" include("PolyAlgorithms/bounded_defaults_tests.jl")
+                @time @safetestset "Initialization algorithm choice" include("PolyAlgorithms/initialization_nlsolve_tests.jl")
+                @time @safetestset "Initialization algorithm by problem size" include("PolyAlgorithms/initialization_alg_tests.jl")
                 @time @safetestset "SobolMultistart bounded recovery" include("PolyAlgorithms/sobol_multistart_tests.jl")
                 @time @safetestset "Basic PolyAlgorithms" include("PolyAlgorithms/core_tests__item2.jl")
                 @time @safetestset "PolyAlgorithms Autodiff" include("PolyAlgorithms/core_tests__item4.jl")

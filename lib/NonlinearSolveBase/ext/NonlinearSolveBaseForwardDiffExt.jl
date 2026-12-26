@@ -10,7 +10,7 @@ using FunctionWrappers: FunctionWrappers
 import FunctionWrappersWrappers
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, IntervalNonlinearFunction,
     IntervalNonlinearProblem, NonlinearProblem, NonlinearLeastSquaresProblem,
-    ImmutableNonlinearProblem, remake
+    ImmutableNonlinearProblem, remake, extract_alg, has_kwargs
 using SciMLStructures: SciMLStructures
 using Setfield: @set
 
@@ -212,16 +212,47 @@ Utils.value(x::AbstractArray{<:Dual}) = Utils.value.(x)
 # Dual `p` yields the directional derivatives `∂f/∂p * ṗ` directly, so the only operation
 # needed on `p` is a leafwise map that keeps its structure, which inference can follow.
 
+struct _UnorderableDual end
+
+struct _StrippedIntervalF{T, F, P}
+    f::F
+    p::P
+end
+_StrippedIntervalF{T}(f::F, p::P) where {T, F, P} = _StrippedIntervalF{T, F, P}(f, p)
+
+_strip_tag_type(::Val{T}, x::Dual{T}) where {T} = ForwardDiff.value(x)
+function _strip_tag_type(v::Val{T}, x::Dual{S}) where {T, S}
+    return Dual{S}(
+        _strip_tag_type(v, ForwardDiff.value(x)),
+        ForwardDiff.Partials(map(p -> _strip_tag_type(v, p), Tuple(ForwardDiff.partials(x))))
+    )
+end
+_strip_tag_type(::Val{T}, x) where {T} = x
+
+(s::_StrippedIntervalF{T})(t, _) where {T} = _strip_tag_type(Val(T), s.f(t, s.p))
+
+function _safe_promote_dual(::Type{D1}, ::Type{D2}) where {D1 <: Dual, D2 <: Dual}
+    D1 === D2 && return D1
+    try
+        return promote_type(D1, D2)
+    catch
+        return _UnorderableDual
+    end
+end
+
 # Whether values of type `T` carry ForwardDiff Duals:
 #   - `Nothing` if statically Dual-free
+#   - `_UnorderableDual` if statically containing mutually unorderable Dual tags
 #   - a concrete `Dual` subtype if every instance carries that promoted Dual type
 #   - `Any` if untyped storage or a union hides the answer
 function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
     # `Union{}`, the `eltype` of some empty arrays, is a subtype of `Dual`.
     T === Union{} && return Nothing
     T <: Dual && return isconcretetype(T) ? T : Any
-    T <: Union{Type, Module, ForwardDiff.AbstractConfig, ForwardDiff.DiffResults.DiffResult} &&
-        return Nothing
+    T <: Union{
+        Type, Module, _StrippedIntervalF, ForwardDiff.AbstractConfig,
+        ForwardDiff.DiffResults.DiffResult,
+    } && return Nothing
     if T isa Union
         return _dual_type(T.a, memo) === Nothing && _dual_type(T.b, memo) === Nothing ?
             Nothing : Any
@@ -244,7 +275,15 @@ function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
             memo[T] = Any
             return Any
         end
-        acc = acc === Nothing ? D : promote_type(acc, D)
+        if D === _UnorderableDual
+            memo[T] = _UnorderableDual
+            return _UnorderableDual
+        end
+        acc = acc === Nothing ? D : _safe_promote_dual(acc, D)
+        if acc === _UnorderableDual
+            memo[T] = _UnorderableDual
+            return _UnorderableDual
+        end
     end
     memo[T] = acc
     return acc
@@ -254,13 +293,24 @@ end
 # method table and avoids traversing concrete Dual-free containers such as `Dict{Symbol, Float64}`.
 @generated _static_dual_type(x) = QuoteNode(_dual_type(x))
 
-_combine_dual(a::Dual, b::Dual) = a + b
+_combine_dual(::_UnorderableDual, ::_UnorderableDual) = _UnorderableDual()
+_combine_dual(::_UnorderableDual, ::Dual) = _UnorderableDual()
+_combine_dual(::Dual, ::_UnorderableDual) = _UnorderableDual()
+_combine_dual(::_UnorderableDual, _) = _UnorderableDual()
+_combine_dual(_, ::_UnorderableDual) = _UnorderableDual()
+function _combine_dual(a::Dual, b::Dual)
+    typeof(a) === typeof(b) && return a + b
+    D = _safe_promote_dual(typeof(a), typeof(b))
+    D === _UnorderableDual && return _UnorderableDual()
+    return convert(D, a) + convert(D, b)
+end
 _combine_dual(a::Dual, _) = a
 _combine_dual(_, b) = b
 
 @inline function _dual_zero(x)
     D = _static_dual_type(x)
     D === Nothing && return false
+    D === _UnorderableDual && return _UnorderableDual()
     D !== Any && return zero(D)
     return _dual_zero_runtime(x, Base.IdSet{Any}())
 end
@@ -268,6 +318,7 @@ end
 function _dual_zero_runtime(x, seen)
     D = _static_dual_type(x)
     D === Nothing && return false
+    D === _UnorderableDual && return _UnorderableDual()
     D !== Any && return zero(D)
     x in seen && return false
     push!(seen, x)
@@ -276,21 +327,65 @@ function _dual_zero_runtime(x, seen)
         for i in eachindex(x)
             isassigned(x, i) || continue
             acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen))
+            acc isa _UnorderableDual && return acc
         end
     elseif x isa AbstractDict
         for v in values(x)
             acc = _combine_dual(acc, _dual_zero_runtime(v, seen))
+            acc isa _UnorderableDual && return acc
         end
     else
         for i in 1:fieldcount(typeof(x))
             isdefined(x, i) || continue
             acc = _combine_dual(acc, _dual_zero_runtime(getfield(x, i), seen))
+            acc isa _UnorderableDual && return acc
         end
     end
     return acc
 end
 
-_has_duals(x) = _dual_zero(x) isa Dual
+function _has_duals(x)
+    d = _dual_zero(x)
+    return d isa Dual || d isa _UnorderableDual
+end
+
+function _reaches(cur, target, seen)
+    cur === target && return true
+    _static_dual_type(cur) === Nothing && return false
+    cur in seen && return false
+    push!(seen, cur)
+    if cur isa AbstractArray
+        for i in eachindex(cur)
+            isassigned(cur, i) || continue
+            _reaches(cur[i], target, seen) && return true
+        end
+    elseif cur isa AbstractDict
+        for v in values(cur)
+            _reaches(v, target, seen) && return true
+        end
+    else
+        for i in 1:fieldcount(typeof(cur))
+            isdefined(cur, i) || continue
+            _reaches(getfield(cur, i), target, seen) && return true
+        end
+    end
+    return false
+end
+
+function _is_in_cycle(x)
+    seen = Base.IdSet{Any}()
+    if x isa AbstractArray
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            _reaches(x[i], x, seen) && return true
+        end
+    elseif x isa AbstractDict
+        for v in values(x)
+            _reaches(v, x, seen) && return true
+        end
+    end
+    return false
+end
 
 # Leaf maps. Converting to the promoted Dual type `D` first keeps differently tagged
 # leaves apart.
@@ -305,6 +400,14 @@ end
 
 _map_duals(g::G, x::Dual, memo = nothing) where {G} = g(x)
 _map_duals(::G, x::Number, memo = nothing) where {G} = x
+function _map_duals(g::G, x::Array{D, N}, memo = nothing) where {G, D <: Dual, N}
+    memo === nothing && return map(g, x)
+    isconcretetype(D) || return get!(() -> map(g, x), memo, x)
+    R = typeof(g(zero(D)))
+    return get!(memo, x) do
+        map(g, x)
+    end::Array{R, N}
+end
 function _map_duals(g::G, x::AbstractArray{<:Dual}, memo = nothing) where {G}
     memo === nothing && return map(g, x)
     return get!(memo, x) do
@@ -334,6 +437,15 @@ function _map_duals(g::G, x::AbstractArray, memo = nothing) where {G}
         end
         return out
     end
+    if _static_dual_type(x) === Any && _is_in_cycle(x)
+        out = similar(x, Any)
+        m[x] = out
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            out[i] = _map_duals(g, x[i], m)
+        end
+        return out
+    end
     out = map(v -> _map_duals(g, v, m), x)
     if _static_dual_type(x) === Any && all(i -> out[i] === x[i], eachindex(x))
         m[x] = x
@@ -345,8 +457,30 @@ end
 
 function _map_duals(g::G, x::Union{Tuple, NamedTuple}, memo = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
-    m = (memo === nothing && _static_dual_type(x) === Any) ? Base.IdDict{Any, Any}() : memo
+    need_memo = memo === nothing &&
+        (_static_dual_type(x) === Any || (!isbitstype(typeof(x)) && nfields(x) > 1))
+    m = need_memo ? Base.IdDict{Any, Any}() : memo
     return map(v -> _map_duals(g, v, m), x)
+end
+
+function _map_duals(g::G, x::Base.ImmutableDict, memo = nothing) where {G}
+    _static_dual_type(x) === Nothing && return x
+    memo !== nothing && haskey(memo, x) && return memo[x]
+    if !_has_duals(x)
+        memo === nothing || (memo[x] = x)
+        return x
+    end
+    m = memo === nothing ? Base.IdDict{Any, Any}() : memo
+    entries = [(k, _map_duals(g, v, m)) for (k, v) in x]
+    isempty(entries) && return x
+    K = keytype(x)
+    V = mapreduce(e -> typeof(e[2]), promote_type, entries)
+    out = Base.ImmutableDict{K, V}()
+    for (k, v) in Iterators.reverse(entries)
+        out = Base.ImmutableDict{K, V}(out, k, v)
+    end
+    m[x] = out
+    return out
 end
 
 function _map_duals(g::G, x::AbstractDict, memo = nothing) where {G}
@@ -359,6 +493,14 @@ function _map_duals(g::G, x::AbstractDict, memo = nothing) where {G}
     m = memo === nothing ? Base.IdDict{Any, Any}() : memo
     if Real <: valtype(x)
         out = empty(x)
+        m[x] = out
+        for (k, v) in x
+            out[k] = _map_duals(g, v, m)
+        end
+        return out
+    end
+    if _static_dual_type(x) === Any && _is_in_cycle(x)
+        out = empty(x, keytype(x), Any)
         m[x] = out
         for (k, v) in x
             out[k] = _map_duals(g, v, m)
@@ -431,9 +573,26 @@ end
 
 # `prob` without its outermost Dual level, or `nothing` if that level cannot be removed.
 function _primal_problem(prob::IntervalNonlinearProblem)
-    tspan, p = _strip_duals(prob.tspan), _strip_duals(prob.p)
-    _is_stripped(prob.tspan, tspan) && _is_stripped(prob.p, p) || return nothing
+    endpoints = _interval_endpoints(prob.tspan)
+    endpoints === nothing && return nothing
+    tspan, p = _strip_duals(endpoints), _strip_duals(prob.p)
+    _is_stripped(endpoints, tspan) && _is_stripped(prob.p, p) || return nothing
     return IntervalNonlinearProblem(prob.f, tspan, p; prob.kwargs...)
+end
+
+_set_p(prob, p) = @set prob.p = p
+function _set_p(prob::ImmutableNonlinearProblem, p)
+    return ImmutableNonlinearProblem{SciMLBase.isinplace(prob)}(
+        prob.f, prob.u0, p, prob.problem_type; prob.kwargs...
+    )
+end
+
+function _replace_u0_p(prob, u0, p)
+    if p isa AbstractDict
+        newprob = u0 === prob.u0 ? prob : remake(prob; u0)
+        return _set_p(newprob, p)
+    end
+    return remake(prob; u0, p)
 end
 
 function _primal_problem(prob)
@@ -441,11 +600,51 @@ function _primal_problem(prob)
     _is_stripped(prob.u0, u0) && _is_stripped(prob.p, p) || return nothing
     # The wrapper signatures in `prob.f.f` may be keyed off a Dual `u0` and would miss the
     # primal calls. The inner solve wraps the raw function again.
-    return _unwrap_f(remake(prob; u0, p))
+    return _unwrap_f(_replace_u0_p(prob, u0, p))
+end
+
+@inline _has_tag_duals(::Dual{T}, ::Dual{T}) where {T} = true
+@inline _has_tag_duals(::Dual{T}, u0::AbstractArray{<:Dual{T}}) where {T} = true
+@inline function _has_tag_duals(::Dual{T}, u0::AbstractArray) where {T}
+    _static_dual_type(u0) === Nothing && return false
+    return any(x -> x isa Dual{T}, u0)
+end
+@inline _has_tag_duals(::Dual, _) = false
+
+_partial_for_tag(::Dual{T}, x::Dual{T}, j::Int) where {T} = ForwardDiff.partials(x, j)
+_partial_for_tag(::Dual{T, V}, x, j::Int) where {T, V} = zero(V)
+
+function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N}
+    _has_tag_duals(d, u0) || return z
+    U0ₚ = hcat(ntuple(j -> vec(map(x -> _partial_for_tag(d, x, j), u0)), Val(N))...)
+    nU0 = norm(U0ₚ)
+    iszero(nU0) && return z
+    Jᵤ_U0 = Jᵤ * U0ₚ
+    corr = iszero(Jᵤ_U0) ? U0ₚ :
+        U0ₚ - NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jᵤ_U0)
+    if norm(corr) > sqrt(eps(float(real(eltype(corr))))) * nU0
+        return z - corr
+    end
+    return z
+end
+
+function _apply_postcondition_dual(post, prob, u, u_partials, dual, dual_p)
+    skip_initial = post isa NonlinearSolveBase.PostconditionSpecifier{
+        NonlinearSolveBase.PostconditionSpace.Transformed,
+    } && hasproperty(prob, :lb) && (prob.lb !== nothing || prob.ub !== nothing)
+    skip_initial && return nothing
+    u_dual = NonlinearSolveBase.nonlinearsolve_dual_solution(u, u_partials, dual)
+    if SciMLBase.isinplace(prob)
+        u_out = copy(u_dual)
+        post(u_out, u_dual, dual_p, nothing)
+        return u_out
+    else
+        return post(u_dual, u_dual, dual_p, nothing)
+    end
 end
 
 # Partials of the root `sol.u` with respect to the Duals in `p`, whose primal is `values_p`.
-function _root_partials(prob, sol, p, values_p, u = sol.u)
+function _root_partials(prob, sol, p, values_p, u = sol.u, postcondition = nothing)
     # ForwardDiff tags created here do not match the wrapper signatures.
     ad_prob = _unwrap_f(prob)
     fn = ad_prob isa NonlinearLeastSquaresProblem ?
@@ -453,9 +652,10 @@ function _root_partials(prob, sol, p, values_p, u = sol.u)
     # A fresh tag orders after any tag that `fn` nests inside.
     d = _dual_zero(p)
     tag = ForwardDiff.Tag(fn, typeof(ForwardDiff.value(d)))
-    dual_p = _map_duals(RetagDual{typeof(tag), typeof(d)}(), p)
+    retag = RetagDual{typeof(tag), typeof(d)}()
+    dual = retag(d)
+    dual_p = _map_duals(retag, p)
     resid = if SciMLBase.isinplace(ad_prob)
-        dual = RetagDual{typeof(tag), typeof(d)}()(d)
         du = Utils.safe_similar(u, promote_type(eltype(u), typeof(dual)))
         fn(du, u, dual_p)
         du
@@ -463,19 +663,51 @@ function _root_partials(prob, sol, p, values_p, u = sol.u)
         fn(u, dual_p)
     end
     Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(ad_prob, fn, u, values_p)
-    return _implicit_partials(Jᵤ, resid, u, ForwardDiff.partials(d))
+    u0 = ad_prob isa IntervalNonlinearProblem ? nothing : ad_prob.u0
+    return _implicit_partials(Jᵤ, resid, u, d, u0, dual, dual_p, ad_prob, postcondition)
 end
 
-function _implicit_partials(Jᵤ, resid, ::Number, ::ForwardDiff.Partials{N}) where {N}
+function _implicit_partials(
+        Jᵤ, resid, u::Number, d::Dual{T, V, N}, u0, dual, dual_p, prob, postcondition
+    ) where {T, V, N}
+    if iszero(Jᵤ)
+        if postcondition !== nothing
+            u0_partials = _has_tag_duals(d, u0) ?
+                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0, j), Val(N))) :
+                zero(ForwardDiff.partials(d))
+            u_post = _apply_postcondition_dual(postcondition, prob, u, u0_partials, dual, dual_p)
+            if u_post !== nothing && _has_tag_duals(dual, u_post)
+                return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual, u_post, j), Val(N)))
+            end
+        end
+        if _has_tag_duals(d, u0)
+            return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0, j), Val(N)))
+        end
+    end
     return ForwardDiff.Partials(ntuple(j -> -(Jᵤ \ ForwardDiff.partials(resid, j)), Val(N)))
 end
 
-function _implicit_partials(Jᵤ, resid, u, ::ForwardDiff.Partials{N}) where {N}
-    Jₚ = hcat(ntuple(j -> vec(map(r -> ForwardDiff.partials(r, j), resid)), Val(N))...)
-    z = NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jₚ)
+function _partials_from_matrix(z, ::Val{N}) where {N}
     col(j) = ArrayInterface.can_setindex(z) ? view(z, :, j) : z[:, j]
-    columns = ntuple(col, Val(N))
-    return map((zs...) -> -ForwardDiff.Partials(zs), columns...)
+    return map((zs...) -> -ForwardDiff.Partials(zs), ntuple(col, Val(N))...)
+end
+
+function _implicit_partials(
+        Jᵤ, resid, u, d::Dual{T, V, N}, u0, dual, dual_p, prob, postcondition
+    ) where {T, V, N}
+    Jₚ = hcat(ntuple(j -> vec(map(r -> ForwardDiff.partials(r, j), resid)), Val(N))...)
+    z0 = NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jₚ)
+    z = _apply_u0_kernel_partials(Jᵤ, z0, d, u0)
+    if postcondition !== nothing
+        u_partials = _partials_from_matrix(z, Val(N))
+        u_post = _apply_postcondition_dual(postcondition, prob, u, u_partials, dual, dual_p)
+        if u_post !== nothing
+            return _partials_from_matrix(
+                _apply_u0_kernel_partials(Jᵤ, z0, dual, u_post), Val(N)
+            )
+        end
+    end
+    return _partials_from_matrix(z, Val(N))
 end
 
 _zero_partials(::Number, d) = zero(ForwardDiff.partials(d))
@@ -490,14 +722,37 @@ function _run_primal(primal::F, full::G, prob, args...; sensealg = nothing, kwar
     return primal(prob, args...; kwargs...)
 end
 
-function _build_dual_solution(prob, alg, sol, p, values_p, d, u = sol.u)
-    partials = _has_duals(p) ? _root_partials(prob, sol, p, values_p, u) :
+function _alias_u0(prob, kwargs)
+    alias = get(kwargs, :alias, has_kwargs(prob) ? get(prob.kwargs, :alias, nothing) : nothing)
+    if alias isa SciMLBase.NonlinearAliasSpecifier
+        return alias.alias_u0 === true
+    elseif alias isa Bool
+        return alias
+    end
+    alias_u0 = get(
+        kwargs, :alias_u0, has_kwargs(prob) ? get(prob.kwargs, :alias_u0, false) : false
+    )
+    return alias_u0 === true
+end
+
+function _build_dual_solution(
+        prob, alg, sol, p, values_p, d, u = sol.u;
+        alias_u0::Bool = false, postcondition = nothing
+    )
+    partials = _has_duals(p) ? _root_partials(prob, sol, p, values_p, u, postcondition) :
         _zero_partials(u, d)
     to_dual(x) = NonlinearSolveBase.nonlinearsolve_dual_solution(x, partials, d)
     to_dual(::Nothing) = nothing
+    dual_u = to_dual(u)
+    if alias_u0 && !(prob isa IntervalNonlinearProblem) &&
+            prob.u0 isa AbstractArray && ArrayInterface.can_setindex(prob.u0) &&
+            eltype(prob.u0) === eltype(dual_u) && axes(prob.u0) == axes(dual_u)
+        copyto!(prob.u0, dual_u)
+        dual_u = prob.u0
+    end
     # Bracketing endpoints approximate the root, so they share its partials.
     return SciMLBase.build_solution(
-        prob, alg, to_dual(u), sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
+        prob, alg, dual_u, sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
         left = to_dual(sol.left), right = to_dual(sol.right)
     )
 end
@@ -578,7 +833,7 @@ end
 
 function InternalAPI.reinit!(
         cache::NonlinearSolveForwardDiffCache, args...;
-        p = cache.p, u0 = NonlinearSolveBase.get_u(cache.cache), kwargs...
+        p = cache.p, u0 = nothing, kwargs...
     )
     values_p = _strip_duals(p)
     _is_stripped(p, values_p) || throw(
@@ -586,14 +841,29 @@ function InternalAPI.reinit!(
     )
     # A Dual-free `p` converts to the Dual container type with zero partials.
     dual_p = convert(typeof(cache.p), p)
+    u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
     if cache.native isa Val{true}
-        state = convert(typeof(NonlinearSolveBase.get_u(cache.cache)), u0)
+        state = convert(typeof(NonlinearSolveBase.get_u(cache.cache)), u0_state)
         InternalAPI.reinit!(cache.cache; p = dual_p, u0 = state, kwargs...)
     else
-        InternalAPI.reinit!(cache.cache; p = values_p, u0 = _strip_duals(u0), kwargs...)
+        InternalAPI.reinit!(cache.cache; p = values_p, u0 = _strip_duals(u0_state), kwargs...)
     end
     cache.p = dual_p
     cache.values_p = values_p
+    if !(cache.prob isa IntervalNonlinearProblem)
+        prob_p = typeof(cache.prob.p) === typeof(dual_p) ? dual_p :
+            (typeof(cache.prob.p) === typeof(values_p) ? values_p : cache.prob.p)
+        prob_u0 = if u0 === nothing
+            cache.prob.u0
+        elseif _has_duals(cache.prob.u0) ||
+                (cache.prob.u0 isa AbstractArray && eltype(cache.prob.u0) <: Dual) ||
+                cache.prob.u0 isa Dual
+            convert(typeof(cache.prob.u0), u0)
+        else
+            convert(typeof(cache.prob.u0), _strip_duals(u0))
+        end
+        cache.prob = _replace_u0_p(cache.prob, prob_u0, prob_p)
+    end
     return cache
 end
 
@@ -612,7 +882,10 @@ end
 function CommonSolve.solve!(cache::NonlinearSolveForwardDiffCache)
     sol = solve!(cache.cache)
     u = cache.native isa Val{true} ? _strip_duals(sol.u) : sol.u
-    return _build_dual_solution(cache.prob, cache.alg, sol, cache.p, cache.values_p, cache.dual, u)
+    return _build_dual_solution(
+        cache.prob, cache.alg, sol, cache.p, cache.values_p, cache.dual, u;
+        alias_u0 = cache.alias_u0, postcondition = cache.postcondition
+    )
 end
 
 # Interception hooks called with the problem as the user passed it, along with any `u0`/`p`
@@ -628,16 +901,22 @@ const InterceptedProblem = Union{
 # the primal problem itself.
 function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     u0 !== nothing && d isa Dual || return nothing
-    u0 === prob.u0 && p === prob.p || (prob = remake(prob; u0, p))
+    ForwardDiff.can_dual(eltype(u0)) || return nothing
+    u0 === prob.u0 && p === prob.p || (prob = _replace_u0_p(prob, u0, p))
     if SciMLBase.has_initialization_data(prob.f)
-        prob, success = NonlinearSolveBase.run_initialization!(prob, initializealg, prob)
-        success || return nothing
+        abstol = get(kwargs, :abstol, nothing)
+        reltol = get(kwargs, :reltol, nothing)
+        prob, success = NonlinearSolveBase.run_initialization!(
+            prob, initializealg, prob; abstol, reltol
+        )
         prob = _without_initialization(prob)
+        success || return prob, nothing
     end
     ad_prob = NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
     _has_duals(_unwrap_f(ad_prob).f.f) && return nothing
     newprob = _primal_problem(prob)
     newprob === nothing && return nothing
+    ForwardDiff.can_dual(eltype(newprob.u0)) || return nothing
     return ad_prob, newprob
 end
 
@@ -660,59 +939,213 @@ function InternalAPI.forwarddiff_solve(
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     ad_prob, newprob = probs
+    alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
+    if newprob === nothing
+        resid = if SciMLBase.isinplace(ad_prob)
+            proto = ad_prob.f.resid_prototype === nothing ? ad_prob.u0 :
+                ad_prob.f.resid_prototype
+            fu = Utils.safe_similar(proto, promote_type(eltype(proto), typeof(d)))
+            ad_prob.f(fu, ad_prob.u0, ad_prob.p)
+            fu
+        else
+            ad_prob.f(ad_prob.u0, ad_prob.p)
+        end
+        return SciMLBase.build_solution(
+            ad_prob, alg_in, ad_prob.u0, resid;
+            retcode = SciMLBase.ReturnCode.InitialFailure
+        )
+    end
     sol = _run_primal(primal, solve, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
-    alg = length(args) > 0 ? args[1] : sol.alg
-    return _build_dual_solution(ad_prob, alg, sol, ad_prob.p, newprob.p, d)
+    alg = alg_in === nothing ? sol.alg : alg_in
+    return _build_dual_solution(
+        ad_prob, alg, sol, ad_prob.p, newprob.p, d;
+        alias_u0 = _alias_u0(prob, kwargs),
+        postcondition = NonlinearSolveBase.get_postcondition(prob, kwargs)
+    )
+end
+
+_strip_all_duals(x::Dual) = _strip_all_duals(ForwardDiff.value(x))
+_strip_all_duals(x) = x
+
+_strip_tag(::Dual{T}, x::Dual{T}) where {T} = ForwardDiff.value(x)
+_strip_tag(::Dual{T}, x) where {T} = x
+
+_same_tag(::Dual{T}, ::Dual{T}) where {T} = true
+_same_tag(_, _) = false
+
+@inline _interval_endpoints(tspan::Tuple{Any, Any}) = tspan
+
+function _interval_endpoints(tspan)
+    it = iterate(tspan)
+    it === nothing && return nothing
+    t1, st = it
+    it = iterate(tspan, st)
+    it === nothing && return nothing
+    t2, st = it
+    iterate(tspan, st) === nothing || return nothing
+    return t1, t2
+end
+
+function _refine_interval_slope(slope_at::F, h0::U, tol::U) where {F, U <: AbstractFloat}
+    h = h0
+    prev = nothing
+    best_slope = nothing
+    best_rel = U(Inf)
+    for _ in 1:24
+        slope = slope_at(h)
+        slope === nothing && break
+        if isfinite(slope)
+            if prev !== nothing
+                scale = max(abs(slope), abs(prev))
+                rel = iszero(scale) ? zero(U) :
+                    U(_strip_all_duals(abs(slope - prev) / scale))
+                if rel ≤ tol
+                    return slope, rel, true
+                end
+                if rel < best_rel
+                    best_rel = rel
+                    best_slope = slope
+                elseif best_rel < U(0.1) && rel > 2 * best_rel
+                    return best_slope, best_rel, false
+                end
+            else
+                best_slope = slope
+            end
+            prev = slope
+        end
+        h_next = h / 2
+        h_next ≤ zero(U) && break
+        h = h_next
+    end
+    return best_slope, best_rel, false
+end
+
+# Finite-difference ∂f/∂t at a root, using only samples inside `[t_lo, t_hi]` when the root
+# lies within the bracket. The first step follows the local root scale, then shrinks until
+# consecutive slopes agree or relative disagreement starts growing from cancellation. Time
+# arguments stay free of the active AD tag so interpolants keep their floating-point buffers
+# while nested outer Dual tags still propagate through `u`.
+function _interval_time_derivative(f_orig, p, u, f_at_root, t_lo, t_hi)
+    u_val = float(_strip_all_duals(u))
+    U = typeof(u_val)
+    uu = float(u)
+    lo_val = U(_strip_all_duals(t_lo))
+    hi_val = U(_strip_all_duals(t_hi))
+    scale = max(abs(u_val), one(U))
+    tol = sqrt(eps(U))
+    eval_f(t) = _strip_tag(f_at_root, f_orig(t, p))
+
+    # Unbracketed solvers (e.g. `Muller`) can converge outside `[lo_val, hi_val]`.
+    if u_val < lo_val || u_val > hi_val
+        h0 = cbrt(eps(U)) * scale
+        slope, _, _ = _refine_interval_slope(h0, tol) do h
+            (u_val - h == u_val || u_val + h == u_val) && return nothing
+            t_m = uu - h
+            t_p = uu + h
+            return (eval_f(t_p) - eval_f(t_m)) / (t_p - t_m)
+        end
+        return slope === nothing ? zero(U) : slope
+    end
+
+    room_lo = u_val - lo_val
+    room_hi = hi_val - u_val
+    c_slope = nothing
+    c_rel = U(Inf)
+    if room_lo > zero(U) && room_hi > zero(U)
+        h0 = min(cbrt(eps(U)) * scale, room_lo, room_hi)
+        c_slope, c_rel, converged = _refine_interval_slope(h0, tol) do h
+            (
+                u_val - h == u_val || u_val + h == u_val ||
+                    u_val - h < lo_val || u_val + h > hi_val
+            ) && return nothing
+            t_m = uu - h
+            t_p = uu + h
+            return (eval_f(t_p) - eval_f(t_m)) / (t_p - t_m)
+        end
+        if converged && c_slope !== nothing && !iszero(c_slope) && isfinite(c_slope)
+            return c_slope
+        end
+    end
+
+    inward_room = max(room_lo, room_hi)
+    f0 = _strip_tag(f_at_root, f_at_root)
+    best = (c_slope !== nothing && !iszero(c_slope) && isfinite(c_slope)) ? c_slope : nothing
+    if inward_room > zero(U)
+        direction = room_hi ≥ room_lo ? one(U) : -one(U)
+        h0 = min(sqrt(eps(U)) * scale, inward_room)
+        o_slope, o_rel, converged = _refine_interval_slope(h0, tol) do h
+            t_val = u_val + direction * h
+            (t_val == u_val || t_val < lo_val || t_val > hi_val) && return nothing
+            t_other = uu + direction * h
+            return (eval_f(t_other) - f0) / (t_other - uu)
+        end
+        if o_slope !== nothing && !iszero(o_slope) && isfinite(o_slope)
+            (converged || best === nothing || o_rel < c_rel) && return o_slope
+        end
+    end
+    best !== nothing && return best
+
+    # Zero-width degenerate bracket (`t_lo == t_hi`) or adjacent-float bracket where all
+    # in-bracket samples rounded to zero: fall back to a one-sided backward secant step.
+    delta = sqrt(eps(U)) * scale
+    t_prev = uu - delta
+    return (eval_f(t_prev) - f0) / (t_prev - uu)
 end
 
 function _interval_secant_solve(
-        primal::F, prob::IntervalNonlinearProblem, d, args...; kwargs...
-    ) where {F}
-    tspan = (ForwardDiff.value(prob.tspan[1]), ForwardDiff.value(prob.tspan[2]))
-    t_lo, t_hi = minmax(tspan[1], tspan[2])
-    span_w = t_hi - t_lo
+        primal::F, prob::IntervalNonlinearProblem, d::Dual{T}, t1, t2, input_d, args...;
+        kwargs...
+    ) where {F, T}
     f_orig = prob.f
     # `p` may hold Duals, so it is captured instead of passed as a parameter.
-    f_stripped(t, _) = ForwardDiff.value(f_orig(t, prob.p))
+    f_stripped = _StrippedIntervalF{T}(f_orig, prob.p)
+    jac_stripped = SciMLBase.has_jac(f_orig) ?
+        _StrippedIntervalF{T}(f_orig.jac, prob.p) : nothing
+    st1, st2 = _strip_tag(d, t1), _strip_tag(d, t2)
+    t_lo, t_hi = minmax(st1, st2)
     newprob = IntervalNonlinearProblem{false}(
-        IntervalNonlinearFunction{false}(f_stripped), tspan; prob.kwargs...
+        IntervalNonlinearFunction{false}(f_stripped; jac = jac_stripped), (st1, st2);
+        prob.kwargs...
     )
-    sol = primal(newprob, args...; kwargs...)
+    alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
+    # NewtonBracket carries both `autodiff` and `alg`: without `jac` and with default
+    # `autodiff === nothing`, use `AutoFiniteDiff()` so Newton steps stay active without
+    # sending a foreign Dual tag into a closure that captures Duals or requires real `t`.
+    is_newton_bracket = alg_in !== nothing && hasfield(typeof(alg_in), :autodiff) &&
+        hasfield(typeof(alg_in), :alg)
+    d_val = ForwardDiff.value(d)
+    sol = if d_val isa Dual
+        _interval_secant_solve(
+            primal, newprob, d_val, st1, st2, false, args...; kwargs...
+        )
+    elseif is_newton_bracket && jac_stripped === nothing && alg_in.autodiff === nothing
+        alg_fd = @set alg_in.autodiff = ADTypes.AutoFiniteDiff()
+        rest_args = length(args) > 1 ? Base.tail(args) : ()
+        sol_kwargs = haskey(kwargs, :alg) ?
+            (; (k => v for (k, v) in pairs(kwargs) if k !== :alg)...) : kwargs
+        _run_primal(primal, solve, newprob, alg_fd, rest_args...; sol_kwargs...)
+    else
+        _run_primal(primal, solve, newprob, args...; kwargs...)
+    end
     u = sol.u
     f_at_root = f_orig(u, prob.p)
-    if f_at_root isa Dual
-        U = float(typeof(u))
-        scale = max(abs(U(u)), U(span_w))
-        h_c = min(cbrt(eps(U)) * scale, U(span_w) / 4)
-        dfdt = if h_c > 0 && u - h_c ≥ t_lo && u + h_c ≤ t_hi && (u + h_c) > (u - h_c)
-            t_m, t_p = u - h_c, u + h_c
-            ForwardDiff.value(f_orig(t_p, prob.p) - f_orig(t_m, prob.p)) / (t_p - t_m)
-        else
-            h_1 = min(sqrt(eps(U)) * scale, U(span_w) / 2)
-            step = max(h_1, eps(U(u)))
-            t_other = if u + step ≤ t_hi
-                u + step
-            elseif u - step ≥ t_lo
-                u - step
-            elseif (t_hi - u) ≥ (u - t_lo)
-                t_hi
-            else
-                t_lo
-            end
-            if t_other != u
-                ForwardDiff.value(f_orig(t_other, prob.p) - f_at_root) / (t_other - u)
-            else
-                zero(ForwardDiff.value(f_at_root))
-            end
-        end
+    alg = alg_in === nothing ? sol.alg : alg_in
+    if _same_tag(d, f_at_root)
+        dfdt = (is_newton_bracket && jac_stripped !== nothing) ?
+            _strip_tag(f_at_root, f_orig.jac(u, prob.p)) :
+            _interval_time_derivative(f_orig, prob.p, u, f_at_root, t_lo, t_hi)
         partials = (!iszero(dfdt) && isfinite(dfdt)) ?
             -ForwardDiff.partials(f_at_root) / dfdt : zero(ForwardDiff.partials(f_at_root))
         proto = f_at_root
-    else
+    elseif input_d isa Dual && _same_tag(d, input_d)
         partials = zero(ForwardDiff.partials(d))
         proto = d
+    else
+        return SciMLBase.build_solution(
+            prob, alg, u, sol.resid; sol.retcode, sol.stats, sol.original, sol.trace,
+            left = sol.left, right = sol.right
+        )
     end
-    alg = length(args) > 0 ? args[1] : sol.alg
     to_dual(x) = NonlinearSolveBase.nonlinearsolve_dual_solution(x, partials, proto)
     to_dual(::Nothing) = nothing
     return SciMLBase.build_solution(
@@ -724,16 +1157,28 @@ end
 function InternalAPI.forwarddiff_solve(
         prob::IntervalNonlinearProblem, args...; primal::F = solve, kwargs...
     ) where {F}
-    d = _dual_zero(prob.p)
-    d isa Dual || (d = _dual_zero(prob.tspan))
+    endpoints = _interval_endpoints(prob.tspan)
+    endpoints === nothing && return nothing
+    t1, t2 = endpoints
+    d_p = _dual_zero(prob.p)
+    d_t = _combine_dual(_dual_zero(t1), _dual_zero(t2))
+    d_f = _dual_zero(_unwrap_f(prob).f.f)
+    input_d = _combine_dual(d_p, d_t)
+    d = _combine_dual(input_d, d_f)
+    if d isa _UnorderableDual && d_t isa Dual
+        return _interval_secant_solve(primal, prob, d_t, t1, t2, d_t, args...; kwargs...)
+    end
     d isa Dual || return nothing
-    if _has_duals(_unwrap_f(prob).f.f)
-        return _interval_secant_solve(primal, prob, d, args...; kwargs...)
+    if d_f isa Dual || !(d_p isa Dual) || !_same_tag(d, d_p) ||
+            (d_t isa Dual && !_same_tag(d, d_t))
+        return _interval_secant_solve(primal, prob, d, t1, t2, input_d, args...; kwargs...)
     end
     newprob = _primal_problem(prob)
-    newprob === nothing && return _interval_secant_solve(primal, prob, d, args...; kwargs...)
+    newprob === nothing &&
+        return _interval_secant_solve(primal, prob, d, t1, t2, input_d, args...; kwargs...)
     sol = _run_primal(primal, solve, newprob, args...; kwargs...)
-    alg = length(args) > 0 ? args[1] : sol.alg
+    alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
+    alg = alg_in === nothing ? sol.alg : alg_in
     return _build_dual_solution(prob, alg, sol, prob.p, newprob.p, d)
 end
 
@@ -743,12 +1188,6 @@ _native_parameter_tag(::Dual{ForwardDiff.Tag{F, V}, V}) where {F, V <: AbstractF
 _supports_native_dual_stepping(::Nothing) = false
 _supports_native_dual_stepping(::NonlinearSolvePolyAlgorithm) = false
 _supports_native_dual_stepping(alg) = !hasfield(typeof(alg), :update_rule)
-
-function _effective_alg(prob, args, kwargs)
-    length(args) > 0 && return args[1]
-    haskey(kwargs, :alg) && return kwargs[:alg]
-    return get(prob.kwargs, :alg, nothing)
-end
 
 # `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`. Duals only in
 # `u0` keep the native cache, whose iterates `step!` exposes. Non-quasi-Newton solvers with
@@ -762,7 +1201,23 @@ function InternalAPI.forwarddiff_init(
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     ad_prob, newprob = probs
-    alg_in = _effective_alg(prob, args, kwargs)
+    alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
+    alias_u0 = _alias_u0(prob, kwargs)
+    postcondition = NonlinearSolveBase.get_postcondition(prob, kwargs)
+    if newprob === nothing
+        failed_primal = _primal_problem(ad_prob)
+        failed_primal === nothing && return nothing
+        cache = _run_primal(
+            primal, init, failed_primal, args...;
+            initializealg = SciMLBase.NoInit(), kwargs...
+        )
+        isdefined(cache, :retcode) && (cache.retcode = SciMLBase.ReturnCode.InitialFailure)
+        alg = alg_in === nothing ? cache.alg : alg_in
+        return NonlinearSolveForwardDiffCache(
+            cache, ad_prob, alg, ad_prob.p, failed_primal.p, nothing, d,
+            Val(false), alias_u0, postcondition
+        )
+    end
     native = primal !== init && prob isa NonlinearProblem && p isa Union{NamedTuple, Tuple} &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
@@ -774,7 +1229,8 @@ function InternalAPI.forwarddiff_init(
     end
     alg = alg_in === nothing ? cache.alg : alg_in
     return NonlinearSolveForwardDiffCache(
-        cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d, Val(native)
+        cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d,
+        Val(native), alias_u0, postcondition
     )
 end
 

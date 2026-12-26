@@ -8,10 +8,29 @@
     # Zero of the solution's Dual type.
     dual
     native <: Union{Val{false}, Val{true}}
+    alias_u0::Bool
+    postcondition
 end
 
 function NonlinearSolveForwardDiffCache(cache, prob, alg, p, values_p, partials_p, dual)
-    return NonlinearSolveForwardDiffCache(cache, prob, alg, p, values_p, partials_p, dual, Val(false))
+    return NonlinearSolveForwardDiffCache(
+        cache, prob, alg, p, values_p, partials_p, dual, Val(false), false, nothing
+    )
+end
+function NonlinearSolveForwardDiffCache(
+        cache, prob, alg, p, values_p, partials_p, dual, native::Union{Val{false}, Val{true}}
+    )
+    return NonlinearSolveForwardDiffCache(
+        cache, prob, alg, p, values_p, partials_p, dual, native, false, nothing
+    )
+end
+function NonlinearSolveForwardDiffCache(
+        cache, prob, alg, p, values_p, partials_p, dual,
+        native::Union{Val{false}, Val{true}}, alias_u0::Bool
+    )
+    return NonlinearSolveForwardDiffCache(
+        cache, prob, alg, p, values_p, partials_p, dual, native, alias_u0, nothing
+    )
 end
 
 _dual_prototype(p::AbstractArray) = zero(eltype(p))
@@ -26,6 +45,8 @@ end
 get_u(cache::NonlinearSolveForwardDiffCache) = get_u(cache.cache)
 get_fu(cache::NonlinearSolveForwardDiffCache) = get_fu(cache.cache)
 get_nsteps(cache::NonlinearSolveForwardDiffCache) = get_nsteps(cache.cache)
+get_trace(cache::NonlinearSolveForwardDiffCache) = get_trace(cache.cache)
+get_termination_cache(cache::NonlinearSolveForwardDiffCache) = get_termination_cache(cache.cache)
 not_terminated(cache::NonlinearSolveForwardDiffCache) = not_terminated(cache.cache)
 function CommonSolve.step!(cache::NonlinearSolveForwardDiffCache, args...; kwargs...)
     return CommonSolve.step!(cache.cache, args...; kwargs...)

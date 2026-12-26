@@ -249,12 +249,28 @@ end
     for (name, p_of, getp) in (
                 ("NamedTuple", x -> (; a = x), p -> p.a),
                 ("Tuple", x -> (x,), only),
-            ), (call_name, make_cache) in (
-                ("positional", prob -> init(prob, NewtonRaphson())),
-                ("keyword", prob -> init(prob; alg = NewtonRaphson())),
+            ), (call_name, make_prob, make_cache) in (
+                (
+                    "positional", (f, p) -> NonlinearProblem(f, [1.0], p),
+                    prob -> init(prob, NewtonRaphson()),
+                ),
+                (
+                    "keyword", (f, p) -> NonlinearProblem(f, [1.0], p),
+                    prob -> init(prob; alg = NewtonRaphson()),
+                ),
+                (
+                    "positional nothing keyword", (f, p) -> NonlinearProblem(f, [1.0], p),
+                    prob -> init(prob, nothing; alg = NewtonRaphson()),
+                ),
+                (
+                    "positional nothing stored",
+                    (f, p) -> NonlinearProblem(f, [1.0], p; alg = NewtonRaphson()),
+                    prob -> init(prob, nothing),
+                ),
             )
         @testset "$name ($call_name)" begin
-            prob = NonlinearProblem((u, p) -> u .^ 2 .- getp(p), [1.0], p_of(a))
+            residual(u, p) = u .^ 2 .- getp(p)
+            prob = make_prob(residual, p_of(a))
             cache = make_cache(prob)
             SciMLBase.step!(cache)
             u = only(NonlinearSolveBase.get_u(cache))
@@ -683,4 +699,238 @@ end
     @test sol.retcode == ReturnCode.Success
     @test ForwardDiff.value.(real.(sol.u)) ≈ [1.0]
     @test ForwardDiff.value.(imag.(sol.u)) ≈ [1.0]
+end
+
+@testset "Rank-deficient least-squares preserves initial-state sensitivities" begin
+    residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a, 3u[1] - 3p.a]
+    jac(u, p) = [1.0 0.0; 2.0 0.0; 3.0 0.0]
+    tag = typeof(ForwardDiff.Tag(residual, Float64))
+    d(v, t) = ForwardDiff.Dual{tag}(v, t)
+    prob = NonlinearLeastSquaresProblem(
+        NonlinearFunction(residual; jac), [d(1.0, 0.0), d(3.0, 1.0)], (; a = d(2.0, 1.0))
+    )
+    for sol in (solve(prob, GaussNewton()), solve!(init(prob, GaussNewton())))
+        @test sol.retcode == ReturnCode.Success
+        @test ForwardDiff.value.(sol.u) ≈ [2.0, 3.0]
+        @test [ForwardDiff.partials(x, 1) for x in sol.u] ≈ [1.0, 1.0]
+    end
+end
+
+@testset "Typed cyclic Dict and Array parameters" begin
+    d = ForwardDiff.Dual{:input}(2.0, 1.0)
+    p = Dict{Symbol, Union{Float64, typeof(d), AbstractDict}}(:a => d)
+    p[:self] = p
+    f(u, p) = (@assert p === p[:self]; u - p[:a])
+    fn = NonlinearFunction(f; jac = (u, p) -> one(u))
+    sol = solve(NonlinearProblem(fn, 1.0, p), SimpleNewtonRaphson())
+    @test sol.retcode == ReturnCode.Success
+    @test ForwardDiff.value(sol.u) ≈ 2.0
+    @test ForwardDiff.partials(sol.u, 1) ≈ 1.0
+
+    arr = Union{Float64, typeof(d), AbstractVector}[d]
+    push!(arr, arr)
+    fa(u, p) = (@assert p === p[2]; u - p[1])
+    fna = NonlinearFunction(fa; jac = (u, p) -> one(u))
+    sol_arr = solve(NonlinearProblem(fna, 1.0, arr), SimpleNewtonRaphson())
+    @test sol_arr.retcode == ReturnCode.Success
+    @test ForwardDiff.value(sol_arr.u) ≈ 2.0
+    @test ForwardDiff.partials(sol_arr.u, 1) ≈ 1.0
+end
+
+@testset "Unorderable unused Dual parameter tags" begin
+    d = ForwardDiff.Dual{:first}(2.0, 1.0)
+    ignored = ForwardDiff.Dual{:second}(0.0, 1.0)
+    fn = NonlinearFunction((u, p) -> u - p.active; jac = (u, p) -> one(u))
+    for alg in (SimpleNewtonRaphson(), NewtonRaphson())
+        sol = solve(NonlinearProblem(fn, 1.0, (; active = d, ignored)), alg)
+        @test sol.retcode == ReturnCode.Success
+        @test ForwardDiff.value(sol.u) ≈ 2.0
+        @test ForwardDiff.partials(sol.u, 1) ≈ 1.0
+    end
+end
+
+@testset "Rank-deficient cached solve updates u0 tangents on reinit!" begin
+    residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a, 3u[1] - 3p.a]
+    jac(u, p) = [1.0 0.0; 2.0 0.0; 3.0 0.0]
+    tag = typeof(ForwardDiff.Tag(residual, Float64))
+    d(v, t) = ForwardDiff.Dual{tag}(v, t)
+    prob = NonlinearLeastSquaresProblem(
+        NonlinearFunction(residual; jac), [d(1.0, 0.0), d(3.0, 1.0)], (; a = d(2.0, 1.0))
+    )
+    cache = init(prob, GaussNewton())
+    sol1 = solve!(cache)
+    @test SciMLBase.successful_retcode(sol1)
+    @test ForwardDiff.value.(sol1.u) ≈ [2.0, 3.0]
+    @test ForwardDiff.partials.(sol1.u, 1) ≈ [1.0, 1.0]
+
+    SciMLBase.reinit!(cache, [d(1.0, 0.0), d(5.0, 7.0)]; p = (; a = d(4.0, 2.0)))
+    sol2 = solve!(cache)
+    @test SciMLBase.successful_retcode(sol2)
+    @test ForwardDiff.value.(sol2.u) ≈ [4.0, 5.0]
+    @test ForwardDiff.partials.(sol2.u, 1) ≈ [2.0, 7.0]
+
+    SciMLBase.reinit!(cache, [1.0, 6.0]; p = (; a = 3.0))
+    sol3 = solve!(cache)
+    @test SciMLBase.successful_retcode(sol3)
+    @test ForwardDiff.value.(sol3.u) ≈ [3.0, 6.0]
+    @test ForwardDiff.partials.(sol3.u, 1) == [0.0, 0.0]
+end
+
+@testset "Rank-deficient solve applies postcondition tangents" begin
+    residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a, 3u[1] - 3p.a]
+    jac(u, p) = [1.0 0.0; 2.0 0.0; 3.0 0.0]
+    post(u, prev, p, cache) = [u[1], 3p.a]
+    tag = typeof(ForwardDiff.Tag(residual, Float64))
+    d(v, t) = ForwardDiff.Dual{tag}(v, t)
+    prob = NonlinearLeastSquaresProblem(
+        NonlinearFunction(residual; jac), [d(1.0, 0.0), d(0.0, 0.0)], (; a = d(2.0, 1.0))
+    )
+    for sol in (
+            solve(prob, GaussNewton(); postcondition = post),
+            solve!(init(prob, GaussNewton(); postcondition = post)),
+        )
+        @test SciMLBase.successful_retcode(sol)
+        @test ForwardDiff.value.(sol.u) ≈ [2.0, 6.0]
+        @test ForwardDiff.partials.(sol.u, 1) ≈ [1.0, 3.0]
+    end
+end
+
+@testset "Complex-state solve with analytic Jacobian and structured p" begin
+    f(u, p) = [u[1] - p.a]
+    jac(u, p) = reshape([one(u[1])], 1, 1)
+    for u0_fn in (x -> [1.0 + 1.0im], x -> [complex(1.0 + zero(x), 1.0)]),
+            run in (solve, (p, a) -> solve!(init(p, a)))
+        deriv = ForwardDiff.derivative(2.0) do x
+            prob = NonlinearProblem(NonlinearFunction(f; jac), u0_fn(x), (; a = x))
+            return real(only(run(prob, NewtonRaphson()).u))
+        end
+        @test deriv == 1.0
+    end
+end
+
+@testset "Early initialization honors call-time tolerances and Dual u0" begin
+    initp_u0 = NonlinearProblem((v, p) -> v - 2.0, 1.0)
+    data_u0 = SciMLBase.OverrideInitData(initp_u0, nothing, nothing, (vp, isol) -> vp.p)
+    fn_u0 = NonlinearFunction((u, p) -> u - p.a; initialization_data = data_u0)
+    d_u0 = ForwardDiff.Dual{:u0tol}(1.0, 1.0)
+    d_a = ForwardDiff.Dual{:u0tol}(3.0, 1.0)
+    sol_u0 = solve(NonlinearProblem(fn_u0, d_u0, (; a = d_a)), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_u0)
+    @test ForwardDiff.value(sol_u0.u) ≈ 3.0
+    @test ForwardDiff.partials(sol_u0.u, 1) ≈ 1.0
+
+    ip_loose = NonlinearProblem((v, p) -> v^2 + 1.0, 0.0)
+    data_loose = SciMLBase.OverrideInitData(ip_loose, nothing, nothing, (vp, isol) -> vp.p)
+    fn_loose = NonlinearFunction((u, p) -> u - p.a; initialization_data = data_loose)
+    prob_loose = NonlinearProblem(
+        fn_loose, 0.0, (; a = ForwardDiff.Dual{:loosetol}(2.0, 1.0))
+    )
+    sol_tight = solve(prob_loose, NewtonRaphson(); abstol = 1.0e-8)
+    @test sol_tight.retcode == ReturnCode.InitialFailure
+    sol_loose = solve(prob_loose, NewtonRaphson(); abstol = 10.0)
+    @test SciMLBase.successful_retcode(sol_loose)
+    @test ForwardDiff.value(sol_loose.u) ≈ 2.0
+end
+
+@testset "Failed initialization runs once for solve and init" begin
+    calls = Ref(0)
+    initprob = NonlinearProblem((v, p) -> v^2 + 1.0, 0.0)
+    mapper(isol) = (calls[] += 1; 1.0)
+    data = SciMLBase.OverrideInitData(initprob, nothing, mapper, nothing)
+    fn = NonlinearFunction((u, p) -> u - p.a; initialization_data = data)
+    prob = NonlinearProblem(fn, 1.0, (; a = ForwardDiff.Dual{:failinit}(2.0, 1.0)))
+
+    calls[] = 0
+    sol = solve(prob, NewtonRaphson())
+    @test sol.retcode == ReturnCode.InitialFailure
+    @test calls[] == 1
+
+    calls[] = 0
+    cache = init(prob, NewtonRaphson())
+    sol_init = solve!(cache)
+    @test sol_init.retcode == ReturnCode.InitialFailure
+    @test calls[] == 1
+end
+
+@testset "NamedTuple preserves shared-reference identity" begin
+    a = [ForwardDiff.Dual{:ntid}(2.0, 1.0)]
+    p = (; a, b = a)
+    stripped = NonlinearSolveBase.nodual_value(p)
+    @test stripped.a === stripped.b
+    sol = solve(
+        NonlinearProblem((u, p) -> (@assert p.a === p.b; u - p.a[1]), 1.0, p),
+        SimpleNewtonRaphson()
+    )
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(sol.u) ≈ 2.0
+    @test ForwardDiff.partials(sol.u, 1) ≈ 1.0
+end
+
+@testset "Base.ImmutableDict Dual and primal parameters" begin
+    d = ForwardDiff.Dual{:id}(2.0, 1.0)
+    p_id = Base.ImmutableDict(:a => d)
+    p_id2 = Base.ImmutableDict(:a => ForwardDiff.Dual{:id}(5.0, 3.0))
+    prob_id = NonlinearProblem((u, p) -> u - p[:a], 1.0, p_id)
+    for alg in (SimpleNewtonRaphson(), NewtonRaphson(), Broyden())
+        sol = solve(prob_id, alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test ForwardDiff.value(sol.u) ≈ 2.0
+        @test ForwardDiff.partials(sol.u, 1) ≈ 1.0
+    end
+
+    cache_id = init(prob_id, NewtonRaphson())
+    sol_c = solve!(cache_id)
+    @test ForwardDiff.value(sol_c.u) ≈ 2.0
+    @test ForwardDiff.partials(sol_c.u, 1) ≈ 1.0
+    SciMLBase.reinit!(cache_id; p = p_id2)
+    sol_c2 = solve!(cache_id)
+    @test ForwardDiff.value(sol_c2.u) ≈ 5.0
+    @test ForwardDiff.partials(sol_c2.u, 1) ≈ 3.0
+
+    prob_plain = NonlinearProblem((u, p) -> u - p[:a], 1.0, Base.ImmutableDict(:a => 2.0))
+    sol_plain = solve(prob_plain, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_plain)
+    @test sol_plain.u ≈ 2.0
+
+    iprob = SciMLBase.ImmutableNonlinearProblem((u, p) -> u - p[:a], 1.0, p_id)
+    sol_ip = solve(iprob, SimpleNewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_ip)
+    @test ForwardDiff.value(sol_ip.u) ≈ 2.0
+    @test ForwardDiff.partials(sol_ip.u, 1) ≈ 1.0
+
+    nprob = NonlinearLeastSquaresProblem(
+        (u, p) -> [u[1] - p[:a], 2u[1] - 2p[:a]], [1.0], p_id
+    )
+    sol_n = solve(nprob, GaussNewton())
+    @test SciMLBase.successful_retcode(sol_n)
+    @test ForwardDiff.value(only(sol_n.u)) ≈ 2.0
+    @test ForwardDiff.partials(only(sol_n.u), 1) ≈ 1.0
+
+    p_multi = Base.ImmutableDict(
+        Base.ImmutableDict(:a => d), :a => ForwardDiff.Dual{:id}(7.0, 4.0)
+    )
+    sol_m = solve(NonlinearProblem((u, p) -> u - p[:a], 1.0, p_multi), SimpleNewtonRaphson())
+    @test ForwardDiff.value(sol_m.u) ≈ 7.0
+    @test ForwardDiff.partials(sol_m.u, 1) ≈ 4.0
+end
+
+@testset "Dual alias_u0 and cache trace/termination forwarders" begin
+    a = ForwardDiff.Dual{:alias}(4.0, 1.0)
+    u0_base = [ForwardDiff.Dual{:alias}(1.0, 0.0)]
+    for kw in (
+            (; alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = true)),
+            (; alias_u0 = true),
+        )
+        u0 = copy(u0_base)
+        prob = NonlinearProblem((r, u, p) -> (r[1] = u[1]^2 - p.a; nothing), u0, (; a))
+        sol = solve(prob, NewtonRaphson(); kw...)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u === u0
+        @test ForwardDiff.value(only(u0)) ≈ 2.0
+        @test ForwardDiff.partials(only(u0), 1) ≈ 0.25
+    end
+    prob = NonlinearProblem((r, u, p) -> (r[1] = u[1]^2 - p.a; nothing), copy(u0_base), (; a))
+    cache = init(prob, NewtonRaphson(); store_trace = Val(true))
+    @test NonlinearSolveBase.get_trace(cache) !== nothing
+    @test NonlinearSolveBase.get_termination_cache(cache) !== nothing
 end

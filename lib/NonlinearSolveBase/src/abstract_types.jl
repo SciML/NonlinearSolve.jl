@@ -65,12 +65,12 @@ module InternalAPI
     The ForwardDiff extension strips Duals from numbers, arrays, tuples, named tuples,
     dictionaries and `SciMLStructures` portions. For interval problems whose residual
     captures Duals or carries unstrippable Duals, it falls back to a value-only bracket
-    solve followed by a Dual secant step to recover root and endpoint tangents. A
-    non-interval problem with a Dual anywhere else, such as a field of a user-defined
-    struct, takes the standard path. This path also preserves differentiation through the
-    solver when only `u0` carries Duals or when the residual captures Duals. Capture
-    detection inspects the callable's stored fields without evaluating it. Bounds are
-    treated as fixed when computing implicit sensitivities.
+    solve followed by a finite-difference estimate of the time derivative to recover root
+    and endpoint tangents. A non-interval problem with a Dual anywhere else, such as a
+    field of a user-defined struct, takes the standard path. This path also preserves
+    differentiation through the solver when only `u0` carries Duals or when the residual
+    captures Duals. Capture detection inspects the callable's stored fields without
+    evaluating it. Bounds are treated as fixed when computing implicit sensitivities.
     """
     forwarddiff_solve(args...; kwargs...) = nothing
 

@@ -1098,7 +1098,10 @@ function get_concrete_problem(prob::NonlinearProblem; kwargs...)
     p = get_concrete_p(prob, kwargs)
     u0 = get_concrete_u0(prob, true, nothing, kwargs)
     u0 = promote_u0(u0, p, nothing)
-    prob = remake(prob; u0, p, prob.lb, prob.ub)
+    prob = remake(
+        prob; u0, p, prob.lb, prob.ub,
+        interpret_symbolicmap = !(p isa AbstractDict && prob.p isa AbstractDict)
+    )
     return maybe_wrap_f(prob)
 end
 
@@ -1111,7 +1114,10 @@ function get_concrete_problem(prob::NonlinearLeastSquaresProblem; kwargs...)
     p = get_concrete_p(prob, kwargs)
     u0 = get_concrete_u0(prob, true, nothing, kwargs)
     u0 = promote_u0(u0, p, nothing)
-    prob = remake(prob; u0, p, prob.lb, prob.ub)
+    prob = remake(
+        prob; u0, p, prob.lb, prob.ub,
+        interpret_symbolicmap = !(p isa AbstractDict && prob.p isa AbstractDict)
+    )
     return maybe_wrap_f(prob)
 end
 
@@ -1119,7 +1125,10 @@ function get_concrete_problem(prob::ImmutableNonlinearProblem; kwargs...)
     u0 = get_concrete_u0(prob, true, nothing, kwargs)
     u0 = promote_u0(u0, prob.p, nothing)
     p = get_concrete_p(prob, kwargs)
-    prob = remake(prob; u0, p)
+    prob = remake(
+        prob; u0, p,
+        interpret_symbolicmap = !(p isa AbstractDict && prob.p isa AbstractDict)
+    )
     return maybe_wrap_f(prob)
 end
 

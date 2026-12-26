@@ -91,3 +91,21 @@ end
     end
     @test !not_terminated(plain)
 end
+
+@testset "a deferred step still hands a postcondition the previous iterate" begin
+    cubic!(fu, u, p) = (fu .= u .^ 3 .- p; nothing)
+    previous = Vector{Float64}[]
+    record! = (u, uprev, p, cache) -> (push!(previous, copy(uprev)); nothing)
+    cache = init(
+        NonlinearProblem(cubic!, [2.0, 3.0], [1.0, 2.0]), NewtonRaphson();
+        termination_condition = absnorm(), postcondition = record!
+    )
+    @test supports_deferred_residual(cache)
+    empty!(previous) # `init` conditions `u0`
+    iterates = [copy(get_u(cache))]
+    for _ in 1:4
+        step!(cache; evaluate_residual = false)
+        push!(iterates, copy(get_u(cache)))
+    end
+    @test previous == iterates[1:4]
+end
