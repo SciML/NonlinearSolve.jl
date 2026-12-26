@@ -50,7 +50,7 @@ function _dealias_traced!(x, scalar, visited)
     isempty(names) && return x
     if ismutable(x)
         haskey(visited, x) && return visited[x]::T
-        if x isa Base.RefValue
+        if x isa Ref && !(x isa AbstractArray)
             result = Ref{eltype(T)}()
             visited[x] = result
             isassigned(x) && (result[] = _dealias_traced!(x[], scalar, visited))
