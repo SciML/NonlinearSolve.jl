@@ -290,7 +290,7 @@ function (cache::NonlinearTerminationModeCache)(
         else
             min_obj, max_obj = extrema(cache.objectives_trace)
         end
-        if min_obj < mode.min_max_factor * max_obj
+        if max_obj < mode.min_max_factor * min_obj
             if cache.leastsq
                 # If least squares, found a local minima thus success
                 cache.retcode = ReturnCode.StalledSuccess
