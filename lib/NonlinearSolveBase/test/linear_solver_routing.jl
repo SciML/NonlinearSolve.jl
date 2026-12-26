@@ -237,3 +237,21 @@ Base.:\(A::Diagonal, b::RankRevealingRHS) = [0.0, b[2] / A[2, 2]]
         end
     end
 end
+
+struct RankRevealingElement <: Real
+    value::Float64
+end
+Base.:\(::Diagonal{Float64, SVector{2, Float64}}, ::Vector{RankRevealingElement}) =
+    [0.0, 1.0]
+
+@testset "Static diagonal solves honor custom element dispatch" begin
+    A = Diagonal(SA[0.0, 2.0])
+    b = RankRevealingElement[RankRevealingElement(0.0), RankRevealingElement(2.0)]
+    cache = NonlinearSolveBase.construct_linear_solver(
+        nothing, nothing, A, b, zeros(2), nothing;
+        stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+    )
+    result = cache(; A, b)
+    @test result.success
+    @test result.u == [0.0, 1.0]
+end
