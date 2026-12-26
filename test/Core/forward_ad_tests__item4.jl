@@ -1593,3 +1593,291 @@ end
     cache_u = init(NonlinearProblem((u, p) -> [u[1] - p.a], [1.0], (; a = d1)), Broyden())
     @test_throws ArgumentError SciMLBase.reinit!(cache_u; p = (; a = d1, b = d2))
 end
+
+struct FreshCanonR5
+    x::Any
+end
+SciMLStructures.isscimlstructure(::FreshCanonR5) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::FreshCanonR5) =
+    (SVector{2, Any}(s.x, 0.0), v -> FreshCanonR5(v[1]), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, ::FreshCanonR5, v) = FreshCanonR5(v[1])
+
+mutable struct MutCyclicSciMLR5
+    vals::Vector{Any}
+    extra::Any
+end
+SciMLStructures.isscimlstructure(::MutCyclicSciMLR5) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::MutCyclicSciMLR5) =
+    (s.vals, v -> MutCyclicSciMLR5(v, s.extra), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::MutCyclicSciMLR5, v) =
+    MutCyclicSciMLR5(v, s.extra)
+
+@testset "GC ABA rooting for immutable memoization" begin
+    v_fc = [FreshCanonR5(ForwardDiff.Dual{:aba_fc}(Float64(i), 1.0)) for i in 1:100_000]
+    s_fc = NonlinearSolveBase.nodual_value(v_fc)
+    @test count(i -> s_fc[i].x != Float64(i), 1:100_000) == 0
+
+    v_iv = [ImmVecNoSet{Any}(ForwardDiff.Dual{:aba_iv}(Float64(i), 1.0), 0.0) for i in 1:200_000]
+    s_iv = NonlinearSolveBase.nodual_value(v_iv)
+    @test count(i -> s_iv[i][1] != Float64(i), 1:200_000) == 0
+
+    f_aba(u, p) = [u[1]^2 - sum(s -> s.x, p) / length(p)]
+    x0 = 4.0
+    n = 100_000
+    expected_u = sqrt(x0 + (n + 1) / 2)
+    expected_du = 1 / (2 * expected_u)
+    local got_u = NaN
+    got_du = ForwardDiff.derivative(x0) do x
+        p = [FreshCanonR5(x + Float64(i)) for i in 1:n]
+        sol = solve(NonlinearProblem(f_aba, [expected_u], p), Broyden())
+        got_u = ForwardDiff.value(only(sol.u))
+        only(sol.u)
+    end
+    @test got_u ≈ expected_u rtol = 1.0e-8
+    @test got_du ≈ expected_du rtol = 1.0e-7
+end
+
+@testset "Bounded NLLS with Dual bounds" begin
+    d_inact = ForwardDiff.derivative(4.0) do x
+        prob = NonlinearLeastSquaresProblem(
+            (u, p) -> [u[1]^2 - p.a, u[1]^2 - p.a], [1.0], (; a = x);
+            lb = [zero(x)], ub = [10 * one(x)],
+        )
+        only(solve(prob, GaussNewton()).u)
+    end
+    @test d_inact isa Float64
+    @test d_inact ≈ 0.25 atol = 1.0e-10
+
+    d_inact_init = ForwardDiff.derivative(4.0) do x
+        prob = NonlinearLeastSquaresProblem(
+            (u, p) -> [u[1]^2 - p.a, u[1]^2 - p.a], [1.0], (; a = x);
+            lb = [zero(x)], ub = [10 * one(x)],
+        )
+        only(solve!(init(prob, GaussNewton())).u)
+    end
+    @test d_inact_init isa Float64
+    @test d_inact_init ≈ 0.25 atol = 1.0e-10
+
+    for alg in (GaussNewton(), LevenbergMarquardt())
+        d_act = ForwardDiff.derivative(2.0) do x
+            prob = NonlinearLeastSquaresProblem(
+                (u, p) -> [u[1] - 0.5], [3.0], (; a = x);
+                lb = [x], ub = [10 * one(x)],
+            )
+            only(solve(prob, alg).u)
+        end
+        @test d_act isa Float64
+        @test d_act ≈ 1.0 atol = 1.0e-8
+    end
+
+    d_mix = ForwardDiff.derivative(2.0) do x
+        prob = NonlinearLeastSquaresProblem(
+            (u, p) -> [u[1] - p.a, u[2] - 0.5], [1.0, 3.0], (; a = x);
+            lb = [0.0 * x, x], ub = [10.0 * one(x), 10.0 * one(x)],
+        )
+        solve(prob, GaussNewton()).u
+    end
+    @test eltype(d_mix) === Float64
+    @test d_mix ≈ [1.0, 1.0] atol = 1.0e-8
+
+    d_sym = ForwardDiff.Dual{:nlls_lb}(2.0, 1.0)
+    sol_sym = solve(
+        NonlinearLeastSquaresProblem(
+            (u, p) -> [u[1] - 0.5], [3.0], (; a = d_sym);
+            lb = [d_sym], ub = [10 * one(d_sym)],
+        ),
+        GaussNewton(),
+    )
+    @test SciMLBase.successful_retcode(sol_sym)
+    @test ForwardDiff.value(only(sol_sym.u)) ≈ 2.0 atol = 1.0e-8
+    @test ForwardDiff.partials(only(sol_sym.u), 1) ≈ 1.0 atol = 1.0e-8
+
+    d_nested_lb = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(1.0) do b
+            prob = NonlinearLeastSquaresProblem(
+                (u, p) -> [u[1] - 0.5], [4.0], (; a);
+                lb = [a + b], ub = [10.0 * one(a + b)],
+            )
+            only(solve(prob, GaussNewton()).u)
+        end
+    end
+    @test d_nested_lb ≈ 0.0 atol = 1.0e-8
+end
+
+@testset "Nested AD with Dual abstol/reltol on init and reinit!" begin
+    d2_init = ForwardDiff.derivative(4.0) do a
+        ForwardDiff.derivative(1.0) do b
+            prob = NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.0], (; a = a + b))
+            cache = init(prob, NewtonRaphson(); abstol = 1.0e-8 * one(a + b))
+            only(solve!(cache).u)
+        end
+    end
+    @test d2_init ≈ -1 / (4 * 5^(3 / 2)) atol = 1.0e-8
+
+    d2_reinit = ForwardDiff.derivative(4.0) do a
+        ForwardDiff.derivative(1.0) do b
+            prob = NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.0], (; a = a + b))
+            cache = init(prob, NewtonRaphson())
+            solve!(cache)
+            SciMLBase.reinit!(
+                cache, [1.0]; p = (; a = 2a + b), abstol = 1.0e-8 * one(a + b),
+            )
+            only(solve!(cache).u)
+        end
+    end
+    @test d2_reinit ≈ -1 / 54 atol = 1.0e-8
+
+    d2_probkw = ForwardDiff.derivative(4.0) do a
+        ForwardDiff.derivative(1.0) do b
+            prob = NonlinearProblem(
+                (u, p) -> [u[1]^2 - p.a], [1.0], (; a = a + b);
+                abstol = 1.0e-8 * one(a + b), reltol = 1.0e-8 * one(a + b),
+            )
+            only(solve!(init(prob, NewtonRaphson())).u)
+        end
+    end
+    @test d2_probkw ≈ -1 / (4 * 5^(3 / 2)) atol = 1.0e-8
+end
+
+@testset "Tuple, NamedTuple, and immutable Vector{Any} DAG scaling" begin
+    d_t = ForwardDiff.Dual{:tdag}(4.0, 1.0)
+    t = Tuple{Any, Any}((d_t, d_t))
+    for _ in 1:14
+        t = Tuple{Any, Any}((t, t))
+    end
+    t_el = @elapsed st = NonlinearSolveBase.nodual_value(t)
+    @test t_el < 5.0
+    leaf = st
+    while leaf isa Tuple
+        leaf = leaf[1]
+    end
+    @test leaf === 4.0
+
+    d_nt = ForwardDiff.Dual{:ntdag}(4.0, 1.0)
+    nt = NamedTuple{(:a, :b), Tuple{Any, Any}}((d_nt, d_nt))
+    for _ in 1:18
+        nt = NamedTuple{(:a, :b), Tuple{Any, Any}}((nt, nt))
+    end
+    nt_el = @elapsed snt = NonlinearSolveBase.nodual_value(nt)
+    @test nt_el < 5.0
+    @test typeof(snt) === NamedTuple{(:a, :b), Tuple{Any, Any}}
+    @test snt.a === snt.b
+
+    d_iv = ForwardDiff.Dual{:ivdag}(4.0, 1.0)
+    iv = ImmVecNoSet{Any}(d_iv, d_iv)
+    for _ in 1:20
+        iv = ImmVecNoSet{Any}(iv, iv)
+    end
+    iv_el = @elapsed siv = NonlinearSolveBase.nodual_value(iv)
+    @test iv_el < 5.0
+    @test typeof(siv) === Vector{Any}
+    @test siv[1] === siv[2]
+end
+
+@testset "Nested Symbol tags on IIP NonlinearProblem and NLLS" begin
+    D2 = ForwardDiff.Dual{:ns2, Float64, 1}
+    D1 = ForwardDiff.Dual{:ns1, D2, 1}
+    d = D1(
+        D2(4.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((D2(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+
+    f_iip!(du, u, p) = (du[1] = u[1]^2 - p.a; nothing)
+    sol_iip = solve(NonlinearProblem(f_iip!, [1.0], (; a = d)), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_iip)
+    u_iip = only(sol_iip.u)
+    @test ForwardDiff.value(ForwardDiff.value(u_iip)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u_iip), 1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u_iip, 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_iip, 1), 1) ≈ -1 / 32 atol = 1.0e-10
+
+    sol_nlls = solve(
+        NonlinearLeastSquaresProblem((u, p) -> [u[1]^2 - p.a, u[1]^2 - p.a], [1.0], (; a = d)),
+        GaussNewton(),
+    )
+    @test SciMLBase.successful_retcode(sol_nlls)
+    u_nlls = only(sol_nlls.u)
+    @test ForwardDiff.value(ForwardDiff.value(u_nlls)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u_nlls), 1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u_nlls, 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_nlls, 1), 1) ≈ -1 / 32 atol = 1.0e-10
+
+    fnlls_iip!(r, u, p) = (r[1] = u[1]^2 - p.a; r[2] = u[1]^2 - p.a; nothing)
+    sol_nlls_iip = solve(
+        NonlinearLeastSquaresProblem(
+            NonlinearFunction(fnlls_iip!; resid_prototype = zeros(2)), [1.0], (; a = d),
+        ),
+        GaussNewton(),
+    )
+    @test SciMLBase.successful_retcode(sol_nlls_iip)
+    u_ni = only(sol_nlls_iip.u)
+    @test ForwardDiff.value(ForwardDiff.value(u_ni)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u_ni), 1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u_ni, 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_ni, 1), 1) ≈ -1 / 32 atol = 1.0e-10
+end
+
+@testset "OverrideInitData InitialFailure with unstrippable p runs once on init" begin
+    for alg in (NewtonRaphson(), SimpleNewtonRaphson())
+        calls = Ref(0)
+        d = ForwardDiff.derivative(2.0) do a
+            initp = NonlinearProblem((v, p) -> [v[1]^2 + 1.0], [1.0])
+            data = SciMLBase.OverrideInitData(
+                initp, (ip, vp) -> (calls[] += 1; ip), nothing, nothing,
+            )
+            fn = NonlinearFunction(
+                (u, p) -> [u[1] - p.a]; jac = (u, p) -> ones(1, 1), initialization_data = data,
+            )
+            cache = init(NonlinearProblem(fn, [one(a)], OpaqueParams(a)), alg; maxiters = 2)
+            sol = solve!(cache)
+            @test sol.retcode == SciMLBase.ReturnCode.InitialFailure
+            only(sol.u)
+        end
+        @test calls[] == 1
+        @test d == 0.0
+    end
+end
+
+@testset "Non-isbits Dual arrays with #undef slots" begin
+    d_abs = ForwardDiff.derivative(4.0) do x
+        v = Vector{ForwardDiff.Dual}(undef, 2)
+        v[1] = x
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], v), NewtonRaphson()).u)
+    end
+    @test d_abs ≈ 0.25 atol = 1.0e-10
+
+    d_big = ForwardDiff.derivative(big"4.0") do x
+        v = Vector{typeof(x)}(undef, 2)
+        v[1] = x
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [big"1.0"], v), NewtonRaphson()).u)
+    end
+    @test d_big ≈ 0.25 atol = 1.0e-10
+
+    v_sub = Vector{ForwardDiff.Dual}(undef, 3)
+    v_sub[1] = ForwardDiff.Dual{:undef_sub}(4.0, 1.0)
+    sol_sub = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.a[1]], [1.0], (; a = view(v_sub, 1:2))),
+        Broyden(),
+    )
+    @test SciMLBase.successful_retcode(sol_sub)
+    @test ForwardDiff.value(only(sol_sub.u)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_sub.u), 1) ≈ 0.25 atol = 1.0e-10
+end
+
+@testset "Round 5 secondary fixes" begin
+    D_c = ForwardDiff.Dual{:cplx_r5, Float64, 1}
+    @test NonlinearSolveBase._primal_real_type(Complex{D_c}) === Float64
+
+    d1 = ForwardDiff.Dual{:ru1}(2.0, 1.0)
+    d2 = ForwardDiff.Dual{:ru2}(3.0, 1.0)
+    cache_u0 = init(NonlinearProblem((u, p) -> [u[1] - p.a], [1.0], (; a = d1)), Broyden())
+    @test_throws ArgumentError SciMLBase.reinit!(cache_u0, Any[d1, d2]; p = (; a = d1))
+
+    d_mc = ForwardDiff.Dual{:mcs_r5}(4.0, 1.0)
+    s_mc = MutCyclicSciMLR5(Any[d_mc], nothing)
+    push!(s_mc.vals, s_mc)
+    s_mc.extra = s_mc
+    res_mc = NonlinearSolveBase.nodual_value(s_mc)
+    @test res_mc.vals[1] === 4.0
+    @test res_mc.vals[2] === res_mc
+end

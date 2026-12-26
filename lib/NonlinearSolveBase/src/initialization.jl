@@ -62,8 +62,9 @@ function _run_initialization!(
 end
 
 function _primal_real_type(::Type{T}) where {T}
-    V = Utils.value(T)
-    return V === T ? real(T) : _primal_real_type(V)
+    R = real(T)
+    V = Utils.value(R)
+    return V === R ? R : _primal_real_type(V)
 end
 
 function _primal_real_value(x::Number)
