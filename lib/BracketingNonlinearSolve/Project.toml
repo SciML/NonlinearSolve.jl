@@ -24,7 +24,6 @@ NonlinearSolveBase = {path = "../NonlinearSolveBase"}
 
 [extensions]
 BracketingNonlinearSolveChainRulesCoreExt = ["ChainRulesCore", "ForwardDiff"]
-BracketingNonlinearSolveForwardDiffExt = "ForwardDiff"
 
 [compat]
 ADTypes = "1.22"

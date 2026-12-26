@@ -349,43 +349,11 @@ function _has_duals(x)
     return d isa Dual || d isa _UnorderableDual
 end
 
-function _reaches(cur, target, seen)
-    cur === target && return true
-    _static_dual_type(cur) === Nothing && return false
-    cur in seen && return false
-    push!(seen, cur)
-    if cur isa AbstractArray
-        for i in eachindex(cur)
-            isassigned(cur, i) || continue
-            _reaches(cur[i], target, seen) && return true
-        end
-    elseif cur isa AbstractDict
-        for v in values(cur)
-            _reaches(v, target, seen) && return true
-        end
-    else
-        for i in 1:fieldcount(typeof(cur))
-            isdefined(cur, i) || continue
-            _reaches(getfield(cur, i), target, seen) && return true
-        end
-    end
-    return false
+struct _MapState
+    memo::Base.IdDict{Any, Any}
+    active::Base.IdSet{Any}
 end
-
-function _is_in_cycle(x)
-    seen = Base.IdSet{Any}()
-    if x isa AbstractArray
-        for i in eachindex(x)
-            isassigned(x, i) || continue
-            _reaches(x[i], x, seen) && return true
-        end
-    elseif x isa AbstractDict
-        for v in values(x)
-            _reaches(v, x, seen) && return true
-        end
-    end
-    return false
-end
+_MapState() = _MapState(Base.IdDict{Any, Any}(), Base.IdSet{Any}())
 
 # Leaf maps. Converting to the promoted Dual type `D` first keeps differently tagged
 # leaves apart.
@@ -398,127 +366,275 @@ function (::RetagDual{T, D})(x::Dual) where {T, D}
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
 
-_map_duals(g::G, x::Dual, memo = nothing) where {G} = g(x)
-_map_duals(::G, x::Number, memo = nothing) where {G} = x
-function _map_duals(g::G, x::Array{D, N}, memo = nothing) where {G, D <: Dual, N}
-    memo === nothing && return map(g, x)
-    isconcretetype(D) || return get!(() -> map(g, x), memo, x)
-    R = typeof(g(zero(D)))
-    return get!(memo, x) do
-        map(g, x)
-    end::Array{R, N}
-end
-function _map_duals(g::G, x::AbstractArray{<:Dual}, memo = nothing) where {G}
-    memo === nothing && return map(g, x)
-    return get!(memo, x) do
-        map(g, x)
+# Strip Duals from a container element/value type without synthesizing arbitrarily deep
+# nested Dict/ImmutableDict types.
+function _strip_type(g::G, @nospecialize(T)) where {G}
+    T === Union{} && return Union{}
+    T === Any && return Any
+    if T <: Dual
+        return isconcretetype(T) ? typeof(g(zero(T))) : Real
     end
+    if T isa Union
+        return Union{_strip_type(g, T.a), _strip_type(g, T.b)}
+    end
+    if T <: AbstractArray
+        T isa DataType || return T
+        E = eltype(T)
+        (_dual_type(E) === Nothing || Real <: E) && return T
+        if T <: Array && isconcretetype(T)
+            return Array{_strip_type(g, E), ndims(T)}
+        end
+        return AbstractArray
+    end
+    if T <: AbstractDict
+        T isa DataType || return T
+        V = valtype(T)
+        (_dual_type(V) === Nothing || Real <: V) && return T
+        if T <: Dict && isconcretetype(T)
+            return Dict{keytype(T), _strip_type(g, V)}
+        elseif T <: Base.ImmutableDict && isconcretetype(T)
+            return Base.ImmutableDict{keytype(T), _strip_type(g, V)}
+        end
+        return AbstractDict
+    end
+    return T
 end
 
-function _map_duals(g::G, x::AbstractArray, memo = nothing) where {G}
-    _static_dual_type(x) === Nothing && return x
-    memo !== nothing && haskey(memo, x) && return memo[x]
-    m = memo === nothing ? Base.IdDict{Any, Any}() : memo
-    # A container whose eltype admits any `Real` can hold the mapped leaves itself.
-    if Real <: eltype(x)
-        out = similar(x)
-        m[x] = out
-        changed = false
-        for i in eachindex(x)
-            isassigned(x, i) || continue
-            v = x[i]
-            nv = _map_duals(g, v, m)
-            out[i] = nv
-            changed |= nv !== v
-        end
-        if !changed
-            m[x] = x
-            return x
-        end
-        return out
+function _same_elements(a, b)
+    for i in eachindex(a, b)
+        isassigned(a, i) == isassigned(b, i) || return false
+        isassigned(a, i) && (a[i] === b[i] || return false)
     end
-    if _static_dual_type(x) === Any && _is_in_cycle(x)
-        out = similar(x, Any)
-        m[x] = out
-        for i in eachindex(x)
-            isassigned(x, i) || continue
-            out[i] = _map_duals(g, x[i], m)
-        end
-        return out
+    return true
+end
+
+function _fill_array!(out, tmp, x)
+    for i in eachindex(x)
+        isassigned(x, i) || continue
+        out[i] = tmp[i]
     end
-    out = map(v -> _map_duals(g, v, m), x)
-    if _static_dual_type(x) === Any && all(i -> out[i] === x[i], eachindex(x))
-        m[x] = x
-        return x
-    end
-    m[x] = out
     return out
 end
 
-function _map_duals(g::G, x::Union{Tuple, NamedTuple}, memo = nothing) where {G}
-    _static_dual_type(x) === Nothing && return x
-    need_memo = memo === nothing &&
-        (_static_dual_type(x) === Any || (!isbitstype(typeof(x)) && nfields(x) > 1))
-    m = need_memo ? Base.IdDict{Any, Any}() : memo
-    return map(v -> _map_duals(g, v, m), x)
-end
-
-function _map_duals(g::G, x::Base.ImmutableDict, memo = nothing) where {G}
-    _static_dual_type(x) === Nothing && return x
-    memo !== nothing && haskey(memo, x) && return memo[x]
-    if !_has_duals(x)
-        memo === nothing || (memo[x] = x)
-        return x
-    end
-    m = memo === nothing ? Base.IdDict{Any, Any}() : memo
-    entries = [(k, _map_duals(g, v, m)) for (k, v) in x]
-    isempty(entries) && return x
-    K = keytype(x)
-    V = mapreduce(e -> typeof(e[2]), promote_type, entries)
-    out = Base.ImmutableDict{K, V}()
-    for (k, v) in Iterators.reverse(entries)
-        out = Base.ImmutableDict{K, V}(out, k, v)
-    end
-    m[x] = out
-    return out
-end
-
-function _map_duals(g::G, x::AbstractDict, memo = nothing) where {G}
-    _static_dual_type(x) === Nothing && return x
-    memo !== nothing && haskey(memo, x) && return memo[x]
-    if !_has_duals(x)
-        memo === nothing || (memo[x] = x)
-        return x
-    end
-    m = memo === nothing ? Base.IdDict{Any, Any}() : memo
-    if Real <: valtype(x)
-        out = empty(x)
-        m[x] = out
-        for (k, v) in x
-            out[k] = _map_duals(g, v, m)
-        end
-        return out
-    end
-    if _static_dual_type(x) === Any && _is_in_cycle(x)
-        out = empty(x, keytype(x), Any)
-        m[x] = out
-        for (k, v) in x
-            out[k] = _map_duals(g, v, m)
-        end
-        return out
-    end
-    raw_vals = collect(values(x))
-    vals = _map_duals(g, raw_vals, m)
-    out = empty(x, keytype(x), eltype(vals))
-    m[x] = out
-    for (k, v) in zip(keys(x), vals)
+function _fill_dict!(out, entries)
+    for (k, v) in entries
         out[k] = v
     end
     return out
 end
 
-function _map_duals(g::G, x::SciMLBase.DespecializedParameters, memo = nothing) where {G}
-    return SciMLBase.DespecializedParameters(_map_duals(g, SciMLBase.unwrap_parameters(x), memo))
+function _alloc_cyclic_container(g::G, x::AbstractDict) where {G}
+    return empty(x, keytype(x), _strip_type(g, valtype(x)))
+end
+function _alloc_cyclic_container(g::G, x::AbstractArray) where {G}
+    return similar(x, _strip_type(g, eltype(x)))
+end
+
+function _narrow_array(x, tmp, ::Type{V_strip}) where {V_strip}
+    R = V_strip
+    ok = true
+    for i in eachindex(x)
+        isassigned(x, i) || continue
+        if !(tmp[i] isa R)
+            ok = false
+            break
+        end
+    end
+    if !ok
+        R = Union{}
+        n = 0
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            T = typeof(tmp[i])
+            if !(T <: R)
+                R = n < 4 ? Union{R, T} : typejoin(R, T)
+                n += 1
+            end
+        end
+        R === Union{} && (R = Any)
+    end
+    R === eltype(tmp) && return tmp
+    return _fill_array!(similar(x, R), tmp, x)
+end
+
+function _build_immutable_dict(::Type{K}, ::Type{V}, entries) where {K, V}
+    out = Base.ImmutableDict{K, V}()
+    for (k, v) in Iterators.reverse(entries)
+        out = Base.ImmutableDict{K, V}(out, k, v)
+    end
+    return out
+end
+
+_map_duals(g::G, x::Dual, state = nothing) where {G} = g(x)
+_map_duals(::G, x::Number, state = nothing) where {G} = x
+function _map_duals(g::G, x::Array{D, N}, state = nothing) where {G, D <: Dual, N}
+    state === nothing && return map(g, x)
+    isconcretetype(D) || return get!(() -> map(g, x), state.memo, x)
+    R = typeof(g(zero(D)))
+    return get!(state.memo, x) do
+        map(g, x)
+    end::Array{R, N}
+end
+function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
+    (state === nothing || isbitstype(typeof(x))) && return map(g, x)
+    RT = Core.Compiler.return_type(map, Tuple{G, typeof(x)})
+    if isconcretetype(RT)
+        return get!(state.memo, x) do
+            map(g, x)
+        end::RT
+    end
+    return get!(state.memo, x) do
+        map(g, x)
+    end
+end
+
+function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
+    _static_dual_type(x) === Nothing && return x
+    if state !== nothing
+        haskey(state.memo, x) && return state.memo[x]
+        if x in state.active
+            if !_has_duals(x)
+                state.memo[x] = x
+                return x
+            end
+            out = _alloc_cyclic_container(g, x)
+            state.memo[x] = out
+            return out
+        end
+    end
+    st = state === nothing ? _MapState() : state
+    # Immutable containers (e.g. `SVector{2, Real}`) must not pass through mutable `similar`.
+    if !ArrayInterface.can_setindex(x)
+        out = map(v -> _map_duals(g, v, st), x)
+        if _static_dual_type(x) === Any && _same_elements(out, x)
+            st.memo[x] = x
+            return x
+        end
+        st.memo[x] = out
+        return out
+    end
+    push!(st.active, x)
+    tmp = similar(x, Real <: eltype(x) ? eltype(x) : Any)
+    changed = false
+    try
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            v = x[i]
+            nv = _map_duals(g, v, st)
+            tmp[i] = nv
+            changed |= nv !== v
+        end
+    finally
+        delete!(st.active, x)
+    end
+    if haskey(st.memo, x)
+        out = st.memo[x]
+        out === x && return x
+        return _fill_array!(out, tmp, x)
+    end
+    if !changed && !(isempty(x) && !(Real <: eltype(x)) && _static_dual_type(x) !== Nothing)
+        st.memo[x] = x
+        return x
+    end
+    if Real <: eltype(x)
+        st.memo[x] = tmp
+        return tmp
+    end
+    out = _narrow_array(x, tmp, _strip_type(g, eltype(x)))
+    st.memo[x] = out
+    return out
+end
+
+function _map_duals(g::G, x::Union{Tuple, NamedTuple}, state = nothing) where {G}
+    _static_dual_type(x) === Nothing && return x
+    need_memo = state === nothing &&
+        (_static_dual_type(x) === Any || (!isbitstype(typeof(x)) && nfields(x) > 1))
+    st = need_memo ? _MapState() : state
+    return map(v -> _map_duals(g, v, st), x)
+end
+
+function _map_duals(g::G, x::Base.ImmutableDict, state = nothing) where {G}
+    _static_dual_type(x) === Nothing && return x
+    state !== nothing && haskey(state.memo, x) && return state.memo[x]
+    st = state === nothing ? _MapState() : state
+    K = keytype(x)
+    V_in = valtype(x)
+    if isempty(x)
+        V_out = V_in <: Dual ? (isconcretetype(V_in) ? typeof(g(zero(V_in))) : Any) :
+            _strip_type(g, V_in)
+        out = Base.ImmutableDict{K, V_out}()
+        st.memo[x] = out
+        return out
+    end
+    entries = Any[]
+    changed = false
+    for (k, v) in x
+        nv = _map_duals(g, v, st)
+        push!(entries, (k, nv))
+        changed |= nv !== v
+    end
+    if !changed
+        st.memo[x] = x
+        return x
+    end
+    V_out = _strip_type(g, V_in)
+    if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
+        V_out = mapreduce(e -> typeof(e[2]), promote_type, entries)
+    end
+    out = _build_immutable_dict(K, V_out, entries)
+    st.memo[x] = out
+    return out
+end
+
+function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
+    _static_dual_type(x) === Nothing && return x
+    if state !== nothing
+        haskey(state.memo, x) && return state.memo[x]
+        if x in state.active
+            if !_has_duals(x)
+                state.memo[x] = x
+                return x
+            end
+            out = _alloc_cyclic_container(g, x)
+            state.memo[x] = out
+            return out
+        end
+    end
+    st = state === nothing ? _MapState() : state
+    push!(st.active, x)
+    entries = Tuple{keytype(x), Any}[]
+    changed = false
+    try
+        for (k, v) in x
+            nv = _map_duals(g, v, st)
+            push!(entries, (k, nv))
+            changed |= nv !== v
+        end
+    finally
+        delete!(st.active, x)
+    end
+    if haskey(st.memo, x)
+        out = st.memo[x]
+        out === x && return x
+        return _fill_dict!(out, entries)
+    end
+    V_in = valtype(x)
+    if !changed && !(isempty(x) && !(Real <: V_in) && _static_dual_type(x) !== Nothing)
+        st.memo[x] = x
+        return x
+    end
+    V_out = _strip_type(g, V_in)
+    if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
+        V_out = isempty(entries) ? V_out :
+            mapreduce(e -> typeof(e[2]), promote_type, entries)
+    end
+    out = empty(x, keytype(x), V_out)
+    st.memo[x] = out
+    return _fill_dict!(out, entries)
+end
+
+function _map_duals(g::G, x::SciMLBase.DespecializedParameters, state = nothing) where {G}
+    return SciMLBase.DespecializedParameters(_map_duals(g, SciMLBase.unwrap_parameters(x), state))
 end
 
 const FD_PORTIONS = (
@@ -526,28 +642,28 @@ const FD_PORTIONS = (
     SciMLStructures.Constants(), SciMLStructures.Caches(), SciMLStructures.Input(),
 )
 
-function _map_duals(g::G, x, memo = nothing) where {G}
+function _map_duals(g::G, x, state = nothing) where {G}
     SciMLStructures.isscimlstructure(x) && _has_duals(x) || return x
-    memo !== nothing && haskey(memo, x) && return memo[x]
-    out = _map_portions(g, x, FD_PORTIONS, memo)
-    memo !== nothing && (memo[x] = out)
+    state !== nothing && haskey(state.memo, x) && return state.memo[x]
+    out = _map_portions(g, x, FD_PORTIONS, state)
+    state !== nothing && (state.memo[x] = out)
     return out
 end
 
-_map_portions(::G, x, ::Tuple{}, memo) where {G} = x
-function _map_portions(g::G, x, portions::Tuple, memo) where {G}
+_map_portions(::G, x, ::Tuple{}, state) where {G} = x
+function _map_portions(g::G, x, portions::Tuple, state) where {G}
     return _map_portions(
-        g, _map_portion(g, x, first(portions), memo), Base.tail(portions), memo
+        g, _map_portion(g, x, first(portions), state), Base.tail(portions), state
     )
 end
 
 # `hasportion` is optional in practice (`MTKParameters` omits it), so support for a
 # portion is read off `canonicalize`.
-function _map_portion(g::G, x, portion::S, memo) where {G, S}
+function _map_portion(g::G, x, portion::S, state) where {G, S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(x)}) || return x
     buf = SciMLStructures.canonicalize(portion, x)[1]
     _has_duals(buf) || return x
-    return SciMLStructures.replace(portion, x, _map_duals(g, buf, memo))
+    return SciMLStructures.replace(portion, x, _map_duals(g, buf, state))
 end
 
 # Remove the outermost Dual level of `x`.
@@ -739,7 +855,8 @@ function _build_dual_solution(
         prob, alg, sol, p, values_p, d, u = sol.u;
         alias_u0::Bool = false, postcondition = nothing
     )
-    partials = _has_duals(p) ? _root_partials(prob, sol, p, values_p, u, postcondition) :
+    partials = sol.retcode != SciMLBase.ReturnCode.InitialFailure && _has_duals(p) ?
+        _root_partials(prob, sol, p, values_p, u, postcondition) :
         _zero_partials(u, d)
     to_dual(x) = NonlinearSolveBase.nonlinearsolve_dual_solution(x, partials, d)
     to_dual(::Nothing) = nothing
@@ -765,6 +882,16 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
         alg, args...; kwargs...
     )
     newprob = _primal_problem(prob)
+    if newprob === nothing
+        ForwardDiff.can_dual(eltype(prob.u0)) || throw(
+            ArgumentError(lazy"Cannot create a dual over scalar type $(eltype(prob.u0))")
+        )
+        throw(
+            ArgumentError(
+                lazy"cannot strip ForwardDiff Duals from problem with u0::$(typeof(prob.u0)) and p::$(typeof(prob.p))"
+            )
+        )
+    end
     sol = _run_primal(solve, solve, newprob, alg, args...; kwargs...)
     d = _dual_zero(prob.p)
     d isa Dual || (d = _dual_zero(prob isa IntervalNonlinearProblem ? prob.tspan : prob.u0))
@@ -798,8 +925,15 @@ function NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob, f::F, u, p) where {F}
         du_cache = Utils.safe_similar(u)
         return ForwardDiff.jacobian(jac_f, du_cache, u)
     end
-    u isa Number && return ForwardDiff.derivative(Base.Fix2(f, p), u)
-    return ForwardDiff.jacobian(Base.Fix2(f, p), u)
+    g = Base.Fix2(f, p)
+    u isa Number && return ForwardDiff.derivative(g, u)
+    if u isa Array && eltype(u) <: AbstractFloat
+        YT = Core.Compiler.return_type(g, Tuple{typeof(u)})
+        if YT <: Array && isconcretetype(YT) && eltype(YT) === eltype(u)
+            return ForwardDiff.jacobian(g, u)::Matrix{eltype(u)}
+        end
+    end
+    return ForwardDiff.jacobian(g, u)
 end
 
 function NonlinearSolveBase.nonlinearsolve_dual_solution(
@@ -831,22 +965,64 @@ for algType in GENERAL_SOLVER_TYPES
     end
 end
 
+function _lift_to_dual_p(template::T, p) where {T}
+    p isa T && return p
+    if template isa Dual && p isa Real
+        return convert(T, p)
+    elseif template isa Base.ImmutableDict && p isa Base.ImmutableDict
+        K = keytype(template)
+        V = valtype(template)
+        entries = [
+            (k, haskey(template, k) ? _lift_to_dual_p(template[k], v) : convert(V, v))
+                for (k, v) in p
+        ]
+        return _build_immutable_dict(K, V, entries)
+    elseif template isa NamedTuple && p isa NamedTuple && keys(template) === keys(p)
+        return NamedTuple{keys(template)}(map(_lift_to_dual_p, values(template), values(p)))
+    elseif template isa Tuple && p isa Tuple && length(template) == length(p)
+        return map(_lift_to_dual_p, template, p)
+    elseif template isa AbstractArray
+        return convert(T, p)
+    elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
+        return _lift_portions(template, p, FD_PORTIONS)
+    end
+    return convert(T, p)
+end
+
+_lift_portions(template, p, ::Tuple{}) = p
+function _lift_portions(template, p, portions::Tuple)
+    return _lift_portions(
+        template, _lift_portion(template, p, first(portions)), Base.tail(portions)
+    )
+end
+
+function _lift_portion(template, p, portion::S) where {S}
+    hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(template)}) || return p
+    hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(p)}) || return p
+    tbuf = SciMLStructures.canonicalize(portion, template)[1]
+    pbuf = SciMLStructures.canonicalize(portion, p)[1]
+    (tbuf === template && pbuf === p) && return p
+    typeof(pbuf) === typeof(tbuf) && return p
+    _has_duals(tbuf) || return p
+    return SciMLStructures.replace(portion, p, _lift_to_dual_p(tbuf, pbuf))
+end
+
 function InternalAPI.reinit!(
         cache::NonlinearSolveForwardDiffCache, args...;
-        p = cache.p, u0 = nothing, kwargs...
+        p = cache.p, u0 = nothing, u = nothing, kwargs...
     )
     values_p = _strip_duals(p)
     _is_stripped(p, values_p) || throw(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
     )
-    # A Dual-free `p` converts to the Dual container type with zero partials.
-    dual_p = convert(typeof(cache.p), p)
+    # A Dual-free `p` lifts to the Dual container type with zero partials.
+    dual_p = _lift_to_dual_p(cache.p, p)
     u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
     if cache.native isa Val{true}
         state = convert(typeof(NonlinearSolveBase.get_u(cache.cache)), u0_state)
-        InternalAPI.reinit!(cache.cache; p = dual_p, u0 = state, kwargs...)
+        SciMLBase.reinit!(cache.cache, state; p = dual_p, kwargs...)
     else
-        InternalAPI.reinit!(cache.cache; p = values_p, u0 = _strip_duals(u0_state), kwargs...)
+        SciMLBase.reinit!(cache.cache, _strip_duals(u0_state); p = values_p, kwargs...)
     end
     cache.p = dual_p
     cache.values_p = values_p
@@ -1222,10 +1398,18 @@ function InternalAPI.forwarddiff_init(
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
         _supports_native_dual_stepping(alg_in)
-    cache = if native
-        primal(ad_prob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
+    if native
+        cache = primal(ad_prob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
+        if cache isa NonlinearSolveBase.NonlinearSolveNoInitCache
+            native = false
+            cache = _run_primal(
+                primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...
+            )
+        end
     else
-        _run_primal(primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
+        cache = _run_primal(
+            primal, init, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...
+        )
     end
     alg = alg_in === nothing ? cache.alg : alg_in
     return NonlinearSolveForwardDiffCache(

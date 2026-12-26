@@ -934,3 +934,204 @@ end
     @test NonlinearSolveBase.get_trace(cache) !== nothing
     @test NonlinearSolveBase.get_termination_cache(cache) !== nothing
 end
+
+
+struct ReinitTestStructP{T}
+    vals::T
+end
+SciMLStructures.isscimlstructure(::ReinitTestStructP) = true
+SciMLStructures.ismutablescimlstructure(::ReinitTestStructP) = false
+SciMLStructures.hasportion(::SciMLStructures.Tunable, ::ReinitTestStructP) = true
+function SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::ReinitTestStructP)
+    return (p.vals, v -> ReinitTestStructP(v), false)
+end
+function SciMLStructures.replace(::SciMLStructures.Tunable, p::ReinitTestStructP, v)
+    return ReinitTestStructP(v)
+end
+
+@testset "reinit! on NonlinearSolveNoInitCache preserves updated u0 and p" begin
+    T = typeof(ForwardDiff.Tag(identity, Float64))
+    d4 = ForwardDiff.Dual{T}(4.0, 1.0)
+    d9 = ForwardDiff.Dual{T}(9.0, 2.0)
+
+    for (p1, p2, f) in (
+            (d4, d9, (u, p) -> u^2 - p),
+            ([d4], [d9], (u, p) -> u^2 - p[1]),
+            ((; a = d4), (; a = d9), (u, p) -> u^2 - p.a),
+            (Base.ImmutableDict(:a => d4), Base.ImmutableDict(:a => d9), (u, p) -> u^2 - p[:a]),
+        )
+        for alg in (SimpleNewtonRaphson(), SimpleBroyden())
+            prob = NonlinearProblem{false}(f, 1.0, p1)
+            cache = init(prob, alg)
+            sol1 = solve!(cache)
+            @test ForwardDiff.value(sol1.u) ≈ 2.0 atol = 1.0e-10
+            @test ForwardDiff.partials(sol1.u, 1) ≈ 0.25 atol = 1.0e-10
+            SciMLBase.reinit!(cache, 1.0; p = p2)
+            sol2 = solve!(cache)
+            @test ForwardDiff.value(sol2.u) ≈ 3.0 atol = 1.0e-10
+            @test ForwardDiff.partials(sol2.u, 1) ≈ 1 / 3 atol = 1.0e-10
+        end
+    end
+end
+
+@testset "reinit! with primal p on ImmutableDict and SciMLStructures" begin
+    d4 = ForwardDiff.Dual{:reinit_t}(4.0, 1.0)
+
+    p1 = Base.ImmutableDict(:a => d4)
+    c1 = init(NonlinearProblem((u, p) -> [u[1]^2 - p[:a]], [1.0], p1), Broyden())
+    sol1 = solve!(c1)
+    @test ForwardDiff.value(only(sol1.u)) ≈ 2.0
+    @test ForwardDiff.partials(only(sol1.u), 1) ≈ 0.25
+    SciMLBase.reinit!(c1, [1.0]; p = Base.ImmutableDict(:a => 9.0))
+    sol2 = solve!(c1)
+    @test ForwardDiff.value(only(sol2.u)) ≈ 3.0
+    @test iszero(ForwardDiff.partials(only(sol2.u), 1))
+
+    c2 = init(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.vals[1]], [1.0], ReinitTestStructP([d4])),
+        Broyden(),
+    )
+    sol3 = solve!(c2)
+    @test ForwardDiff.value(only(sol3.u)) ≈ 2.0
+    @test ForwardDiff.partials(only(sol3.u), 1) ≈ 0.25
+    SciMLBase.reinit!(c2, [1.0]; p = ReinitTestStructP([9.0]))
+    sol4 = solve!(c2)
+    @test ForwardDiff.value(only(sol4.u)) ≈ 3.0
+    @test iszero(ForwardDiff.partials(only(sol4.u), 1))
+end
+
+@testset "Cyclic typed Dict, deep Dict chains, and empty ImmutableDict" begin
+    f_cyc(u, p::Dict{Symbol, Vector{Any}}) = u^2 - p[:v][2]
+    let d_cyc = Dict{Symbol, Vector{Any}}()
+        d_cyc[:v] = Any[d_cyc, ForwardDiff.Dual{:cyc_typed}(4.0, 1.0)]
+        @test NonlinearSolveBase.nodual_value(d_cyc) isa Dict{Symbol, Vector{Any}}
+    end
+    deriv = ForwardDiff.derivative(4.0) do a
+        d = Dict{Symbol, Vector{Any}}()
+        d[:v] = Any[d, a]
+        solve(NonlinearProblem{false}(f_cyc, 1.0, d), SimpleNewtonRaphson()).u
+    end
+    @test deriv ≈ 0.25 atol = 1.0e-10
+
+    d = ForwardDiff.Dual{:scale}(4.0, 1.0)
+    D = typeof(d)
+
+    any_chain = Dict{Symbol, Any}(:val => d)
+    for _ in 1:200
+        any_chain = Dict{Symbol, Any}(:next => any_chain)
+    end
+    stripped_any = NonlinearSolveBase.nodual_value(any_chain)
+    @test typeof(stripped_any) === Dict{Symbol, Any}
+    cur = stripped_any
+    for _ in 1:200
+        cur = cur[:next]
+    end
+    @test cur[:val] === 4.0
+
+    typed_chain = Dict{Symbol, Union{D, Float64, Dict}}(:val => d)
+    for _ in 1:50
+        typed_chain = Dict{Symbol, Union{D, Float64, Dict}}(:next => typed_chain)
+    end
+    stripped_typed = NonlinearSolveBase.nodual_value(typed_chain)
+    @test typeof(stripped_typed) === Dict{Symbol, Union{Float64, Dict}}
+    cur_t = stripped_typed
+    for _ in 1:50
+        cur_t = cur_t[:next]
+    end
+    @test cur_t[:val] === 4.0
+
+    imm_chain = Base.ImmutableDict{Symbol, Any}(:val, d)
+    for _ in 1:50
+        imm_chain = Base.ImmutableDict{Symbol, Any}(:next, imm_chain)
+    end
+    stripped_imm = NonlinearSolveBase.nodual_value(imm_chain)
+    @test typeof(stripped_imm) === Base.ImmutableDict{Symbol, Any}
+    cur_i = stripped_imm
+    for _ in 1:50
+        cur_i = cur_i[:next]
+    end
+    @test cur_i[:val] === 4.0
+
+    d_immu = ForwardDiff.Dual{:immu}(1.0, 1.0)
+    id_empty = Base.ImmutableDict{Symbol, typeof(d_immu)}()
+    @test typeof(NonlinearSolveBase.nodual_value(id_empty)) === Base.ImmutableDict{Symbol, Float64}
+    function rosenbrock_imm!(du, u, p)
+        du[1] = p.tunable[1] - u[1]
+        du[2] = 10.0 * (u[2] - u[1]^2)
+        return nothing
+    end
+    p_imm = (; tunable = [d_immu], extra = id_empty)
+    sol_imm = solve(
+        NonlinearProblem(rosenbrock_imm!, [-1.2, 1.0], p_imm), Broyden();
+        abstol = 1.0e-12, reltol = 1.0e-12,
+    )
+    @test ForwardDiff.partials.(sol_imm.u, 1) ≈ [1.0, 2.0] atol = 1.0e-10
+end
+
+@testset "Dual stripping preserves undef slots and immutable SVector{2, Real}" begin
+    d = ForwardDiff.Dual{:cyctest}(4.0, 1.0)
+    v = Vector{Union{Nothing, Vector{typeof(d)}}}(undef, 2)
+    v[2] = [d]
+    sv = NonlinearSolveBase.nodual_value(v)
+    @test !isassigned(sv, 1)
+    @test sv[2] == [4.0]
+    @test eltype(sv) <: Union{Nothing, Vector{Float64}}
+
+    s = SA{Real}[d, 2.0]
+    ss = NonlinearSolveBase.nodual_value(s)
+    @test ss isa SVector{2}
+    @test ss isa SVector{2, Float64}
+    @test ss == SA[4.0, 2.0]
+end
+
+@testset "InitialFailure via init/solve! skips IFT partials" begin
+    initprob = NonlinearProblem((v, p) -> v^2 + 1.0, 0.0)
+    data = SciMLBase.OverrideInitData(initprob, nothing, isol -> [1.0], nothing)
+    fn = NonlinearFunction((u, p) -> [u[1] - p.a]; initialization_data = data)
+    prob = NonlinearProblem(fn, [1.0], (; a = ForwardDiff.Dual{:fi_cmp}(2.0, 1.0)))
+
+    sol_direct = solve(prob, NewtonRaphson())
+    sol_cached = solve!(init(prob, NewtonRaphson()))
+    @test sol_direct.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test sol_cached.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test iszero(ForwardDiff.partials(only(sol_cached.u), 1))
+end
+
+@testset "Complex u0 + flat Dual p throws ArgumentError" begin
+    f_c(u, p) = [u[1] - p[1]]
+    jac_c(u, p) = reshape([one(u[1])], 1, 1)
+    for alg in (NewtonRaphson(), Broyden(), nothing)
+        prob = NonlinearProblem(
+            NonlinearFunction(f_c; jac = jac_c), [1.0 + 1.0im], [ForwardDiff.Dual{:c}(2.0, 1.0)]
+        )
+        @test_throws ArgumentError solve(prob, alg)
+    end
+end
+
+@testset "NonlinearSolveNoInitCache disables native Dual stepping" begin
+    T = typeof(ForwardDiff.Tag(identity, Float64))
+    d = ForwardDiff.Dual{T}(4.0, 1.0)
+    c = Ref(0)
+    f_cnt(u, p) = (c[] += 1; u^2 - p.a)
+    prob = NonlinearProblem{false}(f_cnt, 1.0, (; a = d))
+    c[] = 0
+    solve(prob, SimpleNewtonRaphson())
+    c_solve = c[]
+    c[] = 0
+    cache = init(prob, SimpleNewtonRaphson())
+    sol_c = solve!(cache)
+    c_cache = c[]
+    @test cache.native isa Val{false}
+    @test c_cache <= c_solve
+    @test ForwardDiff.value(sol_c.u) ≈ 2.0
+    @test ForwardDiff.partials(sol_c.u, 1) ≈ 0.25
+end
+
+@testset "Structured Dual SubArray inference" begin
+    d = ForwardDiff.Dual{typeof(ForwardDiff.Tag(identity, Float64))}(3.0, 1.0)
+    prob_view = NonlinearProblem{false}(
+        (u, p) -> u .^ 3 .+ u .- p.a, [1.0], (; a = view([d], 1:1), b = 2)
+    )
+    sol = @inferred solve(prob_view, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+end

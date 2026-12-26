@@ -172,4 +172,14 @@ Aqua.test_deps_compat(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
     for prob in (prob_dualp, prob_dualu0)
         @test all(isconcretetype, fieldtypes(typeof(init(prob, Broyden()))))
     end
+
+    d_jet = ForwardDiff.Dual{typeof(ForwardDiff.Tag(identity, Float64))}(3.0, 1.0)
+    prob_view = NonlinearProblem{false}(
+        (u, p) -> u .^ 3 .+ u .- p.a, [1.0], (; a = view([d_jet], 1:1), b = 2)
+    )
+    JET.test_opt(solve, Tuple{typeof(prob_view), typeof(Broyden())}; target_modules = targetmods)
+    prob_nt2 = NonlinearProblem(
+        (du, u, p) -> (du .= u .^ 3 .+ u .- p.a; nothing), [1.0], (; a = [d_jet], b = [2.0])
+    )
+    JET.test_opt(solve, Tuple{typeof(prob_nt2), typeof(Broyden())}; target_modules = targetmods)
 end

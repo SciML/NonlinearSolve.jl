@@ -968,7 +968,10 @@ function SciMLBase.reinit!(
         cache::NonlinearSolveNoInitCache, u0 = cache.prob.u0; p = cache.prob.p, kwargs...
     )
     p = _prepare_reinit_parameters(p, cache.prob.p)
-    cache.prob = SciMLBase.remake(cache.prob; u0, p)
+    cache.prob = SciMLBase.remake(
+        cache.prob; u0, p,
+        interpret_symbolicmap = !(p isa AbstractDict && cache.prob.p isa AbstractDict),
+    )
     cache.kwargs = merge(cache.kwargs, kwargs)
     return cache
 end
