@@ -11,6 +11,12 @@ quadratic!(du, u, p) = (du .= u .^ 2 .- p; nothing)
 u0 = JLArray([1.0, 2.0])
 @test_throws ErrorException u0[1]
 
+# JLArray has no dense factorizations (no native `lu`/`qr`, and LAPACK cannot take its
+# pointer), so every solve uses a Krylov method. This follows LinearSolve.jl's own
+# JLArray tests (test/Core/forwarddiff_gpu.jl), which use KrylovJL_GMRES for the same
+# reason.
+const linsolve = KrylovJL_GMRES()
+
 function test_quadratic(f, u0, alg)
     cache = init(NonlinearProblem(f, u0, 4.0), alg)
     sol = solve!(cache)
@@ -26,19 +32,17 @@ function test_quadratic(f, u0, alg)
 end
 
 @testset "$(nameof(f)), $(name)" for f in (quadratic, quadratic!), (name, alg) in (
-            "NewtonRaphson" => NewtonRaphson(),
-            "NewtonRaphson, ForwardDiff" => NewtonRaphson(autodiff = AutoForwardDiff()),
-            "NewtonRaphson, GMRES" => NewtonRaphson(linsolve = KrylovJL_GMRES()),
-            "TrustRegion" => TrustRegion(),
-            "TrustRegion, GMRES" => TrustRegion(
-                linsolve = KrylovJL_GMRES(), vjp_autodiff = AutoFiniteDiff()
+            "NewtonRaphson" => NewtonRaphson(; linsolve),
+            "NewtonRaphson, ForwardDiff" => NewtonRaphson(;
+                linsolve, autodiff = AutoForwardDiff()
             ),
-            "TrustRegion, Yuan" => TrustRegion(
-                radius_update_scheme = RadiusUpdateSchemes.Yuan,
+            "TrustRegion" => TrustRegion(; linsolve, vjp_autodiff = AutoFiniteDiff()),
+            "TrustRegion, Yuan" => TrustRegion(;
+                linsolve, radius_update_scheme = RadiusUpdateSchemes.Yuan,
                 vjp_autodiff = AutoFiniteDiff()
             ),
-            "TrustRegion, Bastin" => TrustRegion(
-                radius_update_scheme = RadiusUpdateSchemes.Bastin,
+            "TrustRegion, Bastin" => TrustRegion(;
+                linsolve, radius_update_scheme = RadiusUpdateSchemes.Bastin,
                 vjp_autodiff = AutoFiniteDiff()
             ),
         )
@@ -47,7 +51,7 @@ end
 
 @testset "Strided JLArray view" begin
     u = view(JLArray([1.0, 7.0, 2.0]), 1:2:3)
-    sol = solve(NonlinearProblem(quadratic, u, 4.0), NewtonRaphson())
+    sol = solve(NonlinearProblem(quadratic, u, 4.0), NewtonRaphson(; linsolve))
     @test sol.retcode == ReturnCode.Success
     @test Array(sol.u) ≈ [2.0, 2.0]
 end
@@ -62,7 +66,10 @@ end
 @testset "Coupled JLArray Newton Jacobian" begin
     n = 512
     u = JLArray(ones(n))
-    cache = init(NonlinearProblem(coupled, u, (1.0, 6.0)), NewtonRaphson())
+    cache = init(
+        NonlinearProblem(coupled, u, (1.0, 6.0)),
+        NewtonRaphson(; linsolve, concrete_jac = true)
+    )
     @test cache.jac_cache.autodiff isa AutoForwardDiff
     @test Array(cache.jac_cache(cache.u)) ≈ fill(1 / n, n, n) + 2I
     @test allowscalar(() -> warmed_jacobian_bytes(cache)) < 96 * 2^20
@@ -82,7 +89,7 @@ steep(u, p) = atan.(p .* (u .- 1))
     ad in (nothing, AutoForwardDiff()), scalar in (false, true)
 
     prob = NonlinearProblem(steep, JLArray([1 + 2.0^-42, 1 - 2.0^-42]), 2.0^40)
-    alg = NewtonRaphson(autodiff = ad)
+    alg = NewtonRaphson(; linsolve, autodiff = ad)
     sol = scalar ? allowscalar(() -> solve(prob, alg)) : solve(prob, alg)
     @test sol.retcode == ReturnCode.Success
     @test maximum(abs, sol.resid) < 1.0e-10
@@ -94,7 +101,8 @@ function guarded(u, p)
 end
 @testset "Bounded trust region, autodiff = $(ad)" for ad in (nothing, AutoForwardDiff())
     prob = NonlinearProblem(guarded, JLArray([1.0, 0.9]); lb = zeros(2), ub = ones(2))
-    sol = allowscalar(() -> solve(prob, BoundedTrustRegion(; autodiff = ad)))
+    alg = BoundedTrustRegion(; linsolve, autodiff = ad, vjp_autodiff = AutoFiniteDiff())
+    sol = allowscalar(() -> solve(prob, alg))
     @test sol.retcode == ReturnCode.Success
     @test Array(sol.u) ≈ [0.5, 0.5]
 end
@@ -102,5 +110,5 @@ end
 using PolyesterForwardDiff: PolyesterForwardDiff
 
 @testset "$(nameof(f)), NewtonRaphson, PolyesterForwardDiff" for f in (quadratic, quadratic!)
-    test_quadratic(f, u0, NewtonRaphson(autodiff = AutoPolyesterForwardDiff()))
+    test_quadratic(f, u0, NewtonRaphson(; linsolve, autodiff = AutoPolyesterForwardDiff()))
 end
