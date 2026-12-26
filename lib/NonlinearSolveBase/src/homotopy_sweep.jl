@@ -570,7 +570,7 @@ function _homotopy_sweep_init(
     u = copy(prob.u0)
     u_prev = copy(u)
     guess = copy(u)
-    virtual = Utils.safe_similar(u)
+    virtual = u isa Number ? u : Utils.safe_similar(u)
     fixλ = FixLambda(prob.f, λ)
     fλ = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
     inner_prob = NonlinearProblem{iip}(fλ, guess, prob.p)
