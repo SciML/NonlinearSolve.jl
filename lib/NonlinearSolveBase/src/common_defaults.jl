@@ -55,5 +55,5 @@ end
 get_tolerance(_, η, ::Type{T}) where {T} = get_tolerance(η, T)
 function get_tolerance(::Union{StaticArray, Number}, ::Nothing, ::Type{T}) where {T}
     # Rational numbers can throw an error if used inside GPU Kernels
-    return T(real(oneunit(T)) * (eps(real(one(T)))^(real(T)(0.8))))
+    return real(T)(real(oneunit(T)) * (eps(real(one(T)))^(real(T)(0.8))))
 end
