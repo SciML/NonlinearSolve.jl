@@ -5,6 +5,7 @@ function _to_unbounded(u, lb, ub)
     has_lb = isfinite(lb)
     has_ub = isfinite(ub)
     if has_lb && has_ub
+        lb == ub && return zero(float(promote_type(typeof(u), typeof(lb), typeof(ub))))
         return logit((u - lb) / (ub - lb))
     elseif has_lb
         return log(u - lb)
@@ -19,6 +20,7 @@ function _from_unbounded(t, lb, ub)
     has_lb = isfinite(lb)
     has_ub = isfinite(ub)
     if has_lb && has_ub
+        lb == ub && return oftype(lb + zero(t), lb)
         return lb + (ub - lb) * logistic(t)
     elseif has_lb
         return lb + exp(t)
@@ -31,6 +33,7 @@ end
 
 function _from_unbounded_derivative(t, lb, ub)
     if isfinite(lb) && isfinite(ub)
+        lb == ub && return zero(float(promote_type(typeof(t), typeof(lb), typeof(ub))))
         return (ub - lb) * logistic(t) * logistic(-t)
     elseif isfinite(lb)
         return exp(t)
