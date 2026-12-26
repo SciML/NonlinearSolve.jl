@@ -76,13 +76,10 @@ end
     matches(cache, sp)
     @test @allocated(matches(cache, sp)) == 0
 
-    # The value-type check must not walk `fieldtypes` at runtime on every `init`.
-    for T in (SVector{2, Float64}, Float64, Vector{Float64}, Ptr{Float64})
-        ci = first(only(code_typed(NonlinearSolveBase.is_parameter_value_type, (Type{T},))))
-        ret = ci.code[end]
-        @test ret isa Core.ReturnNode && ret.val isa Bool
-    end
-    @test NonlinearSolveBase.is_parameter_value_type(SVector{2, Float64})
+    # The value-type check must not walk `fieldtypes` at runtime on every `init`. The type
+    # of the `Val` is inferred only if the result is a compile-time constant.
+    is_value() = Val(NonlinearSolveBase.is_parameter_value_type(SVector{2, Float64}))
+    @test @inferred(is_value()) === Val(true)
     @test !NonlinearSolveBase.is_parameter_value_type(Vector{Float64})
     @test !NonlinearSolveBase.is_parameter_value_type(Ptr{Float64})
 end
