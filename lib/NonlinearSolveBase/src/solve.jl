@@ -987,6 +987,14 @@ function CommonSolve.solve!(cache::NonlinearSolveNoInitCache)
 end
 
 
+function CommonSolve.step!(cache::NonlinearSolveNoInitCache, args...; kwargs...)
+    throw(
+        ArgumentError(
+            "$(nameof(typeof(cache.alg))) does not support `step!`. Use an algorithm that supports stepping, such as `NewtonRaphson()`."
+        )
+    )
+end
+
 function _solve_without_solution!(cache::NonlinearSolveNoInitCache)
     return CommonSolve.solve!(cache)
 end
