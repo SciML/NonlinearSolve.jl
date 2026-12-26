@@ -2,10 +2,6 @@ module Impl
 
     using ..BracketingNonlinearSolve: same_signs
 
-    prevfloat_tdir(x, x0, x1) = ifelse(x1 > x0, prevfloat(x), nextfloat(x))
-    nextfloat_tdir(x, x0, x1) = ifelse(x1 > x0, nextfloat(x), prevfloat(x))
-    max_tdir(a, b, x0, x1) = ifelse(x1 > x0, max(a, b), min(a, b))
-
     @inline function bracket(a, fa, b, fb, c, fc)
         if iszero(fc)
             return a, fa, b, fb, c, fc
@@ -14,12 +10,6 @@ module Impl
         else
             return a, fa, c, fc, b, fb
         end
-    end
-
-    function bracket(f::F, a, b, c) where {F}
-        fa, fb, fc = f(a), f(b), f(c)
-        ā, _, b̄, _, d, _ = bracket(a, fa, b, fb, c, fc)
-        return ā, b̄, d
     end
 
     @inline function newton_quadratic(a, fa, b, fb, d, fd, k)
@@ -44,10 +34,6 @@ module Impl
         return rᵢ₋₁
     end
 
-    function newton_quadratic(f::F, a, b, d, k) where {F}
-        return newton_quadratic(a, f(a), b, f(b), d, f(d), k)
-    end
-
     @inline function ipzero(a, fa, b, fb, c, fc, d, fd)
         Q₁₁ = (c - d) * fc / (fd - fc)
         Q₂₁ = (b - c) * fb / (fc - fb)
@@ -60,10 +46,6 @@ module Impl
         Q₃₃ = (D₃₂ - Q₂₂) * fa / (fd - fa)
 
         return a + Q₃₁ + Q₃₂ + Q₃₃
-    end
-
-    function ipzero(f::F, a, b, c, d) where {F}
-        return ipzero(a, f(a), b, f(b), c, f(c), d, f(d))
     end
 
 end
