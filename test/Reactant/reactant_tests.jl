@@ -34,6 +34,51 @@ end
     @test Float32(result) == 6.0f0
 end
 
+mutable struct FrozenParam{A}
+    const value::A
+end
+
+mutable struct FrozenCycle{A}
+    const value::A
+    next::Ref{FrozenCycle{A}}
+end
+
+@testset "Dealiasing preserves shared and cyclic const-field objects" begin
+    function copy_cycle(value)
+        node = FrozenCycle(value, Ref{FrozenCycle{typeof(value)}}())
+        node.next[] = node
+        link, a, b = NonlinearSolveBase.dealias_traced!((node.next, node, node))
+        a.value .+= 1
+        return a === b, a.next === link && link[] === a, node.next[] === node, b.value, node.value
+    end
+    shared, cycle, original_cycle, updated, original = Reactant.@jit copy_cycle(
+        Reactant.to_rarray(Float32[2])
+    )
+    @test Bool(shared)
+    @test Bool(cycle)
+    @test Bool(original_cycle)
+    @test Array(updated) == Float32[3]
+    @test Array(original) == Float32[2]
+end
+
+@testset "Compiled Newton with a const parameter field" begin
+    f(u, p) = u .- p.value
+    jac(u, p) = Diagonal(one.(u))
+    function solve_frozen(u, p)
+        return solve(NonlinearProblem(NonlinearFunction(f; jac), u, p), NewtonRaphson())
+    end
+    u, target = Float32[1], Float32[2]
+    p = FrozenParam(Reactant.to_rarray(target))
+    field = p.value
+    host = solve_frozen(u, FrozenParam(target))
+    compiled = Reactant.@jit solve_frozen(Reactant.to_rarray(u), p)
+    @test host.retcode == compiled.retcode == ReturnCode.Success
+    @test Array(compiled.u) == host.u == Float32[2]
+    @test Array(compiled.resid) == host.resid == Float32[0]
+    @test p.value === field
+    @test Array(p.value) == Float32[2]
+end
+
 f(u, p) = u .* u .- p
 jac(u, p) = reshape(2 .* u, :, 1) .* Float32[1 0; 0 1]
 nonlinear_function = NonlinearFunction(f; jac)
