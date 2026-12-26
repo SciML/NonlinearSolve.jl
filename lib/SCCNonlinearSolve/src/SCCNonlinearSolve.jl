@@ -32,6 +32,62 @@ function SCCAlg(; nlalg = nothing, linalg = nothing, store_original = Val(false)
     return SCCAlg(nlalg, linalg, store_original)
 end
 
+struct InitializationBlockAlg{AD, B}
+    autodiff::AD
+    block_algs::B
+end
+
+function _select_block_alg(block, autodiff)
+    block isa LinearProblem && return nothing
+    return NonlinearSolveBase.initialization_alg(block, autodiff)
+end
+
+function _select_block_algs(probs::Tuple, autodiff)
+    algs = map(block -> _select_block_alg(block, autodiff), probs)
+    for i in eachindex(probs)
+        !(probs[i] isa LinearProblem) && algs[i] === nothing && return nothing
+    end
+    return algs
+end
+
+function _select_block_algs(probs::AbstractVector, autodiff)
+    algs = Vector{Any}(undef, length(probs))
+    for i in eachindex(probs)
+        block = probs[i]
+        alg = _select_block_alg(block, autodiff)
+        !(block isa LinearProblem) && alg === nothing && return nothing
+        algs[i] = alg
+    end
+    return map(identity, algs)
+end
+
+# Returns `nothing` when any nonlinear block has no registered selector; mixed
+# supported and unsupported blocks fall back together to the main solve's algorithm.
+function NonlinearSolveBase.initialization_alg(prob::SciMLBase.SCCNonlinearProblem, autodiff)
+    block_algs = _select_block_algs(prob.probs, autodiff)
+    block_algs === nothing && return nothing
+    return SCCAlg(; nlalg = InitializationBlockAlg(autodiff, block_algs))
+end
+
+# A `HomotopyProblem` block (e.g. a Modelica `homotopy` operator block from ModelingToolkit)
+# is solved by continuation, not by the SCC's nonlinear algorithm directly: that algorithm
+# would only solve the block's target-λ system (see
+# `solve(::HomotopyProblem, ::AbstractNonlinearSolveAlgorithm)`). It is threaded in as the
+# *inner corrector* instead, so its autodiff / linear-solver choices are honored while the
+# block is swept from `simplified` to `actual`.
+@inline function __block_alg(nlalg, prob, idx::Int)
+    nlalg isa InitializationBlockAlg && return nlalg.block_algs[idx]
+    return __block_alg(nlalg, prob)
+end
+
+function __block_alg(nlalg, prob)
+    nlalg isa InitializationBlockAlg &&
+        return NonlinearSolveBase.initialization_alg(prob, nlalg.autodiff)
+    prob isa SciMLBase.HomotopyProblem &&
+        return NonlinearSolveBase.HomotopyPolyAlgorithm(; inner = nlalg)
+    return nlalg
+end
+
 function CommonSolve.solve(
         prob::SciMLBase.SCCNonlinearProblem;
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
@@ -91,7 +147,7 @@ function CommonSolve.init(
     prob = __scc_apply_overrides(prob, u0, p)
     concrete_prob = __scc_concretize(prob)
     return SCCNonlinearCache(
-        prob, concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1
+        prob, concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1, nothing
     )
 end
 
@@ -143,34 +199,28 @@ probvec(prob::LinearProblem) = prob.b
 iteratively_build_sols(alg, sols; kwargs...) = sols
 
 function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
+    return _solve_single_scc(
+        alg, __block_alg(alg.nlalg, prob), prob, explicitfun, sols; kwargs...
+    )
+end
+
+function _solve_single_scc(alg, blockalg, prob, explicitfun, sols; kwargs...)
     SciMLBase.invoke_with_despecialized_parameters(
         explicitfun, (prob.p, sols)
     )
 
     _sol = if prob isa SciMLBase.LinearProblem
-        A = prob.A
-        b = prob.b
         # `remake` to recalculate `A` and `b` based on updated parameters from `explicitfun`.
         # Pass `A` and `b` to avoid unnecessarily copying them.
-        sol = SciMLBase.solve(SciMLBase.remake(prob; A, b), alg.linalg; kwargs...)
+        linprob = SciMLBase.remake(prob; prob.A, prob.b)
+        sol = SciMLBase.solve(linprob, alg.linalg; kwargs...)
         # LinearSolution may have resid=nothing, so compute it: resid = A*u - b
-        resid = isnothing(sol.resid) ? A * sol.u - b : sol.resid
+        resid = isnothing(sol.resid) ? linprob.A * sol.u - linprob.b : sol.resid
         nlprob = NonlinearProblem{true}(Returns(nothing), sol.u, prob.p)
         SciMLBase.strip_solution(
             SciMLBase.build_solution(nlprob, nothing, sol.u, resid; sol.retcode)
         )
     else
-        # A `HomotopyProblem` block (e.g. a Modelica `homotopy` operator block from
-        # ModelingToolkit) is solved by continuation, not by the SCC's nonlinear algorithm
-        # directly: that algorithm would only solve the block's target-λ system (see
-        # `solve(::HomotopyProblem, ::AbstractNonlinearSolveAlgorithm)`). It is threaded in
-        # as the *inner corrector* instead, so its autodiff / linear-solver choices are
-        # honored while the block is swept from `simplified` to `actual`.
-        blockalg = if prob isa SciMLBase.HomotopyProblem
-            NonlinearSolveBase.HomotopyPolyAlgorithm(; inner = alg.nlalg)
-        else
-            alg.nlalg
-        end
         sol = SciMLBase.solve(prob, blockalg; kwargs...)
         SciMLBase.strip_solution(
             SciMLBase.build_solution(
@@ -201,7 +251,11 @@ function iteratively_build_sols(
     ST = __scc_vector_sol_type(probs)
     sols = Vector{ST}(undef, length(probs))
     for i in eachindex(probs)
-        sols[i] = solve_single_scc(alg, probs[i], explicitfuns[i], view(sols, 1:(i - 1)); kwargs...)::ST
+        block = probs[i]
+        blockalg = __block_alg(alg.nlalg, block, i)
+        sols[i] = _solve_single_scc(
+            alg, blockalg, block, explicitfuns[i], view(sols, 1:(i - 1)); kwargs...
+        )::ST
     end
     return sols
 end
@@ -209,8 +263,8 @@ end
 @generated function iteratively_build_sols(alg, probs::Tuple, explicitfuns::Tuple, ::Val{N}; kwargs...) where {N}
     return quote
         Base.Cartesian.@nexprs $N i -> begin
-            prob_i = solve_single_scc(
-                alg, probs[i], explicitfuns[i],
+            prob_i = _solve_single_scc(
+                alg, __block_alg(alg.nlalg, probs[i], i), probs[i], explicitfuns[i],
                 Base.Cartesian.@ntuple((i - 1), j -> prob_j); kwargs...
             )
         end
@@ -225,18 +279,19 @@ function iteratively_build_sols(alg, sols, (prob, explicitfun), args...; kwargs.
     )
 
     _sol = if prob isa SciMLBase.LinearProblem
-        A = prob.A
-        b = prob.b
         # `remake` to recalculate `A` and `b` based on updated parameters from `explicitfun`.
         # Pass `A` and `b` to avoid unnecessarily copying them.
-        sol = SciMLBase.solve(SciMLBase.remake(prob; A, b), alg.linalg; kwargs...)
+        linprob = SciMLBase.remake(prob; prob.A, prob.b)
+        sol = SciMLBase.solve(linprob, alg.linalg; kwargs...)
         # LinearSolution may have resid=nothing, so compute it: resid = A*u - b
-        resid = isnothing(sol.resid) ? A * sol.u - b : sol.resid
+        resid = isnothing(sol.resid) ? linprob.A * sol.u - linprob.b : sol.resid
         SciMLBase.build_linear_solution(
             alg.linalg, sol.u, resid, nothing; sol.retcode
         )
     else
-        sol = SciMLBase.solve(prob, alg.nlalg; kwargs...)
+        sol = SciMLBase.solve(
+            prob, __block_alg(alg.nlalg, prob, length(sols) + 1); kwargs...
+        )
         SciMLBase.build_solution(prob, nothing, sol.u, sol.resid; sol.retcode)
     end
 
@@ -327,6 +382,26 @@ block's own `explicitfuns!` receives.
     are chunked and distributed across blocks, and the `parameters_alias`
     requirement on `p`) before resetting progress on the updated problem.
 
+Zygote and ForwardDiff can differentiate the first `step!` on a fresh or
+reinitialized tuple-backed cache when the block solve supports the backend.
+The default ChainRules step rules reject vector-backed caches and caches
+with recorded block solutions. ForwardDiff rejects dual values when advancing
+a vector-backed or partly stepped cache. Enzyme rejects AD through `step!`
+for all cache states.
+
+Differentiate `solve!` on a fresh or reinitialized cache to include every block
+in the derivative. Differentiating `solve!` with Zygote or Enzyme
+throws an `ArgumentError` when the cache holds block solutions recorded before the
+differentiated call, because their derivatives are not available. Blocks solved
+earlier within the same differentiated call are included in the derivative. Zygote
+throws even if no derivative with respect to the cache is requested; wrap the call in
+`ChainRulesCore.ignore_derivatives` to treat such a cache as a constant.
+
+`ChainRulesCore.rrule(solve!, cache)` returns `nothing` for a fresh cache, so AD
+engines trace `solve!` or use a more specific downstream rule, and throws the same
+error once the cache has recorded block solutions. Differentiating `solve!` on a
+vector-backed cache requires an AD backend or rule that handles array mutation.
+
 Does not support symbolic indexing or state access mid-solve (consistent with
 `SteadyStateDiffEq.jl`'s analogous `SteadyStateSCCCache`, which has the same
 block-sequential structure and the same limitation).
@@ -340,21 +415,59 @@ mutable struct SCCNonlinearCache{A, K}
     const kwargs::K
     sols
     idx::Int
+    # Identifies the differentiated call that recorded `sols`, or `nothing`.
+    ad_trace
 end
+
+function _step_ad_error()
+    throw(ArgumentError("Differentiating step! on an SCCNonlinearCache is unsupported. Differentiate solve! on a fresh or reinitialized cache instead."))
+end
+
+function _solve_ad_error()
+    throw(ArgumentError("Differentiating solve! on an SCCNonlinearCache with recorded block solutions is unsupported, including a completed cache. Call reinit!(cache) and differentiate solve! on the fresh cache."))
+end
+
+_has_recorded_sols(cache) = cache.idx != 1 || !isempty(cache.sols)
+
+# AD extensions hook these to reject block solutions recorded outside the current trace.
+# The write keeps the compiler from removing the call before Enzyme can apply its rule.
+function _check_solve_ad(cache)
+    cache.ad_trace = nothing
+    return nothing
+end
+
+function _check_solve_ad(cache, trace)
+    _has_recorded_sols(cache) && cache.ad_trace !== trace && _solve_ad_error()
+    cache.ad_trace = trace
+    return nothing
+end
+
+_check_step_ad(cache) = nothing
+_check_step_duals(x) = nothing
 
 function SciMLBase.step!(cache::SCCNonlinearCache, args...; kwargs...)
-    return _scc_step!(cache, cache.prob; kwargs...)
+    _check_step_ad(cache)
+    return _scc_step!(cache, cache.prob, Val(true); kwargs...)
 end
 
-function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem; kwargs...)
+function _scc_step!(
+        cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem,
+        ::Val{check_ad} = Val(false); kwargs...
+    ) where {check_ad}
     probs = prob.probs
     cache.idx > length(probs) && return cache
     i = cache.idx
+    block = probs[i]
+    check_step_duals = check_ad && (probs isa AbstractVector || i != 1 || !isempty(cache.sols))
+    if check_step_duals
+        _check_step_duals((prob.p, values(cache.kwargs), values(kwargs), block.p, probvec(block)))
+    end
     sols_so_far = probs isa Tuple ? cache.sols : view(cache.sols, 1:(i - 1))
-    _sol = solve_single_scc(
-        cache.alg, probs[i], prob.explicitfuns![i], sols_so_far;
-        cache.kwargs..., kwargs...
+    _sol = _solve_single_scc(
+        cache.alg, __block_alg(cache.alg.nlalg, block, i), block, prob.explicitfuns![i],
+        sols_so_far; cache.kwargs..., kwargs...
     )
+    check_step_duals && _check_step_duals(_sol.u)
     if probs isa Tuple
         cache.sols = (cache.sols..., _sol)
     else
@@ -364,7 +477,10 @@ function _scc_step!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProble
     return cache
 end
 
-CommonSolve.solve!(cache::SCCNonlinearCache) = _scc_solve!(cache, cache.prob)
+function CommonSolve.solve!(cache::SCCNonlinearCache)
+    _check_solve_ad(cache)
+    return _scc_solve!(cache, cache.prob)
+end
 
 function _scc_solve!(cache::SCCNonlinearCache, prob::SciMLBase.SCCNonlinearProblem)
     probs = prob.probs
@@ -418,6 +534,7 @@ function SciMLBase.reinit!(
     cache.prob = prob
     cache.sols = sols
     cache.idx = 1
+    cache.ad_trace = nothing
     return cache
 end
 
