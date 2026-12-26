@@ -19,6 +19,7 @@ run_tests(;
         @safetestset "Native bounded methods" include("native_bounded_tests.jl")
         include("rootfind_tests.jl")
         include("sparsity_tests.jl")
+        @safetestset "Dual number states" include("dual_state_tests.jl")
         @safetestset "SciMLOperator Jacobians" include("operator_jacobian.jl")
         return @safetestset "JLArray default AD without scalar indexing" include("jlarray_autodiff_tests.jl")
     end,

@@ -236,13 +236,13 @@ function _more_augmented_operator(state::_MoreOpState, u, fu)
     return FunctionOperator(
         (w, x, _, p, t) -> begin
             mul!(@view(w[1:m]), state.J, x)
-            @views @. w[(m + 1):(m + n)] = sqrt(state.λ) * x
+            @views @. w[(m + 1):(m + n)] = Utils.sqrt_or_zero(state.λ) * x
             return w
         end,
         Vector{T}(undef, n), Vector{T}(undef, m + n);
         op_adjoint = (w, y, _, p, t) -> begin
             mul!(w, state.J', @view(y[1:m]))
-            @views @. w += sqrt(state.λ) * y[(m + 1):(m + n)]
+            @views @. w += Utils.sqrt_or_zero(state.λ) * y[(m + 1):(m + n)]
             return w
         end,
         isconstant = true, islinear = true
@@ -1332,7 +1332,7 @@ function _more_augmented_system(J_::AbstractMatrix, λ, dtd, buf, fu, u)
     fill!(blk, zero(eltype(buf)))
     if ArrayInterface.fast_scalar_indexing(buf)
         @inbounds for j in 1:n
-            blk[j, j] = sqrt(λ) * (dtd === nothing ? one(λ) : sqrt(dtd[j]))
+            blk[j, j] = Utils.sqrt_or_zero(λ) * (dtd === nothing ? one(λ) : sqrt(dtd[j]))
         end
     else
         blk .+= _more_damping_block(J_, λ, dtd)
@@ -1346,15 +1346,15 @@ end
 function _more_damping_block(J_::StaticArray, λ, dtd)
     n = size(J_, 2)
     T = promote_type(eltype(J_), typeof(λ))
-    return dtd === nothing ? sqrt(λ) * SMatrix{n, n, T}(LinearAlgebra.I) :
-        SMatrix{n, n, T}(Diagonal(SVector{n, T}(sqrt.(λ .* dtd))))
+    return dtd === nothing ? Utils.sqrt_or_zero(λ) * SMatrix{n, n, T}(LinearAlgebra.I) :
+        SMatrix{n, n, T}(Diagonal(SVector{n, T}(Utils.sqrt_or_zero.(λ .* dtd))))
 end
 function _more_damping_block(J_::AbstractMatrix, λ, dtd)
     n = size(J_, 2)
     T = promote_type(eltype(J_), typeof(λ))
     # `similar(J_)` keeps the diagonal's storage on `J_`'s device
     d = dtd === nothing ? fill!(similar(J_, T, n), one(T)) : sqrt.(dtd)
-    return sqrt(λ) * Diagonal(d)
+    return Utils.sqrt_or_zero(λ) * Diagonal(d)
 end
 
 function _more_augmented_rhs!(rhs, fu)
