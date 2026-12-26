@@ -74,6 +74,7 @@ function InternalAPI.init(
         alias_J::Bool = true, shared::Val = Val(1),
         kwargs...
     )
+    J = unwrap_matrix_operator(J)
     length(fu) != length(u) &&
         @assert pre_inverted isa Val{false} "Precomputed Inverse for Non-Square Jacobian doesn't make sense."
 
@@ -237,6 +238,7 @@ function InternalAPI.solve!(
     δu = SciMLBase.get_du(cache, idx)
     skip_solve && return DescentResult(; δu)
 
+    J = unwrap_matrix_operator(J)
     recompute_A = idx === Val(1)
 
     @static_timeit cache.timer "dampen" begin
@@ -345,6 +347,11 @@ function InternalAPI.solve!(
     set_du!(cache, δu, idx)
     return DescentResult(; δu)
 end
+
+# The damped systems are built from the entries of `J`. A `MatrixOperator` already holds a
+# matrix, so use that directly.
+unwrap_matrix_operator(J) = J
+unwrap_matrix_operator(J::MatrixOperator) = J.A
 
 dampen_jacobian!!(::Any, J::Union{AbstractSciMLOperator, Number}, D) = J + D
 

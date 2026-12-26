@@ -48,3 +48,29 @@ end
     @test SciMLBase.successful_retcode(sol)
     @test all(x -> abs(x - sqrt(2)) < 1.0e-8, sol.u)
 end
+
+@testset "damped solvers accept a MatrixOperator" begin
+    f!(F, z, p) = (F[1] = z[1]^2 + z[2] - 3; F[2] = z[2]^2 - z[1] - 3; nothing)
+    jac!(J::MatrixOperator, z, p) = jac!(J.A, z, p)
+    jac!(J, z, p) = (J[1, 1] = 2z[1]; J[1, 2] = 1; J[2, 1] = -1; J[2, 2] = 2z[2]; nothing)
+    algs = (
+        LevenbergMarquardt(), LevenbergMarquardt(linsolve = QRFactorization()),
+        LevenbergMarquardt(linsolve = CholeskyFactorization()),
+        LevenbergMarquardt(linsolve = KrylovJL_GMRES()),
+        PseudoTransient(alpha_initial = 10.0),
+        PseudoTransient(alpha_initial = 10.0, linsolve = QRFactorization()),
+        PseudoTransient(alpha_initial = 10.0, linsolve = KrylovJL_GMRES()),
+    )
+    for alg in algs
+        op_prob, mat_prob = map((MatrixOperator(zeros(2, 2)), zeros(2, 2))) do jac_prototype
+            NonlinearProblem(NonlinearFunction(f!; jac = jac!, jac_prototype), [2.0, 3.0])
+        end
+        mat_sol = solve(mat_prob, alg)
+        for _ in 1:2
+            op_sol = solve(op_prob, alg)
+            @test SciMLBase.successful_retcode(op_sol)
+            @test op_sol.u ≈ [1.0, 2.0]
+            @test op_sol.stats.nsteps == mat_sol.stats.nsteps
+        end
+    end
+end
