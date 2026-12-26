@@ -275,9 +275,9 @@ function InternalAPI.solve!(
                 )
                 if Utils.can_setindex(cache.J)
                     copyto!(@view(cache.J[1:size(J, 1), :]), J)
-                    cache.J[(size(J, 1) + 1):end, :] .= Utils.sqrt_or_zero.(D)
+                    cache.J[(size(J, 1) + 1):end, :] .= sqrt(D)
                 else
-                    cache.J = Utils.faster_vcat(J, Utils.sqrt_or_zero.(D))
+                    cache.J = Utils.faster_vcat(J, sqrt(D))
                 end
             end
             A = cache.J

@@ -101,12 +101,6 @@ end
 apply_norm(f::F, x) where {F} = standardize_norm(f)(x)
 apply_norm(f::F, x, y) where {F} = norm_op(standardize_norm(f), +, x, y)
 
-# A dual number has a NaN derivative in `sqrt(0)`. An entry that is always zero has none.
-function sqrt_or_zero(x)
-    y = sqrt(x)
-    return ifelse(iszero(x), zero(y), y)
-end
-
 convert_real(::Type{T}, ::Nothing) where {T} = nothing
 convert_real(::Type{T}, x) where {T} = real(T(x))
 

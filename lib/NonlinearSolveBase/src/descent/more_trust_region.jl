@@ -1330,9 +1330,10 @@ function _more_augmented_system(J_::AbstractMatrix, λ, dtd, buf, fu, u)
     copyto!(@view(buf[1:m, :]), J_)
     blk = @view(buf[(m + 1):(m + n), :])
     fill!(blk, zero(eltype(buf)))
+    iszero(λ) && return buf
     if ArrayInterface.fast_scalar_indexing(buf)
         @inbounds for j in 1:n
-            blk[j, j] = Utils.sqrt_or_zero(λ) * (dtd === nothing ? one(λ) : sqrt(dtd[j]))
+            blk[j, j] = sqrt(λ) * (dtd === nothing ? one(λ) : sqrt(dtd[j]))
         end
     else
         blk .+= _more_damping_block(J_, λ, dtd)
@@ -1354,7 +1355,7 @@ function _more_damping_block(J_::AbstractMatrix, λ, dtd)
     T = promote_type(eltype(J_), typeof(λ))
     # `similar(J_)` keeps the diagonal's storage on `J_`'s device
     d = dtd === nothing ? fill!(similar(J_, T, n), one(T)) : sqrt.(dtd)
-    return Utils.sqrt_or_zero(λ) * Diagonal(d)
+    return sqrt(λ) * Diagonal(d)
 end
 
 function _more_augmented_rhs!(rhs, fu)
