@@ -40,6 +40,9 @@ function SciMLBase.__solve(
         prob::ImmutableNonlinearProblem, alg::SimpleLimitedMemoryBroyden,
         args...; termination_condition = nothing, verbose = NonlinearVerbosity(), kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("SimpleLimitedMemoryBroyden is not supported under Reactant compilation; use SimpleBroyden().")
+    )
     if prob.u0 isa SArray
         if termination_condition === nothing ||
                 termination_condition isa NonlinearSolveBase.AbsNormTerminationMode
@@ -153,6 +156,9 @@ end
 function internal_static_solve(
         prob::ImmutableNonlinearProblem{<:SArray}, alg::SimpleLimitedMemoryBroyden, args...;
         abstol = nothing, maxiters = 1000, kwargs...
+    )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("SimpleLimitedMemoryBroyden is not supported under Reactant compilation; use SimpleBroyden().")
     )
     x = prob.u0
     fx = NLBUtils.evaluate_f(prob, x)

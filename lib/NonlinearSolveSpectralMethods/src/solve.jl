@@ -131,6 +131,13 @@ function SciMLBase.__init(
         maxtime = nothing, verbose = NonlinearVerbosity(),
         initializealg = NonlinearSolveBase.NonlinearSolveDefaultInit(), kwargs...
     )
+    if NonlinearSolveBase.within_compile()
+        throw(
+            ArgumentError(
+                "DFSane does not yet integrate the traced non-monotone line search under Reactant compilation."
+            )
+        )
+    end
     if haskey(kwargs, :alias_u0)
         alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = kwargs[:alias_u0])
     end

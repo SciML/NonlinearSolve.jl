@@ -7,6 +7,9 @@ end
 function _run_initialization!(cache, ::NonlinearSolveDefaultInit, prob, isinplace::Bool)
     if SciMLBase.has_initialization_data(prob.f) &&
             prob.f.initialization_data isa SciMLBase.OverrideInitData
+        ReactantCore.within_compile() && throw(
+            ArgumentError("Auxiliary initialization (OverrideInitData) is not supported under Reactant compilation.")
+        )
         return _run_initialization!(cache, SciMLBase.OverrideInit(), prob, isinplace)
     end
     return cache, true
@@ -15,6 +18,9 @@ end
 function _run_initialization!(
         cache, initalg::SciMLBase.OverrideInit, prob,
         isinplace::Bool
+    )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("OverrideInit auxiliary initialization is not supported under Reactant compilation.")
     )
     if cache isa AbstractNonlinearSolveCache && isdefined(cache.alg, :autodiff)
         autodiff = cache.alg.autodiff

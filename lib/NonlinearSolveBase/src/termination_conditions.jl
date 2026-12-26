@@ -47,14 +47,14 @@ residual_only_termination_mode(::AbsNormTerminationMode) = true
 # Core Implementation
 @concrete mutable struct NonlinearTerminationModeCache{uType, T}
     u::uType
-    retcode::ReturnCode.T
+    retcode
     abstol::T
     reltol::T
     best_objective_value::T
     mode
     initial_objective
     objectives_trace
-    nsteps::Int
+    nsteps
     saved_values
     u0_norm
     step_norm_trace
@@ -127,9 +127,10 @@ iterate a `Best` mode carries is absent from every other mode. When `u` cannot b
 into in place the difference is rebuilt each step, so this only has to fix the type.
 """
 function alloc_u_diff_cache(u)
-    (u isa Number || !ArrayInterface.can_setindex(u)) && return u .- u
+    !ArrayInterface.can_setindex(u) && return u .- u
     return similar(u)
 end
+alloc_u_diff_cache(u::Number) = u - u
 
 function CommonSolve.init(
         prob::AbstractNonlinearProblem, mode::AbstractNonlinearTerminationMode, du, u,
@@ -152,9 +153,15 @@ function CommonSolve.init(
                 (Utils.apply_norm(mode.internalnorm, du, u) + eps(TT))
             u0_norm = mode.max_stalled_steps === nothing ? nothing : L2_NORM(u)
         end
-        objectives_trace = Vector{TT}(undef, mode.patience_steps)
-        step_norm_trace = mode.max_stalled_steps === nothing ? nothing :
-            Vector{TT}(undef, mode.max_stalled_steps)
+        if ReactantCore.within_compile()
+            objectives_trace = fill(zero(initial_objective), mode.patience_steps)
+            step_norm_trace = mode.max_stalled_steps === nothing ? nothing :
+                fill(zero(initial_objective), mode.max_stalled_steps)
+        else
+            objectives_trace = Vector{TT}(undef, mode.patience_steps)
+            step_norm_trace = mode.max_stalled_steps === nothing ? nothing :
+                Vector{TT}(undef, mode.max_stalled_steps)
+        end
         u_diff_cache = step_norm_trace === nothing ? nothing : alloc_u_diff_cache(u)
         best_value = initial_objective
         max_stalled_steps = mode.max_stalled_steps
@@ -172,8 +179,8 @@ function CommonSolve.init(
 
     leastsq = typeof(prob) <: NonlinearLeastSquaresProblem
     return NonlinearTerminationModeCache(
-        u_unaliased, ReturnCode.Default, abstol, reltol, best_value, mode,
-        initial_objective, objectives_trace, 0, saved_value_prototype,
+        u_unaliased, maybe_traced(ReturnCode.Default), abstol, reltol, best_value, mode,
+        initial_objective, objectives_trace, maybe_traced(0), saved_value_prototype,
         u0_norm, step_norm_trace, max_stalled_steps, u_diff_cache, leastsq
     )
 end
@@ -193,7 +200,7 @@ function SciMLBase.reinit!(
             cache.u .= u
         end
     end
-    cache.retcode = ReturnCode.Default
+    cache.retcode = maybe_traced(ReturnCode.Default)
 
     cache.abstol = get_tolerance(u, abstol, T)
     cache.reltol = get_tolerance(u, reltol, T)
@@ -233,12 +240,20 @@ end
 function (cache::NonlinearTerminationModeCache)(
         mode::AbstractNonlinearTerminationMode, du, u, uprev, abstol, reltol, args...
     )
+    if ReactantCore.within_compile()
+        converged = _residual_finite(du) & check_convergence(mode, du, u, uprev, abstol, reltol)
+        cache.retcode = ifelse(converged, ReturnCode.Success, cache.retcode)
+        return converged
+    end
     if check_convergence(mode, du, u, uprev, abstol, reltol)
         cache.retcode = ReturnCode.Success
         return true
     end
     return false
 end
+
+_residual_finite(du::Number) = isfinite(du)
+_residual_finite(du) = mapreduce(isfinite, &, du; init = true)
 
 function (cache::NonlinearTerminationModeCache)(
         mode::AbstractSafeNonlinearTerminationMode, du, u, uprev, abstol, reltol, args...
@@ -252,87 +267,97 @@ function (cache::NonlinearTerminationModeCache)(
         criteria = reltol
     end
 
-    # Protective Break
-    if !isfinite(objective)
+    compiling = ReactantCore.within_compile()
+
+    # Protective break
+    unstable = compiling ? (!_residual_finite(du) | !isfinite(objective)) : !isfinite(objective)
+    if mode.protective_threshold !== nothing
+        unstable |= objective > cache.initial_objective * mode.protective_threshold * length(du)
+    end
+    if !compiling && unstable
         cache.retcode = ReturnCode.Unstable
         return true
     end
 
-    # By default we turn this off since it have potential for false positives
-    if mode.protective_threshold !== nothing &&
-            (objective > cache.initial_objective * mode.protective_threshold * length(du))
-        cache.retcode = ReturnCode.Unstable
-        return true
+    # Track the best iterate for `Best` modes
+    if mode isa AbstractSafeBestNonlinearTerminationMode
+        improved = !unstable & (objective < cache.best_objective_value)
+        if compiling
+            cache.best_objective_value = ifelse(improved, objective, cache.best_objective_value)
+            update_u!!(cache, select(improved, u, cache.u))
+            if cache.saved_values !== nothing && !isempty(args)
+                cache.saved_values = map((v, old) -> select(improved, v, old), args, cache.saved_values)
+            end
+        elseif improved
+            cache.best_objective_value = objective
+            update_u!!(cache, u)
+            cache.saved_values !== nothing && !isempty(args) && (cache.saved_values = args)
+        end
     end
 
-    # Check if it is the best solution
-    if mode isa AbstractSafeBestNonlinearTerminationMode &&
-            objective < cache.best_objective_value
-        cache.best_objective_value = objective
-        update_u!!(cache, u)
-        cache.saved_values !== nothing && length(args) ≥ 1 && (cache.saved_values = args)
-    end
-
-    # Main Termination Criteria
-    if objective ≤ criteria
+    # Main termination criterion
+    converged = objective ≤ criteria
+    if !compiling && converged
         cache.retcode = ReturnCode.Success
         return true
     end
 
-    # Terminate if we haven't improved for the last `patience_steps`
+    # Patience-based stall check
     cache.nsteps += 1
-    cache.objectives_trace[mod1(cache.nsteps, length(cache.objectives_trace))] = objective
-
-    if objective ≤ mode.patience_objective_multiplier * criteria &&
+    _record_history!(cache.objectives_trace, cache.nsteps, objective)
+    stalled = if compiling
+        min_obj, max_obj = minimum(cache.objectives_trace), maximum(cache.objectives_trace)
+        (cache.nsteps > mode.patience_steps) &
+            (objective ≤ mode.patience_objective_multiplier * criteria) &
+            (min_obj < mode.min_max_factor * max_obj)
+    elseif objective ≤ mode.patience_objective_multiplier * criteria &&
             cache.nsteps > mode.patience_steps
-        if cache.nsteps < length(cache.objectives_trace)
-            min_obj, max_obj = extrema(@view(cache.objectives_trace[1:(cache.nsteps)]))
-        else
-            min_obj, max_obj = extrema(cache.objectives_trace)
-        end
-        if min_obj < mode.min_max_factor * max_obj
-            if cache.leastsq
-                # If least squares, found a local minima thus success
-                cache.retcode = ReturnCode.StalledSuccess
-            else
-                # Not a success if f(x)>0 and residual too high
-                cache.retcode = ReturnCode.Stalled
-            end
-            return true
-        end
+        hist = cache.nsteps < length(cache.objectives_trace) ?
+            @view(cache.objectives_trace[1:(cache.nsteps)]) : cache.objectives_trace
+        min_obj, max_obj = extrema(hist)
+        min_obj < mode.min_max_factor * max_obj
+    else
+        false
     end
 
-    # Test for stalling if that is enabled
+    # Step-norm stall check
     if cache.step_norm_trace !== nothing
-        if cache.u_diff_cache !== nothing && !(u isa Number) &&
-                ArrayInterface.can_setindex(cache.u_diff_cache)
-            @. cache.u_diff_cache = u - uprev
+        du_norm = if compiling
+            L2_NORM(u isa Number ? u - uprev : u .- uprev)
         else
-            cache.u_diff_cache = u .- uprev
-        end
-        du_norm = L2_NORM(cache.u_diff_cache)
-        cache.step_norm_trace[mod1(cache.nsteps, length(cache.step_norm_trace))] = du_norm
-        if cache.nsteps > mode.max_stalled_steps
-            max_step_norm = maximum(cache.step_norm_trace)
-            if mode isa AbsNormSafeTerminationMode ||
-                    mode isa AbsNormSafeBestTerminationMode
-                stalled_step = max_step_norm ≤ abstol
+            if cache.u_diff_cache !== nothing && !(u isa Number) &&
+                    ArrayInterface.can_setindex(cache.u_diff_cache)
+                @. cache.u_diff_cache = u - uprev
             else
-                stalled_step = max_step_norm ≤ reltol * (max_step_norm + cache.u0_norm)
+                cache.u_diff_cache = u .- uprev
             end
-            if stalled_step
-                if cache.leastsq
-                    cache.retcode = ReturnCode.StalledSuccess
-                else
-                    cache.retcode = ReturnCode.Stalled
-                end
-                return true
-            end
+            L2_NORM(cache.u_diff_cache)
+        end
+        _record_history!(cache.step_norm_trace, cache.nsteps, du_norm)
+        if compiling || cache.nsteps > mode.max_stalled_steps
+            max_step_norm = maximum(cache.step_norm_trace)
+            step_threshold = mode isa AbsNormModes ? abstol :
+                reltol * (max_step_norm + cache.u0_norm)
+            stalled |= (cache.nsteps > mode.max_stalled_steps) & (max_step_norm ≤ step_threshold)
         end
     end
 
-    cache.retcode = ReturnCode.Failure
-    return false
+    stalled_code = cache.leastsq ? ReturnCode.StalledSuccess : ReturnCode.Stalled
+    cache.retcode = ifelse(
+        unstable, ReturnCode.Unstable,
+        ifelse(converged, ReturnCode.Success, ifelse(stalled, stalled_code, ReturnCode.Failure))
+    )
+    return unstable | converged | stalled
+end
+
+function _record_history!(history, step, value)
+    i = mod1(step, length(history))
+    if ReactantCore.within_compile()
+        history .= ifelse.(axes(history, 1) .== i, value, history)
+    else
+        history[i] = value
+    end
+    return nothing
 end
 
 # Check Convergence
@@ -358,8 +383,9 @@ end
 
 function check_convergence(norm::NormTerminationMode, duₙ, uₙ, _, abstol, reltol)
     du_norm = Utils.apply_norm(norm.internalnorm, duₙ)
-    return (du_norm ≤ abstol) ||
-        (du_norm ≤ reltol * Utils.apply_norm(norm.internalnorm, duₙ, uₙ))
+    absolute = du_norm ≤ abstol
+    !ReactantCore.within_compile() && absolute && return true
+    return absolute | (du_norm ≤ reltol * Utils.apply_norm(norm.internalnorm, duₙ, uₙ))
 end
 
 function check_convergence(mode::RelNormModes, duₙ, uₙ, _, __, reltol)
@@ -418,11 +444,17 @@ function check_and_update!(cache, fu, u, uprev)
 end
 
 function check_and_update!(tc_cache, cache, fu, u, uprev, mode)
-    return if tc_cache(fu, u, uprev)
-        cache.retcode = tc_cache.retcode
-        update_from_termination_cache!(tc_cache, cache, mode, u)
-        cache.force_stop = true
+    converged = tc_cache(fu, u, uprev)
+    cache.retcode = ifelse(converged, tc_cache.retcode, cache.retcode)
+    cache.force_stop = converged | cache.force_stop
+    if mode isa AbstractSafeBestNonlinearTerminationMode
+        if ReactantCore.within_compile()
+            _restore_best_traced!(tc_cache, cache, converged)
+        elseif converged
+            update_from_termination_cache!(tc_cache, cache, mode, u)
+        end
     end
+    return nothing
 end
 
 function update_from_termination_cache!(tc_cache, cache, u = get_u(cache))
@@ -430,7 +462,7 @@ function update_from_termination_cache!(tc_cache, cache, u = get_u(cache))
 end
 
 function update_from_termination_cache!(
-        tc_cache, cache, ::AbstractNonlinearTerminationMode, u = get_u(cache)
+        tc_cache, cache, ::AbstractNonlinearTerminationMode, u = get_u(cache); active = true
     )
     # The residual handed to the termination check is the one at the current iterate, so
     # `cache.fu` already describes `u` and there is nothing to recompute.
@@ -438,16 +470,31 @@ function update_from_termination_cache!(
 end
 
 function update_from_termination_cache!(
-        tc_cache, cache, ::AbstractSafeBestNonlinearTerminationMode, u = get_u(cache)
+        tc_cache, cache, ::AbstractSafeBestNonlinearTerminationMode, u = get_u(cache);
+        active = true
     )
     # `Best` modes retain the lowest-objective iterate, which is usually the one the solve
     # ended on; only a genuine rollback needs the residual recomputed.
     tc_cache.u === nothing && return nothing
-    get_u(cache) == tc_cache.u && return nothing
+    ReactantCore.within_compile() && return _restore_best_traced!(tc_cache, cache, active)
+    (active && get_u(cache) != tc_cache.u) || return nothing
     if SciMLBase.isinplace(cache)
         copyto!(get_u(cache), tc_cache.u)
     else
-        SciMLBase.set_u!(cache, tc_cache.u)
+        SciMLBase.set_u!(cache, copy(tc_cache.u))
     end
     return Utils.evaluate_f!(cache, get_u(cache), cache.p)
+end
+
+function _restore_best_traced!(tc_cache, cache, finished)
+    restore = finished & (get_u(cache) != tc_cache.u)
+    ReactantCore.@trace track_numbers = false if restore
+        if SciMLBase.isinplace(cache)
+            copyto!(get_u(cache), tc_cache.u)
+        else
+            SciMLBase.set_u!(cache, copy(tc_cache.u))
+        end
+        Utils.evaluate_f!(cache, get_u(cache), cache.p)
+    end
+    return nothing
 end

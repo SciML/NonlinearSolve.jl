@@ -74,6 +74,9 @@ function InternalAPI.init(
         alias_J::Bool = true, shared::Val = Val(1),
         kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("DampedNewtonDescent is not supported under Reactant compilation.")
+    )
     length(fu) != length(u) &&
         @assert pre_inverted isa Val{false} "Precomputed Inverse for Non-Square Jacobian doesn't make sense."
 
