@@ -1,16 +1,18 @@
 using NonlinearSolveQuasiNewton, SciMLBase, Test
 
-cubic(u, p) = u.^3 .+ u .- p
-cubic!(du, u, p) = (du .= u.^3 .+ u .- p; nothing)
+cubic(u, p) = u .^ 3 .+ u .- p
+cubic!(du, u, p) = (du .= u .^ 3 .+ u .- p; nothing)
 
 algs = (
     "Broyden" => Broyden(),
     "Broyden (bad)" => Broyden(; update_rule = Val(:bad_broyden)),
     "Broyden (true jacobian)" => Broyden(; init_jacobian = Val(:true_jacobian)),
     "Klement" => Klement(),
-    "Klement (true jacobian diagonal)" => Klement(; init_jacobian = Val(
-        :true_jacobian_diagonal,
-    )),
+    "Klement (true jacobian diagonal)" => Klement(;
+        init_jacobian = Val(
+            :true_jacobian_diagonal,
+        )
+    ),
     "LimitedMemoryBroyden" => LimitedMemoryBroyden(),
 )
 true_jacobian_algs = ("Broyden (true jacobian)", "Klement (true jacobian diagonal)")
@@ -53,4 +55,27 @@ end
     reinit!(cache, fill(1.5, 4); p = 2.1, reuse_jacobian = true)
     @test SciMLBase.successful_retcode(solve!(cache))
     @test cache.stats.njacs ≥ 1
+end
+
+@testset "a restarted solve does not judge its first step by the previous solve's step" begin
+    linear(u, p) = u .- p
+    base = Broyden(; init_jacobian = Val(:true_jacobian))
+    alg = QuasiNewtonAlgorithm(;
+        base.descent, base.update_rule, base.initialization, base.concrete_jac,
+        reinit_rule = NonlinearSolveQuasiNewton.NoChangeInStateReset(;
+            nsteps = 1, reset_tolerance = 1.0e-3, check_dfu = false
+        ),
+        max_resets = 1, name = :Broyden
+    )
+    cache = init(NonlinearProblem(linear, fill(1.0001, 2), 1.0), alg; kw...)
+    @test SciMLBase.successful_retcode(solve!(cache))
+    # the last direction is below the reset tolerance
+    @test maximum(abs, SciMLBase.get_du(cache)) < 1.0e-3
+
+    reinit!(cache, fill(1.0, 2); p = 2.0, reuse_jacobian = true)
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test cache.nresets == 0
+    @test cache.stats.njacs == 0
+    @test sol.u ≈ fill(2.0, 2) atol = 1.0e-10
 end

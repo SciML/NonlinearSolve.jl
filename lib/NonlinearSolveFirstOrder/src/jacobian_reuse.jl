@@ -57,8 +57,9 @@ enabled when `length(u0) ≥ $(JACOBIAN_REUSE_SIZE_CUTOFF)` and disabled below i
 stays off for a matrix-free Jacobian operator. A matrix-free operator is bound to the
 current iterate on every step, so every step remains an exact Newton step and the only
 thing an explicit policy can retain is the preconditioner built by the `precs` of a
-`KrylovJL` solver, which is rebuilt only on a refresh. A matrix-free solve without `precs`
-has nothing to retain and ignores the policy.
+`KrylovJL` solver, which is rebuilt only on a refresh (for the Newton and Dogleg descents;
+the damped descents and the Moré subproblem rebuild it every step). A matrix-free solve
+without `precs` has nothing to retain and ignores the policy.
 """
 struct JacobianReuse{R <: Real}
     max_age::Int

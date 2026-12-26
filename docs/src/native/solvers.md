@@ -155,8 +155,11 @@ rejected step based on stale Jacobian information requests a refresh.
 A matrix-free Jacobian operator is rebound to the current iterate on every step, so each
 step stays an exact Newton step. What an explicit policy retains there is the
 preconditioner (the `precs` of a `KrylovJL` solver), which is rebuilt only when the policy
-refreshes. The size-based default and a matrix-free solve without `precs` leave the solve
-untouched.
+refreshes. This holds for the Newton and Dogleg descents; the damped descents
+(`LevenbergMarquardt`, `PseudoTransient`) and the Moré trust-region subproblem rebuild
+their preconditioner on every step. The size-based default and a matrix-free solve without
+`precs` leave the solve untouched. A manual `step!(cache; recompute_jacobian = false)`
+rebinds the operator and rebuilds the preconditioner as it always has.
 
 By default the policy is local to one solve and `reinit!` resets it. A sequence of related
 solves, such as the correctors of a continuation, can instead keep the Jacobian, its
@@ -171,8 +174,9 @@ solve!(cache)
 
 The Jacobian's age continues counting across the `reinit!`, so `max_age` still bounds how
 many accepted steps it serves in total, and the contraction of the first step is measured
-against the new initial residual. A stale Jacobian that fails a linear solve or line
-search is refreshed as usual. The keyword needs a policy that reuses (it is a no-op for
+against the new initial residual. The carried Jacobian was evaluated for the previous
+solve, so it counts as stale until it is refreshed: a rejected trust-region step or a
+failed linear solve or line search on it requests a new one. The keyword needs a policy that reuses (it is a no-op for
 exact Newton) and is forwarded to every sub-cache of a polyalgorithm. An explicit
 `step!(cache; recompute_jacobian = true/false)` always takes precedence, so an outer solver
 that manages its own Jacobian lifecycle (such as OrdinaryDiffEq's nonlinear solvers) is

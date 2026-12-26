@@ -250,6 +250,50 @@ end
     @test retry_cache.retcode == ReturnCode.InternalLineSearchFailed
 end
 
+@testset "a manual Jacobian override rebuilds the matrix-free preconditioner" begin
+    # Right of 1 the residual is steep, left of it the slope is 1. A preconditioner built
+    # on the steep side shrinks the linear residual of the next step below its tolerance.
+    h(x) = x > 1 ? 1.0e9 * (x - 1) + 0.5 : x - 0.5
+    derivatives = Float64[]
+    function slope_precs(A, p)
+        slope = abs((A * [1.0, 0.0])[1])
+        push!(derivatives, slope)
+        return Diagonal(fill(slope, 2)), I
+    end
+    cache = init(
+        NonlinearProblem((u, p) -> h.(u), fill(1.75, 2)),
+        NewtonRaphson(; linsolve = KrylovJL_GMRES(; precs = slope_precs));
+        abstol = 1.0e-10, reltol = 1.0e-14, linsolve_kwargs = (; abstol = 1.0e-8)
+    )
+    step!(cache)
+    @test last(derivatives) == 1.0e9
+    builds_before_pin = length(derivatives)
+    step!(cache; recompute_jacobian = false)
+    @test length(derivatives) > builds_before_pin
+    @test last(derivatives) == 1.0
+    @test cache.u ≈ fill(0.5, 2) atol = 1.0e-10
+    @test maximum(abs, cache.fu) ≤ 1.0e-10
+end
+
+@testset "deferred accepted steps count against a carried Jacobian" begin
+    jacobian_calls = Ref(0)
+    prob = counted_problem(jacobian_calls)
+    cache = init(
+        prob,
+        NewtonRaphson(
+            jacobian_reuse = JacobianReuse(max_age = 2, max_residual_ratio = Inf)
+        );
+        abstol = 1.0e-14, termination_condition = AbsNormTerminationMode(Base.Fix1(maximum, abs))
+    )
+    step!(cache)
+    step!(cache; evaluate_residual = false)
+    @test cache.fu_deferred
+    @test jacobian_calls[] == 1
+    reinit!(cache, copy(cache.u); reuse_jacobian = true)
+    step!(cache)
+    @test jacobian_calls[] == 2
+end
+
 @testset "manual override and reinit" begin
     jacobian_calls = Ref(0)
     prob = counted_problem(jacobian_calls)
@@ -385,6 +429,32 @@ end
     reinit!(cache, fill(1.5, n); p = 2.1, reuse_jacobian = true)
     @test !cache.caches[cache.current].make_new_jacobian
     @test SciMLBase.successful_retcode(solve!(cache))
+end
+
+@testset "a carried Jacobian from a rejected step is refreshed by the next solve" begin
+    # Dogleg rejects the first step from (0.1, 0.1) at (s, a) = (1, 1), which keeps the
+    # Jacobian at the unchanged iterate with no accepted step counted against it. The next
+    # solve flips the sign of the residual, so that Jacobian steers the model the wrong way.
+    f(u, p) = p[1] .* (u .^ 2 .- p[2])
+    for jacobian_reuse in (true, false)
+        alg = TrustRegion(;
+            subproblem = TrustRegionSubproblem.Dogleg, initial_trust_radius = 2.0,
+            max_trust_radius = 10.0, max_shrink_times = 8, jacobian_reuse
+        )
+        cache = init(
+            NonlinearProblem(f, [0.1, 0.1], (1.0, 1.0)), alg; abstol = 1.0e-10, reltol = 1.0e-10
+        )
+        step!(cache)
+        @test cache.u == [0.1, 0.1]
+        @test !cache.make_new_jacobian
+
+        reinit!(cache, [1.0, 1.0]; p = (-1.0, 2.0), reuse_jacobian = true)
+        sol = solve!(cache)
+        @test SciMLBase.successful_retcode(sol)
+        @test maximum(abs, sol.resid) ≤ 1.0e-8
+        @test sol.u ≈ fill(sqrt(2.0), 2) atol = 1.0e-8
+        @test cache.stats.njacs ≥ 1
+    end
 end
 
 @testset "TrustRegion reuse" begin
