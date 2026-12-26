@@ -167,6 +167,9 @@ function InternalAPI.init(
         solver, f::F, fu, u, p;
         internalnorm::IN = L2_NORM, maxiters = 1000, verbose = NonlinearVerbosity(), kwargs...
     ) where {F, IN}
+    ReactantCore.within_compile() && throw(
+        ArgumentError("LimitedMemoryBroyden is not supported under Reactant compilation; use Broyden().")
+    )
     if u isa Number # Use the standard broyden
         return InternalAPI.init(
             prob, IdentityInitialization(true, FullStructure()),

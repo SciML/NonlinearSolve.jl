@@ -1,8 +1,7 @@
 """
     DescentResult(;
-        δu = missing, u = missing, success::Bool = true, linsolve_success::Bool = true,
-        extras = (;),
-        linsolve_retcode::ReturnCode.T = linsolve_success ? ReturnCode.Success : ReturnCode.Failure
+        δu = missing, u = missing, success = true, linsolve_success = true,
+        extras = (;), linsolve_retcode = nothing
     )
 
 Construct a `DescentResult` object.
@@ -19,27 +18,31 @@ Construct a `DescentResult` object.
     the "velocity" and "acceleration" terms.
   - `linsolve_retcode`: Return code of an unsuccessful linear solve, when available. Defaults
     to `ReturnCode.Failure` if the linear solve failed and `ReturnCode.Success` otherwise.
+
+Type parameters keep the historical `{DU,U,Extras}` prefix; traced Bool carriers for
+`success` / `linsolve_success` and the linear-solve return code append after `Extras`.
 """
-@concrete struct DescentResult
-    δu
-    u
-    success::Bool
-    linsolve_success::Bool
-    extras
-    linsolve_retcode::ReturnCode.T
+struct DescentResult{DU, U, Extras, Success, LinearSuccess, Retcode}
+    δu::DU
+    u::U
+    success::Success
+    linsolve_success::LinearSuccess
+    extras::Extras
+    linsolve_retcode::Retcode
 end
 
-function DescentResult(δu, u, success::Bool, linsolve_success::Bool, extras)
+_linsolve_retcode(success::Bool) = success ? ReturnCode.Success : ReturnCode.Failure
+_linsolve_retcode(success) = ReturnCode.Failure
+
+function DescentResult(δu, u, success, linsolve_success, extras)
     return DescentResult(
-        δu, u, success, linsolve_success, extras,
-        linsolve_success ? ReturnCode.Success : ReturnCode.Failure
+        δu, u, success, linsolve_success, extras, _linsolve_retcode(linsolve_success)
     )
 end
 
 function DescentResult(;
-        δu = missing, u = missing, success::Bool = true, linsolve_success::Bool = true,
-        extras = (;),
-        linsolve_retcode::ReturnCode.T = linsolve_success ? ReturnCode.Success : ReturnCode.Failure
+        δu = missing, u = missing, success = true, linsolve_success = true,
+        extras = (;), linsolve_retcode = _linsolve_retcode(linsolve_success)
     )
     @assert δu !== missing || u !== missing
     return DescentResult(δu, u, success, linsolve_success, extras, linsolve_retcode)
@@ -93,6 +96,12 @@ function _more_scaling(s)
                        or `Auto`), got `$(s)`.")
     )
 end
+
+@inline function _map_step!!(f::F, dest, args::Vararg{Any, N}) where {F, N}
+    @bb dest .= f.(args...)
+    return dest
+end
+_map_step!!(f, dest::Number, args...) = f(args...)
 
 """
     normal_form_workspace(J)

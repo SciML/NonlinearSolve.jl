@@ -364,18 +364,40 @@ end
 function _run_cache_to_completion!(
         cache::AbstractNonlinearSolveCache, step_observer = nothing
     )
-    cache.retcode == ReturnCode.InitialFailure && return cache
-    while not_terminated(cache)
-        CommonSolve.step!(cache)
+    initialized = cache.retcode != ReturnCode.InitialFailure
+    dealias_traced!(cache)
+    # A bare `nothing` denotes an uninitialized slot to the traced while loop.
+    if ReactantCore.within_compile() && step_observer === nothing
+        step_observer = Returns(nothing)
+    end
+    ReactantCore.@trace track_numbers = false while initialized & not_terminated(cache)
+        _step_unchecked!(cache)
+        dealias_traced!(cache)
         _observe_nonlinear_step!(step_observer, cache)
     end
 
-    # The solver might have set a different `retcode`
-    if cache.retcode == ReturnCode.Default
-        cache.retcode = ifelse(
-            cache.nsteps ≥ cache.maxiters, ReturnCode.MaxIters, ReturnCode.Success
-        )
+    if ReactantCore.within_compile()
+        _finalize_initialized_cache!(cache, initialized)
+    elseif initialized
+        _finalize_cache!(cache)
     end
+    return cache
+end
+
+function _finalize_initialized_cache!(cache, initialized)
+    ReactantCore.@trace track_numbers = false if initialized
+        _finalize_cache!(cache)
+    end
+    return nothing
+end
+
+function _finalize_cache!(cache)
+    # The solver might have set a different `retcode`
+    cache.retcode = ifelse(
+        cache.retcode == ReturnCode.Default,
+        ifelse(cache.nsteps ≥ cache.maxiters, ReturnCode.MaxIters, ReturnCode.Success),
+        cache.retcode
+    )
 
     # A driver may have stepped with `evaluate_residual = false`; the residual has to be
     # brought forward before it is reported, since nothing downstream re-evaluates it.
@@ -406,9 +428,12 @@ end
 end
 
 function _solution_from_cache(cache::AbstractNonlinearSolveCache; transform_bounds::Bool)
+    # `NLStats` holds plain integers, so under Reactant it would only count trace-time
+    # evaluations.
+    stats = ReactantCore.within_compile() ? nothing : cache.stats
     sol = SciMLBase.build_solution(
         cache.prob, cache.alg, get_u(cache), get_fu(cache);
-        cache.retcode, cache.stats, cache.trace
+        cache.retcode, stats, cache.trace
     )
 
     # Inverse bounds transform: if the problem function was wrapped with a
@@ -430,7 +455,8 @@ end
 function _solve_without_solution!(cache::AbstractNonlinearSolveCache)
     if applicable(InternalAPI.step!, cache) && hasfield(typeof(cache), :termination_cache) &&
             hasfield(typeof(cache), :trace)
-        cache.retcode == ReturnCode.InitialFailure && return cache
+        !ReactantCore.within_compile() && cache.retcode == ReturnCode.InitialFailure &&
+            return cache
         _run_cache_to_completion!(cache)
         return _has_bounded_wrapper(cache) ?
             _solution_from_cache(cache; transform_bounds = true) : cache
@@ -439,7 +465,7 @@ function _solve_without_solution!(cache::AbstractNonlinearSolveCache)
 end
 
 function CommonSolve.solve!(cache::AbstractNonlinearSolveCache)
-    if cache.retcode == ReturnCode.InitialFailure
+    if !ReactantCore.within_compile() && cache.retcode == ReturnCode.InitialFailure
         return _solution_from_cache(cache; transform_bounds = false)
     end
 
@@ -460,7 +486,9 @@ end
 @inline _solve_result_stats(cache::AbstractNonlinearSolveCache) = cache.stats
 @inline function _solve_result_original(cache::AbstractNonlinearSolveCache)
     return _solution_from_cache(
-        cache; transform_bounds = cache.retcode != ReturnCode.InitialFailure
+        cache;
+        transform_bounds = ReactantCore.within_compile() ||
+            cache.retcode != ReturnCode.InitialFailure
     )
 end
 
@@ -633,6 +661,9 @@ end
 function SciMLBase.__solve(
         prob::AbstractNonlinearProblem, alg::NonlinearSolvePolyAlgorithm,
         args...; kwargs...
+    )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("NonlinearSolvePolyAlgorithm is not supported under Reactant compilation; pass an explicit algorithm such as NewtonRaphson(), TrustRegion(; subproblem = Dogleg()), or Broyden().")
     )
     return __generated_polysolve(prob, alg, args...; kwargs...)
 end
@@ -825,7 +856,9 @@ implementation, which is commonly `nothing`.
 # Returns
 
 The value returned by `InternalAPI.step!`. The cache is mutated in place. Calling `step!`
-on a terminated cache does nothing and returns `nothing`.
+on a terminated cache does nothing and returns `nothing`. Under Reactant compilation,
+a data-dependent termination check requires the active step to return `nothing` as well.
+A payload with a different type raises an `ArgumentError` during tracing.
 
 # Extension Rules
 
@@ -846,15 +879,38 @@ NonlinearSolve.step!(cache)
 ```
 """
 function CommonSolve.step!(cache::AbstractNonlinearSolveCache, args...; kwargs...)
+    if ReactantCore.within_compile()
+        active = not_terminated(cache)
+        if active isa Bool
+            active || return nothing
+            return _step_unchecked!(cache, args...; kwargs...)
+        end
+        dealias_traced!(cache)
+        stop = cache.nsteps + 1
+        options = (; kwargs...)
+        ReactantCore.@trace track_numbers = false while (cache.nsteps < stop) & not_terminated(cache)
+            payload = _step_unchecked!(cache, args...; options...)
+            isnothing(payload) || throw(
+                ArgumentError(
+                    "compiled step! requires a nothing return value when termination is data-dependent"
+                )
+            )
+            dealias_traced!(cache)
+        end
+        return nothing
+    end
     not_terminated(cache) || return
+    return _step_unchecked!(cache, args...; kwargs...)
+end
 
+function _step_unchecked!(cache, args...; kwargs...)
     has_time_limit(cache) && (time_start = time())
 
     res = @static_timeit cache.timer "solve" begin
         InternalAPI.step!(cache, args...; kwargs...)
     end
 
-    cache.stats.nsteps += 1
+    ReactantCore.within_compile() || (cache.stats.nsteps += 1)
     cache.nsteps += 1
 
     if has_time_limit(cache)
@@ -1052,6 +1108,7 @@ function _solve_forward(
 end
 
 function maybe_wrap_f(prob::AbstractNonlinearProblem)
+    ReactantCore.within_compile() && return prob
     # AutoDePSpecialize opaque-`p` path (packs `p` + wraps `f` together).
     opaque = maybe_opaque_wrap(prob)
     opaque === nothing || return opaque

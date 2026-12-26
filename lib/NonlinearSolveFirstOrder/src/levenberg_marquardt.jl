@@ -77,6 +77,9 @@ function InternalAPI.init(
         prob::AbstractNonlinearProblem, f::LevenbergMarquardtDampingFunction,
         initial_damping, J, fu, u, normal_form::Val; kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("LevenbergMarquardt is not supported under Reactant compilation.")
+    )
     T = promote_type(eltype(u), eltype(fu))
     DᵀD = init_levenberg_marquardt_diagonal(u, T(f.min_damping))
     if normal_form isa Val{true}
@@ -215,6 +218,9 @@ function InternalAPI.init(
         f::NonlinearFunction, fu, u, p, args...;
         stats, internalnorm::F = L2_NORM, kwargs...
     ) where {F}
+    ReactantCore.within_compile() && throw(
+        ArgumentError("LevenbergMarquardt is not supported under Reactant compilation.")
+    )
     T = promote_type(eltype(u), eltype(fu))
     @bb v = copy(u)
     @bb u_cache = similar(u)

@@ -281,6 +281,9 @@ function SciMLBase.__init(
         internalnorm::IN = L2_NORM, alias = NonlinearAliasSpecifier(alias_u0 = false), verbose = NonlinearVerbosity(),
         initializealg = NonlinearSolveDefaultInit(), kwargs...
     ) where {IN}
+    ReactantCore.within_compile() && throw(
+        ArgumentError("NonlinearSolvePolyAlgorithm is not supported under Reactant compilation; pass an explicit algorithm such as NewtonRaphson(), TrustRegion(; subproblem = Dogleg()), or Broyden().")
+    )
     if haskey(kwargs, :alias_u0)
         alias = NonlinearAliasSpecifier(alias_u0 = kwargs[:alias_u0])
     end

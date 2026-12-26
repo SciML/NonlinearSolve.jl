@@ -885,6 +885,9 @@ function InternalAPI.init(
         abstol = nothing, reltol = nothing, internalnorm::F = L2_NORM,
         shared::Val = Val(1), timer = get_timer_output(), kwargs...
     ) where {F}
+    ReactantCore.within_compile() && throw(
+        ArgumentError("MoreTrustRegionDescent is not supported under Reactant compilation; use TrustRegion(; subproblem = Dogleg()).")
+    )
     length(fu) != length(u) &&
         @assert !Utils.unwrap_val(pre_inverted) "Precomputed Inverse for Non-Square Jacobian doesn't make sense."
     has_scaling = Utils.unwrap_val(alg.has_scaling)
