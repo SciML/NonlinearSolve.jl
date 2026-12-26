@@ -1436,3 +1436,160 @@ end
     end
     @test cur_sv[1] === 4.0
 end
+
+
+struct ImmVecNoSet{T} <: AbstractVector{T}
+    a::T
+    b::T
+end
+Base.size(::ImmVecNoSet) = (2,)
+Base.getindex(v::ImmVecNoSet, i::Int) = i == 1 ? v.a : v.b
+NonlinearSolveBase.ArrayInterface.can_setindex(::Type{<:ImmVecNoSet}) = false
+
+@testset "Dual-capturing postcondition falls back safely" begin
+    d_oop_gn = ForwardDiff.derivative(2.0) do a
+        residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a]
+        jac(u, p) = [1.0 0.0; 2.0 0.0]
+        post(u, prev, p, cache) = [u[1], 3 * a]
+        prob = NonlinearLeastSquaresProblem(NonlinearFunction(residual; jac), [1.0, 0.0], (; a))
+        solve(prob, GaussNewton(); postcondition = post).u[2]
+    end
+    @test d_oop_gn ≈ 3.0 atol = 1.0e-10
+
+    d_oop_nr = ForwardDiff.derivative(2.0) do a
+        residual(u, p) = [u[1] - p.a, u[2]]
+        post(u, prev, p, cache) = [u[1], 3 * a]
+        prob = NonlinearProblem(residual, [1.0, 0.0], (; a))
+        solve(prob, NewtonRaphson(); postcondition = post).u[2]
+    end
+    @test d_oop_nr ≈ 3.0 atol = 1.0e-10
+
+    d_oop_init = ForwardDiff.derivative(2.0) do a
+        residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a]
+        jac(u, p) = [1.0 0.0; 2.0 0.0]
+        post(u, prev, p, cache) = [u[1], 3 * a]
+        prob = NonlinearLeastSquaresProblem(NonlinearFunction(residual; jac), [1.0, 0.0], (; a))
+        solve!(init(prob, GaussNewton(); postcondition = post)).u[2]
+    end
+    @test d_oop_init ≈ 3.0 atol = 1.0e-10
+
+    d_oop_scalar = ForwardDiff.derivative(2.0) do a
+        post(u, prev, p, cache) = 3 * a
+        prob = NonlinearProblem{false}((u, p) -> u - p.a, 1.0, (; a))
+        solve(prob, NewtonRaphson(); postcondition = post).u
+    end
+    @test d_oop_scalar ≈ 3.0 atol = 1.0e-10
+
+    d_iip_gn = ForwardDiff.derivative(2.0) do a
+        residual!(r, u, p) = (r[1] = u[1] - p.a; r[2] = 2u[1] - 2p.a; nothing)
+        jac!(J, u, p) = (J[1, 1] = 1; J[1, 2] = 0; J[2, 1] = 2; J[2, 2] = 0; nothing)
+        post!(u, prev, p, cache) = (u[2] = 3 * a; nothing)
+        prob = NonlinearLeastSquaresProblem(
+            NonlinearFunction(residual!; jac = jac!, resid_prototype = zeros(typeof(a), 2)),
+            [one(a), zero(a)], (; a),
+        )
+        solve(prob, GaussNewton(); postcondition = post!).u[2]
+    end
+    @test d_iip_gn ≈ 3.0 atol = 1.0e-10
+end
+
+@testset "Dual bounds stripping and reinit! with Dual abstol on native=false" begin
+    d_bscalar = ForwardDiff.derivative(4.0) do x
+        prob = NonlinearProblem(
+            (u, p) -> u^2 - p.a, one(x), (; a = x); lb = zero(x), ub = 10 * one(x)
+        )
+        solve(prob, NewtonRaphson()).u
+    end
+    @test d_bscalar ≈ 0.25 atol = 1.0e-10
+
+    d_bvec = ForwardDiff.derivative(4.0) do x
+        prob = NonlinearProblem(
+            (u, p) -> u .^ 2 .- p.a, [one(x)], (; a = x); lb = [zero(x)], ub = [10 * one(x)]
+        )
+        only(solve(prob, NewtonRaphson()).u)
+    end
+    @test d_bvec ≈ 0.25 atol = 1.0e-10
+
+    d4 = ForwardDiff.Dual{:r5}(4.0, 1.0)
+    d9 = ForwardDiff.Dual{:r5}(9.0, 2.0)
+    cache = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.0], (; a = d4)), Broyden())
+    solve!(cache)
+    SciMLBase.reinit!(cache, [1.0]; p = (; a = d9), abstol = 1.0e-8 * one(d9))
+    sol2 = solve!(cache)
+    @test ForwardDiff.value(only(sol2.u)) ≈ 3.0 atol = 1.0e-7
+    @test ForwardDiff.partials(only(sol2.u), 1) ≈ 1 / 3 atol = 1.0e-7
+end
+
+@testset "Non-adjacent immutable DAGs, ImmVecNoSet, unstrippable init, and _UnorderableDual" begin
+    d = ForwardDiff.Dual{:dag_c4}(4.0, 1.0)
+
+    # Non-adjacent Base.ImmutableDict DAG (depth 18)
+    imm_x = Base.ImmutableDict{Symbol, Any}(:v, d)
+    imm_sep = Base.ImmutableDict{Symbol, Any}(:s, 1)
+    for _ in 1:18
+        imm_x = Base.ImmutableDict{Symbol, Any}(
+            Base.ImmutableDict{Symbol, Any}(Base.ImmutableDict{Symbol, Any}(:l, imm_x), :m, imm_sep),
+            :r, imm_x,
+        )
+    end
+    t_imm = @elapsed imm_s = NonlinearSolveBase.nodual_value(imm_x)
+    @test imm_s isa Base.ImmutableDict{Symbol, Any}
+    @test t_imm < 0.5
+
+    # Non-adjacent SVector{3, Any} DAG (depth 18)
+    sv_x = SA{Any}[d, d]
+    sv_sep = SA{Any}[1.0, 2.0]
+    sv_warm = SA{Any}[sv_x, sv_sep, sv_x]
+    NonlinearSolveBase.nodual_value(sv_warm)
+    for _ in 1:18
+        sv_x = SA{Any}[sv_x, sv_sep, sv_x]
+    end
+    t_sv = @elapsed sv_s = NonlinearSolveBase.nodual_value(sv_x)
+    @test sv_s isa SVector{3, Any}
+    @test t_sv < 0.5
+
+    # Non-SArray immutable AbstractVector{Any}
+    sol_ns = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], ImmVecNoSet{Any}(d, 1.0)),
+        Broyden(),
+    )
+    @test ForwardDiff.value(only(sol_ns.u)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_ns.u), 1) ≈ 0.25 atol = 1.0e-10
+
+    # OverrideInitData single execution on unstrippable OpaqueParams
+    for run in (solve, (prob, alg; kw...) -> solve!(init(prob, alg; kw...)))
+        calls = Ref(0)
+        d_op = ForwardDiff.derivative(3.0) do a
+            initp = NonlinearProblem((v, p) -> v - 2.0, 1.0)
+            data = SciMLBase.OverrideInitData(
+                initp, nothing, isol -> (calls[] += 1; [one(a)]), nothing
+            )
+            fn = NonlinearFunction(
+                (u, p) -> [u[1] - p.a]; jac = (u, p) -> ones(1, 1), initialization_data = data
+            )
+            prob = NonlinearProblem(fn, [one(a)], OpaqueParams(a))
+            only(run(prob, NewtonRaphson(); abstol = 1.0e-8, reltol = 1.0e-8).u)
+        end
+        @test d_op ≈ 1.0 atol = 1.0e-10
+        @test calls[] == 1
+    end
+
+    # OverrideInitData introducing unorderable Dual tag does not crash in RetagDual
+    d1 = ForwardDiff.Dual{:t1}(2.0, 1.0)
+    d2 = ForwardDiff.Dual{:t2}(3.0, 1.0)
+    initp_u = NonlinearProblem((v, p) -> v - 2.0, 1.0)
+    data_u = SciMLBase.OverrideInitData(
+        initp_u, nothing, nothing, (vp, isol) -> (; a = vp.p.a, b = d2)
+    )
+    fn_u = NonlinearFunction(
+        (u, p) -> [u[1] - p.a]; jac = (u, p) -> ones(1, 1), initialization_data = data_u
+    )
+    sol_u = solve(NonlinearProblem(fn_u, [one(d1)], (; a = d1)), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_u)
+    @test ForwardDiff.value(only(sol_u.u)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_u.u), 1) ≈ 1.0 atol = 1.0e-10
+
+    # reinit! with unorderable Dual tags throws ArgumentError
+    cache_u = init(NonlinearProblem((u, p) -> [u[1] - p.a], [1.0], (; a = d1)), Broyden())
+    @test_throws ArgumentError SciMLBase.reinit!(cache_u; p = (; a = d1, b = d2))
+end

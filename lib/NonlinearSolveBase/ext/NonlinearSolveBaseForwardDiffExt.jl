@@ -13,6 +13,7 @@ using SciMLBase: SciMLBase, AbstractNonlinearProblem, IntervalNonlinearFunction,
     ImmutableNonlinearProblem, remake, extract_alg, has_kwargs
 using SciMLStructures: SciMLStructures
 using Setfield: @set
+using StaticArraysCore: StaticArray
 
 using LinearAlgebra: LinearAlgebra, dot, norm
 using NonlinearSolveBase: NonlinearSolveBase, Utils, InternalAPI,
@@ -307,17 +308,28 @@ end
 _combine_dual(a::Dual, _) = a
 _combine_dual(_, b) = b
 
+function _imm_key(slot::Ref{Any}, @nospecialize(v))
+    T = typeof(v)
+    # `StaticArray` wraps a single `data::Tuple` field and reboxes the wrapper when passed
+    # as `Any`; its underlying `Tuple` has the stable heap address.
+    u = v isa StaticArray ? getfield(v, :data) : v
+    slot[] = u
+    p = GC.@preserve slot unsafe_load(Ptr{UInt}(pointer_from_objref(slot)))
+    slot[] = nothing
+    return (T, p)
+end
+
 @inline function _dual_zero(x)
     D = _static_dual_type(x)
     D === Nothing && return false
     D === _UnorderableDual && return _UnorderableDual()
     D !== Any && return zero(D)
-    return _dual_zero_runtime(x, Base.IdSet{Any}())
+    return GC.@preserve x _dual_zero_runtime(
+        x, Base.IdSet{Any}(), Set{Tuple{DataType, UInt}}(), Ref{Any}(nothing)
+    )
 end
 
-struct _NoSibling end
-
-function _dual_zero_runtime(x, seen)
+function _dual_zero_runtime(x, seen, imm_seen, slot)
     D = _static_dual_type(x)
     D === Nothing && return false
     D === _UnorderableDual && return _UnorderableDual()
@@ -325,38 +337,27 @@ function _dual_zero_runtime(x, seen)
     if ismutable(x)
         x in seen && return false
         push!(seen, x)
+    elseif !isbitstype(typeof(x))
+        key = _imm_key(slot, x)
+        key in imm_seen && return false
+        push!(imm_seen, key)
     end
     acc = false
-    last_v = _NoSibling()
     if x isa AbstractArray
         for i in eachindex(x)
             isassigned(x, i) || continue
-            v = x[i]
-            if !ismutable(v) && !isbitstype(typeof(v))
-                v === last_v && continue
-                last_v = v
-            end
-            acc = _combine_dual(acc, _dual_zero_runtime(v, seen))
+            acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen, imm_seen, slot))
             acc isa _UnorderableDual && return acc
         end
     elseif x isa AbstractDict
         for v in values(x)
-            if !ismutable(v) && !isbitstype(typeof(v))
-                v === last_v && continue
-                last_v = v
-            end
-            acc = _combine_dual(acc, _dual_zero_runtime(v, seen))
+            acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot))
             acc isa _UnorderableDual && return acc
         end
     else
         for i in 1:fieldcount(typeof(x))
             isdefined(x, i) || continue
-            v = getfield(x, i)
-            if !ismutable(v) && !isbitstype(typeof(v))
-                v === last_v && continue
-                last_v = v
-            end
-            acc = _combine_dual(acc, _dual_zero_runtime(v, seen))
+            acc = _combine_dual(acc, _dual_zero_runtime(getfield(x, i), seen, imm_seen, slot))
             acc isa _UnorderableDual && return acc
         end
     end
@@ -368,12 +369,19 @@ function _has_duals(x)
     return d isa Dual || d isa _UnorderableDual
 end
 
-mutable struct _MapState
+mutable struct _MapState{R}
     memo::Base.IdDict{Any, Any}
     active::Base.IdSet{Any}
+    imm_memo::Dict{Tuple{DataType, UInt}, Tuple{Any, Bool}}
+    slot::R
     changes::Int
 end
-_MapState() = _MapState(Base.IdDict{Any, Any}(), Base.IdSet{Any}(), 0)
+function _MapState()
+    return _MapState(
+        Base.IdDict{Any, Any}(), Base.IdSet{Any}(),
+        Dict{Tuple{DataType, UInt}, Tuple{Any, Bool}}(), Ref{Any}(nothing), 0,
+    )
+end
 
 # Leaf maps. Converting to the promoted Dual type `D` first keeps differently tagged
 # leaves apart.
@@ -528,7 +536,7 @@ end
 
 function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
-    if state !== nothing
+    if state !== nothing && ismutable(x)
         haskey(state.memo, x) && return state.memo[x]
         if x in state.active
             if !_has_duals(x)
@@ -544,42 +552,45 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     # Immutable containers (e.g. `SVector{2, Real}`, `SVector{1, Any}`) must not pass
     # through mutable `similar`, and `IdDict` hashes immutable values recursively.
     if !ArrayInterface.can_setindex(x)
-        if eltype(x) === Any && isconcretetype(typeof(x))
+        imm_heap = !ismutable(x) && !isbitstype(typeof(x))
+        addr = (DataType, UInt(0))
+        if imm_heap
+            addr = _imm_key(st.slot, x)
+            cached = get(st.imm_memo, addr, nothing)
+            if cached !== nothing
+                cached_out, cached_changed = cached
+                cached_changed && (st.changes += 1)
+                return cached_out
+            end
+        end
+        c0 = st.changes
+        if x isa StaticArray && eltype(x) === Any && isconcretetype(typeof(x))
             vals = Vector{Any}(undef, length(x))
             changed = false
-            last_v = _NoSibling()
-            last_nv = nothing
-            last_changed = false
             idx = 1
             for i in eachindex(x)
                 v = x[i]
-                if !ismutable(v) && !isbitstype(typeof(v)) && v === last_v
-                    vals[idx] = last_nv
-                    changed |= last_changed
-                else
-                    c_entry = st.changes
-                    nv = _map_duals(g, v, st)
-                    entry_changed = st.changes != c_entry ||
-                        ((ismutable(v) || isbitstype(typeof(v))) && nv !== v)
-                    if !ismutable(v) && !isbitstype(typeof(v))
-                        last_v = v
-                        last_nv = nv
-                        last_changed = entry_changed
-                    end
-                    vals[idx] = nv
-                    changed |= entry_changed
-                end
+                c_entry = st.changes
+                nv = _map_duals(g, v, st)
+                entry_changed = st.changes != c_entry ||
+                    ((ismutable(v) || isbitstype(typeof(v))) && nv !== v)
+                vals[idx] = nv
+                changed |= entry_changed
                 idx += 1
             end
-            changed || return x
-            return typeof(x)(Tuple(vals))
+            out = changed ? typeof(x)(Tuple(vals)) : x
+            imm_heap && (st.imm_memo[addr] = (out, changed))
+            return out
         end
         out = map(v -> _map_duals(g, v, st), x)
-        if _static_dual_type(x) === Any && _same_elements(out, x)
+        changed = st.changes != c0 || !(_static_dual_type(x) === Any && _same_elements(out, x))
+        if !changed
             ismutable(x) && (st.memo[x] = x)
+            imm_heap && (st.imm_memo[addr] = (x, false))
             return x
         end
         ismutable(x) && (st.memo[x] = out)
+        imm_heap && (st.imm_memo[addr] = (out, true))
         return out
     end
     push!(st.active, x)
@@ -628,46 +639,50 @@ end
 
 function _map_duals(g::G, x::Base.ImmutableDict, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
-    # `IdDict` hashes immutable values recursively; skip memoizing `ImmutableDict` nodes
-    # while still threading `state` down so mutable children share identity and break cycles.
     st = state === nothing ? _MapState() : state
+    imm_heap = !isbitstype(typeof(x))
+    addr = (DataType, UInt(0))
+    if imm_heap
+        addr = _imm_key(st.slot, x)
+        cached = get(st.imm_memo, addr, nothing)
+        if cached !== nothing
+            cached_out, cached_changed = cached
+            cached_changed && (st.changes += 1)
+            return cached_out
+        end
+    end
     K = keytype(x)
     V_in = valtype(x)
     if isempty(x)
         V_out = V_in <: Dual ? (isconcretetype(V_in) ? typeof(g(zero(V_in))) : Any) :
             _strip_type(g, V_in)
-        V_out !== V_in && (st.changes += 1)
-        return Base.ImmutableDict{K, V_out}()
+        changed = V_out !== V_in
+        changed && (st.changes += 1)
+        out = Base.ImmutableDict{K, V_out}()
+        imm_heap && (st.imm_memo[addr] = (out, changed))
+        return out
     end
     entries = Any[]
     changed = false
-    last_v = _NoSibling()
-    last_nv = nothing
-    last_changed = false
     for (k, v) in x
-        if !ismutable(v) && !isbitstype(typeof(v)) && v === last_v
-            push!(entries, (k, last_nv))
-            changed |= last_changed
-        else
-            c_entry = st.changes
-            nv = _map_duals(g, v, st)
-            entry_changed = st.changes != c_entry ||
-                ((ismutable(v) || isbitstype(typeof(v))) && nv !== v)
-            if !ismutable(v) && !isbitstype(typeof(v))
-                last_v = v
-                last_nv = nv
-                last_changed = entry_changed
-            end
-            push!(entries, (k, nv))
-            changed |= entry_changed
-        end
+        c_entry = st.changes
+        nv = _map_duals(g, v, st)
+        entry_changed = st.changes != c_entry ||
+            ((ismutable(v) || isbitstype(typeof(v))) && nv !== v)
+        push!(entries, (k, nv))
+        changed |= entry_changed
     end
-    changed || return x
+    if !changed
+        imm_heap && (st.imm_memo[addr] = (x, false))
+        return x
+    end
     V_out = _strip_type(g, V_in)
     if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
         V_out = mapreduce(e -> typeof(e[2]), promote_type, entries)
     end
-    return _build_immutable_dict(K, V_out, entries)
+    out = _build_immutable_dict(K, V_out, entries)
+    imm_heap && (st.imm_memo[addr] = (out, true))
+    return out
 end
 
 function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
@@ -732,10 +747,30 @@ const FD_PORTIONS = (
 
 function _map_duals(g::G, x, state = nothing) where {G}
     SciMLStructures.isscimlstructure(x) && _has_duals(x) || return x
-    mut = ismutable(x)
-    mut && state !== nothing && haskey(state.memo, x) && return state.memo[x]
+    # Keep `isbits` `SciMLStructures` (e.g. scalar/SVector structs) allocation-free.
+    isbitstype(typeof(x)) && return _map_portions(g, x, FD_PORTIONS, state)
+    # Bypass memo lookup for a top-level call so return type inference stays concrete
+    # while still sharing a `_MapState` across portions (e.g. `SP2(v, v)`).
+    if state === nothing
+        st = _MapState()
+        return _map_portions(g, x, FD_PORTIONS, st)
+    end
+    if ismutable(x)
+        haskey(state.memo, x) && return state.memo[x]
+        out = _map_portions(g, x, FD_PORTIONS, state)
+        state.memo[x] = out
+        return out
+    end
+    addr = _imm_key(state.slot, x)
+    cached = get(state.imm_memo, addr, nothing)
+    if cached !== nothing
+        cached_out, cached_changed = cached
+        cached_changed && (state.changes += 1)
+        return cached_out
+    end
+    c0 = state.changes
     out = _map_portions(g, x, FD_PORTIONS, state)
-    mut && state !== nothing && (state.memo[x] = out)
+    state.imm_memo[addr] = (out, state.changes != c0)
     return out
 end
 
@@ -763,7 +798,7 @@ end
 function _strip_duals(x)
     d = _dual_zero(x)
     d isa Dual || return x
-    return _map_duals(StripDual{typeof(d)}(), x)
+    return GC.@preserve x _map_duals(StripDual{typeof(d)}(), x)
 end
 
 NonlinearSolveBase.nodual_value(x) = _strip_duals(x)
@@ -772,6 +807,7 @@ NonlinearSolveBase.nodual_value(x) = _strip_duals(x)
 # be rebuilt, such as a field of a user-defined struct, survive stripping.
 function _is_stripped(x, stripped)
     rest = _dual_zero(stripped)
+    rest isa _UnorderableDual && return false
     return !(rest isa Dual) || rest isa typeof(ForwardDiff.value(_dual_zero(x)))
 end
 
@@ -822,7 +858,15 @@ function _primal_problem(prob)
     end
     # The wrapper signatures in `prob.f.f` may be keyed off a Dual `u0` and would miss the
     # primal calls. The inner solve wraps the raw function again.
-    return _unwrap_f(_replace_u0_p(prob, u0, p))
+    newprob = _unwrap_f(_replace_u0_p(prob, u0, p))
+    if hasfield(typeof(newprob), :lb) && (_has_duals(newprob.lb) || _has_duals(newprob.ub))
+        lb = _strip_duals(newprob.lb)
+        ub = _strip_duals(newprob.ub)
+        _is_stripped(newprob.lb, lb) && _is_stripped(newprob.ub, ub) || return nothing
+        newprob = @set newprob.lb = lb
+        newprob = @set newprob.ub = ub
+    end
+    return newprob
 end
 
 @inline _has_tag_duals(::Dual{T}, ::Dual{T}) where {T} = true
@@ -887,7 +931,7 @@ function _root_partials(prob, sol, p, values_p, u = sol.u, postcondition = nothi
     end
     retag = RetagDual{T_retag, typeof(d)}()
     dual = retag(d)
-    dual_p = _map_duals(retag, p)
+    dual_p = GC.@preserve p _map_duals(retag, p)
     # Wrap nested-tag `u` in the outer tag `T_retag` so `fn(u_eval, dual_p)` never tries
     # to order mutually unorderable `Symbol` tags against each other.
     u_eval = if T_retag === _dual_tag(d) && V <: Dual && eltype(u) <: Dual &&
@@ -1225,9 +1269,21 @@ function _lift_portion(template, p, portion::S) where {S}
     return repack(lifted)
 end
 
+function _reinit_inner!(inner, u0, p, abstol, reltol, kwargs)
+    if abstol === nothing && reltol === nothing
+        return SciMLBase.reinit!(inner, u0; p, kwargs...)
+    elseif abstol !== nothing && reltol !== nothing
+        return SciMLBase.reinit!(inner, u0; p, abstol, reltol, kwargs...)
+    elseif abstol !== nothing
+        return SciMLBase.reinit!(inner, u0; p, abstol, kwargs...)
+    else
+        return SciMLBase.reinit!(inner, u0; p, reltol, kwargs...)
+    end
+end
+
 function InternalAPI.reinit!(
         cache::NonlinearSolveForwardDiffCache, args...;
-        p = cache.p, u0 = nothing, u = nothing, kwargs...
+        p = cache.p, u0 = nothing, u = nothing, abstol = nothing, reltol = nothing, kwargs...
     )
     raw_values_p = _strip_duals(p)
     _is_stripped(p, raw_values_p) || throw(
@@ -1240,9 +1296,13 @@ function InternalAPI.reinit!(
     u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
     if cache.native isa Val{true}
         state = convert(typeof(NonlinearSolveBase.get_u(cache.cache)), u0_state)
-        SciMLBase.reinit!(cache.cache, state; p = dual_p, kwargs...)
+        _reinit_inner!(cache.cache, state, dual_p, abstol, reltol, kwargs)
     else
-        SciMLBase.reinit!(cache.cache, _strip_duals(u0_state); p = values_p, kwargs...)
+        inner_abstol = _has_duals(values_p) ? abstol : _primal_tol(abstol)
+        inner_reltol = _has_duals(values_p) ? reltol : _primal_tol(reltol)
+        _reinit_inner!(
+            cache.cache, _strip_duals(u0_state), values_p, inner_abstol, inner_reltol, kwargs
+        )
     end
     cache.p = dual_p
     cache.values_p = values_p
@@ -1295,6 +1355,17 @@ const InterceptedProblem = Union{
 # or `nothing` if the Duals of `d` cannot be separated. `initialization_data` can compute
 # `u0` and `p` from the Dual `p`, so it runs first and is then dropped. The solver conditions
 # the primal problem itself.
+struct _FallbackInitialized{P}
+    prob::P
+end
+
+function _refresh_dual(d, ad_prob)
+    d_post = _dual_zero(ad_prob.p)
+    d_post isa Dual && return d_post
+    d_u0 = _dual_zero(ad_prob.u0)
+    return d_u0 isa Dual ? d_u0 : d
+end
+
 function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     u0 !== nothing && d isa Dual || return nothing
     ForwardDiff.can_dual(eltype(u0)) || return nothing
@@ -1305,6 +1376,9 @@ function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
         has_kwargs(prob) ? get(prob.kwargs, :precondition, nothing) : nothing
     )
     precond !== nothing && _has_duals(precond) && return nothing
+    post = NonlinearSolveBase.get_postcondition(prob, kwargs)
+    post !== nothing && _has_duals(post) && return nothing
+    did_init = false
     if SciMLBase.has_initialization_data(prob.f)
         abstol = get(kwargs, :abstol, nothing)
         reltol = get(kwargs, :reltol, nothing)
@@ -1312,13 +1386,17 @@ function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
             prob, initializealg, prob; abstol, reltol
         )
         prob = _without_initialization(prob)
+        did_init = true
         success || return prob, nothing
     end
     ad_prob = NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
-    _has_duals(_unwrap_f(ad_prob).f.f) && return nothing
+    if _has_duals(_unwrap_f(ad_prob).f.f)
+        return did_init ? _FallbackInitialized(prob) : nothing
+    end
     newprob = _primal_problem(prob)
-    newprob === nothing && return nothing
-    ForwardDiff.can_dual(eltype(newprob.u0)) || return nothing
+    if newprob === nothing || !ForwardDiff.can_dual(eltype(newprob.u0))
+        return did_init ? _FallbackInitialized(prob) : nothing
+    end
     return ad_prob, newprob
 end
 
@@ -1340,14 +1418,10 @@ function InternalAPI.forwarddiff_solve(
     d = _dual_zero(p)
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
+    probs isa _FallbackInitialized &&
+        return primal(probs.prob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
     ad_prob, newprob = probs
-    d_post = _dual_zero(ad_prob.p)
-    if d_post isa Dual
-        d = d_post
-    else
-        d_u0 = _dual_zero(ad_prob.u0)
-        d_u0 isa Dual && (d = d_u0)
-    end
+    d = _refresh_dual(d, ad_prob)
     alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     if newprob === nothing
         failed_primal = _primal_problem(ad_prob)
@@ -1623,14 +1697,10 @@ function InternalAPI.forwarddiff_init(
     d = _dual_zero(p)
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
+    probs isa _FallbackInitialized &&
+        return primal(probs.prob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
     ad_prob, newprob = probs
-    d_post = _dual_zero(ad_prob.p)
-    if d_post isa Dual
-        d = d_post
-    else
-        d_u0 = _dual_zero(ad_prob.u0)
-        d_u0 isa Dual && (d = d_u0)
-    end
+    d = _refresh_dual(d, ad_prob)
     alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     alias_u0 = _alias_u0(prob, kwargs)
     postcondition = NonlinearSolveBase.get_postcondition(prob, kwargs)
