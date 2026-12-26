@@ -143,21 +143,35 @@ function (cache::NativeJLLinearSolveCache)(;
 
     if linu !== nothing && ArrayInterface.can_setindex(linu) &&
             applicable(ldiv!, linu, cache.A, cache.b) && applicable(ldiv!, cache.A, linu)
-        if cache.A isa Diagonal && any(iszero, cache.A.diag)
-            return LinearSolveResult(;
-                u = linu, success = false, retcode = NATIVE_SINGULAR_RETCODE
-            )
+        try
+            ldiv!(linu, cache.A, cache.b)
+        catch err
+            if cache.A isa Diagonal && err isa LinearAlgebra.SingularException
+                return LinearSolveResult(;
+                    u = linu, success = false, retcode = NATIVE_SINGULAR_RETCODE
+                )
+            end
+            rethrow()
         end
-        ldiv!(linu, cache.A, cache.b)
         res = linu
     else
-        if cache.A isa Diagonal && any(iszero, cache.A.diag)
+        try
+            res = cache.A \ cache.b
+        catch err
+            if cache.A isa Diagonal && err isa LinearAlgebra.SingularException
+                return LinearSolveResult(;
+                    u = zero(cache.b) ./ oneunit(eltype(cache.A)),
+                    success = false, retcode = NATIVE_SINGULAR_RETCODE
+                )
+            end
+            rethrow()
+        end
+        if cache.A isa Diagonal && cache.A.diag isa SArray &&
+                cache.b isa Union{Array, SArray} && any(iszero, cache.A.diag)
             return LinearSolveResult(;
-                u = zero(cache.b) ./ oneunit(eltype(cache.A)),
-                success = false, retcode = NATIVE_SINGULAR_RETCODE
+                u = zero.(res), success = false, retcode = NATIVE_SINGULAR_RETCODE
             )
         end
-        res = cache.A \ cache.b
     end
     return LinearSolveResult(; u = res)
 end
