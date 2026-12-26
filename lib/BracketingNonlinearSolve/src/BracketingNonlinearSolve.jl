@@ -18,15 +18,18 @@ sol = solve(prob, ITP())
 """
 module BracketingNonlinearSolve
 
+using ADTypes: AbstractADType, AutoFiniteDiff, AutoForwardDiff
 using ConcreteStructs: @concrete
+using DifferentiationInterface: DifferentiationInterface
+using FiniteDiff: FiniteDiff
 using PrecompileTools: @compile_workload, @setup_workload
 using Reexport: @reexport
 
 using CommonSolve: CommonSolve, solve
 using NonlinearSolveBase: NonlinearSolveBase, AbstractNonlinearSolveAlgorithm,
     NonlinearVerbosity
-using SciMLBase: SciMLBase, IntervalNonlinearProblem, ReturnCode
-using SciMLLogging: @SciMLMessage, AbstractVerbosityPreset
+using SciMLBase: SciMLBase, AbstractNonlinearProblem, IntervalNonlinearProblem, ReturnCode
+using SciMLLogging: @SciMLMessage, AbstractVerbosityPreset, None
 
 abstract type AbstractBracketingAlgorithm <: AbstractNonlinearSolveAlgorithm end
 
@@ -41,6 +44,15 @@ include("itp.jl")
 include("muller.jl")
 include("ridder.jl")
 include("modAB.jl")
+include("newton_bracket.jl")
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
+    include("alg_specs.jl")
+end
+
+# A verbosity preset becomes a `NonlinearVerbosity`; any other `verbose` passes through unchanged.
+nonlinear_verbosity(verbose::NonlinearVerbosity) = verbose
+nonlinear_verbosity(verbose::AbstractVerbosityPreset) = NonlinearVerbosity(verbose)
+nonlinear_verbosity(verbose) = verbose
 
 # Default Algorithm
 function CommonSolve.solve(prob::IntervalNonlinearProblem; kwargs...)
@@ -59,6 +71,9 @@ function CommonSolve.solve(
     # here so they bind before __solve defaults (e.g. abstol = nothing). Solve kwargs
     # override problem kwargs, matching NonlinearSolveBase.solve_call.
     kwargs = isempty(prob.kwargs) ? kwargs : merge(values(prob.kwargs)::NamedTuple, kwargs)
+    if haskey(kwargs, :verbose)
+        kwargs = (; kwargs..., verbose = nonlinear_verbosity(kwargs[:verbose]))
+    end
     return bracketingnonlinear_solve_up(
         prob::IntervalNonlinearProblem, sensealg, prob.p, alg, args...; kwargs...
     )
@@ -68,6 +83,16 @@ function bracketingnonlinear_solve_up(
         prob::IntervalNonlinearProblem, sensealg, p, alg, args...; kwargs...
     )
     return SciMLBase.__solve(prob, alg, args...; kwargs...)
+end
+
+# Without this, the generic fallback in NonlinearSolveBase calls `solve` again and
+# overflows the stack.
+function SciMLBase.__solve(
+        prob::AbstractNonlinearProblem, alg::AbstractBracketingAlgorithm, args...; kwargs...
+    )
+    throw(ArgumentError("$(nameof(typeof(alg))) is a bracketing method and needs an \
+                         `IntervalNonlinearProblem`, but got a `$(nameof(typeof(prob)))`. \
+                         Give the bracket with `IntervalNonlinearProblem(f, (left, right), p)`."))
 end
 
 @setup_workload begin
@@ -87,6 +112,7 @@ end
 
 @reexport using SciMLBase, NonlinearSolveBase
 
-export Alefeld, Bisection, Brent, Falsi, ITP, Muller, Ridder, ModAB
+export Alefeld, Bisection, Brent, Falsi, ITP, Muller, Ridder, ModAB, NewtonBracket,
+    NewtonBisection
 
 end

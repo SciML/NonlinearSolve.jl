@@ -2,7 +2,8 @@
     QuasiNewtonAlgorithm(;
         linesearch = missing, trustregion = missing, descent, update_rule, reinit_rule,
         initialization, max_resets::Int = typemax(Int), name::Symbol = :unknown,
-        max_shrink_times::Int = typemax(Int), concrete_jac = Val(false)
+        max_shrink_times::Int = typemax(Int), concrete_jac = Val(false),
+        inverse_linsolve = nothing
     )
 
 Nonlinear Solve Algorithms using an Iterative Approximation of the Jacobian. Most common
@@ -23,6 +24,10 @@ examples include [`Broyden`](@ref)'s Method.
   - `initialization`: The initialization method to use to initialize the Jacobian. This
     needs to follow the [`NonlinearSolveBase.AbstractJacobianInitialization`](@ref)
     interface.
+  - `inverse_linsolve`: the linear solver that builds the inverse Jacobian for update
+    rules that store it, at initialization and at resets. `nothing` (the default)
+    selects LinearSolve's default algorithm. The descent's linear solver is not used for
+    this.
 """
 @concrete struct QuasiNewtonAlgorithm <: AbstractNonlinearSolveAlgorithm
     linesearch
@@ -37,6 +42,18 @@ examples include [`Broyden`](@ref)'s Method.
 
     concrete_jac <: Union{Val{false}, Val{true}}
     name::Symbol
+
+    inverse_linsolve
+end
+
+function QuasiNewtonAlgorithm(
+        linesearch, trustregion, descent, update_rule, reinit_rule, initialization,
+        max_resets, max_shrink_times, concrete_jac, name
+    )
+    return QuasiNewtonAlgorithm(
+        linesearch, trustregion, descent, update_rule, reinit_rule, initialization,
+        max_resets, max_shrink_times, concrete_jac, name, nothing
+    )
 end
 
 NonlinearSolveBase.supports_postcondition(::QuasiNewtonAlgorithm) = true
@@ -44,11 +61,12 @@ NonlinearSolveBase.supports_postcondition(::QuasiNewtonAlgorithm) = true
 function QuasiNewtonAlgorithm(;
         linesearch = missing, trustregion = missing, descent, update_rule, reinit_rule,
         initialization, max_resets::Int = typemax(Int), name::Symbol = :unknown,
-        max_shrink_times::Int = typemax(Int), concrete_jac = Val(false)
+        max_shrink_times::Int = typemax(Int), concrete_jac = Val(false),
+        inverse_linsolve = nothing
     )
     return QuasiNewtonAlgorithm(
         linesearch, trustregion, descent, update_rule, reinit_rule, initialization,
-        max_resets, max_shrink_times, concrete_jac, name
+        max_resets, max_shrink_times, concrete_jac, name, inverse_linsolve
     )
 end
 
@@ -133,6 +151,7 @@ function InternalAPI.reinit_self!(
     # A carried Jacobian keeps its age; refreshes follow the reset rule and `max_resets`.
     carry = reuse_jacobian && (cache.nsteps > 0 || cache.carry_jacobian) && !cache.force_reinit
     cache.carry_jacobian = carry
+    carry && seed_residual!(cache.reinit_rule_cache, NonlinearSolveBase.get_fu(cache))
     cache.nsteps = 0
     cache.nresets = 0
     if !carry
@@ -233,7 +252,7 @@ function SciMLBase.__init(
 
         linsolve_workspace,
             J = Utils.unwrap_val(inverted_jac) ?
-            Utils.linsolve_workspace(J) : (nothing, J)
+            Utils.linsolve_workspace(J, alg.inverse_linsolve) : (nothing, J)
 
         descent_cache = InternalAPI.init(
             prob, alg.descent, J, fu, u;
@@ -305,7 +324,14 @@ function InternalAPI.step!(
     )
     new_jacobian = true
     @static_timeit cache.timer "jacobian init/reinit" begin
-        if cache.nsteps == 0 && !cache.carry_jacobian  # First Step is special ignore kwargs
+        if cache.nsteps == 0 && !cache.carry_jacobian
+            # The first step always uses the initialization cache
+            # A polyalgorithm with `alias_u0 = true` shares `u` between its subcaches.
+            force_refresh = recompute_jacobian === true ||
+                !all(isequal.(cache.u, cache.u_cache))
+            validate_initial_jacobian!(
+                cache.initialization_cache, cache.p, force_refresh, recompute_jacobian === nothing
+            )
             J_init = InternalAPI.solve!(
                 cache.initialization_cache, cache.fu, cache.u, Val(false)
             )
@@ -334,8 +360,11 @@ function InternalAPI.step!(
                 reinit, countable_reinit = true, true
                 cache.force_reinit = false
             elseif recompute_jacobian === nothing
-                # Standard Step
-                reinit = InternalAPI.solve!(
+                # Standard Step. The first step of a carried restart has no direction of
+                # its own yet, so only a rule that looks at the Jacobian alone applies.
+                first_carried_step = cache.nsteps == 0 && cache.carry_jacobian
+                reinit = (!first_carried_step || !depends_on_step_history(cache.reinit_rule_cache)) &&
+                    InternalAPI.solve!(
                     cache.reinit_rule_cache, cache.J, cache.fu, cache.u, SciMLBase.get_du(cache)
                 )
                 reinit && (countable_reinit = true)
@@ -385,11 +414,17 @@ function InternalAPI.step!(
     end
 
     if !descent_result.linsolve_success
-        if new_jacobian && cache.steps_since_last_reset == 0
-            # Extremely pathological case. Jacobian was just reset and linear solve
-            # failed. Should ideally never happen in practice unless true jacobian init
+        if (new_jacobian && cache.steps_since_last_reset == 0) ||
+                (cache.nsteps == 0 && !cache.carry_jacobian)
+            # Extremely pathological case. Jacobian was just initialized/reset and linear
+            # solve failed. Should ideally never happen in practice unless true jacobian init
             # is used.
-            cache.retcode = ReturnCode.InternalLinearSolveFailed
+            cache.retcode = if hasfield(typeof(descent_result), :linsolve_retcode) &&
+                    descent_result.linsolve_retcode === SINGULAR_RETCODE
+                descent_result.linsolve_retcode
+            else
+                ReturnCode.InternalLinearSolveFailed
+            end
             cache.force_stop = true
             return
         else

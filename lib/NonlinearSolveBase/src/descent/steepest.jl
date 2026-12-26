@@ -56,7 +56,7 @@ end
 
 function InternalAPI.solve!(
         cache::SteepestDescentCache, J, fu, u, idx::Val = Val(1);
-        new_jacobian::Bool = true, kwargs...
+        new_jacobian::Bool = true, reuse_preconditioner::Bool = false, kwargs...
     )
     δu = SciMLBase.get_du(cache, idx)
     if Utils.unwrap_val(cache.preinverted_jacobian)
@@ -68,7 +68,10 @@ function InternalAPI.solve!(
         δu = Utils.restructure(SciMLBase.get_du(cache, idx), linres.u)
         if !linres.success
             set_du!(cache, δu, idx)
-            return DescentResult(; δu, success = false, linsolve_success = false)
+            return DescentResult(;
+                δu, success = false, linsolve_success = false,
+                linsolve_retcode = linres.retcode
+            )
         end
     else
         @assert J !== nothing "`J` must be provided when `preinverted_jacobian = Val(false)`."

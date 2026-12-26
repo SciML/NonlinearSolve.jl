@@ -135,6 +135,7 @@ include("forward_diff.jl")
     (
         last_step_accepted, preinverted_jacobian, normal_form,
         requires_normal_form_jacobian, requires_normal_form_rhs, returns_norm_form_damping,
+        normal_form_workspace, normal_form_jacobian!!,
         stores_full_jacobian, get_full_jacobian, jacobian_initialized_preinverted,
         store_inverse_jacobian,
     )
@@ -151,10 +152,13 @@ include("forward_diff.jl")
 @compat(public, (residual_only_termination_mode, trace_is_active))
 @compat(public, (NonlinearSolveNoInitCache,))
 @compat(public, (get_concrete_problem, initialization_alg))
+@compat(public, (prepare_autospecialized_problem,))
 @compat(public, (solve_call,))
 @compat(public, (nlls_solve_adjoint_dp,))
 @compat(public, (construct_linear_solver, needs_square_A, needs_concrete_A, get_linear_cache))
-@compat(public, (construct_jacobian_cache, reused_jacobian))
+@compat(
+    public, (construct_jacobian_cache, reused_jacobian, jacobian_computed_at_construction)
+)
 @compat(public, (reset_update_rule_state!,))
 @compat(
     public,
@@ -170,6 +174,8 @@ export RelTerminationMode, AbsTerminationMode,
     NormTerminationMode, RelNormTerminationMode, AbsNormTerminationMode,
     RelNormSafeTerminationMode, AbsNormSafeTerminationMode,
     RelNormSafeBestTerminationMode, AbsNormSafeBestTerminationMode
+
+@compat(public, (RobustTrustRegionLinsolve,))
 
 export DescentResult, SteepestDescent, NewtonDescent, DampedNewtonDescent, Dogleg,
     GeodesicAcceleration, MoreTrustRegionDescent, TrustRegionSubproblem,

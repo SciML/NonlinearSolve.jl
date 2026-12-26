@@ -56,6 +56,12 @@ Klement
 LimitedMemoryBroyden
 ```
 
+## Strongly Connected Component Solvers
+
+```@docs
+SCCNonlinearSolve.SCCAlg
+```
+
 ## Homotopy / Continuation Solvers
 
 ```@docs

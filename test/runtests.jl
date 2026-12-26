@@ -34,6 +34,7 @@ else
         # --- Base-env groups (no extra deps; part of the "All" run) ---
         core = function ()
             @time @safetestset "NLLS Analytic Jacobian" include("Core/core_tests__item1.jl")
+            @time @safetestset "AlgSpec Metadata" include("Core/alg_spec.jl")
             @time @safetestset "PolyAlgorithm Type Inference" include("Core/core_tests__item3.jl")
             @time @safetestset "PolyAlgorithm Aliasing" include("Core/core_tests__item5.jl")
             @time @safetestset "BigFloat Support" include("Core/core_tests__item7.jl")
@@ -93,6 +94,7 @@ else
             @time @safetestset "HomotopySweep regrows the step after bisecting a hard region" include("Core/homotopy_sweep_tests__item21.jl")
             @time @safetestset "Continuation drivers return concretely-typed solutions (no Any-typed original)" include("Core/homotopy_sweep_tests__item22.jl")
             @time @safetestset "HomotopySweep init/reinit!/solve! cache reuse" include("Core/homotopy_sweep_tests__item23.jl")
+            @time @safetestset "HomotopySweep and ArcLengthContinuation accept scalar (Number) states" include("Core/homotopy_sweep_tests__item24.jl")
             @time @safetestset "Kantorovich homotopy controller" include("Core/kantorovich_homotopy_tests__item1.jl")
             @time @safetestset "ArcLengthContinuation construction + defaults" include("Core/arclength_tests__item1.jl")
             @time @safetestset "ArcLengthContinuation happy path (fold-free, matches sweep)" include("Core/arclength_tests__item2.jl")
@@ -119,6 +121,8 @@ else
         groups = Dict(
             "PolyAlgorithms" => function ()
                 @time @safetestset "Bounded default polyalgorithm" include("PolyAlgorithms/bounded_defaults_tests.jl")
+                @time @safetestset "Initialization algorithm choice" include("PolyAlgorithms/initialization_nlsolve_tests.jl")
+                @time @safetestset "Initialization algorithm by problem size" include("PolyAlgorithms/initialization_alg_tests.jl")
                 @time @safetestset "SobolMultistart bounded recovery" include("PolyAlgorithms/sobol_multistart_tests.jl")
                 @time @safetestset "Basic PolyAlgorithms" include("PolyAlgorithms/core_tests__item2.jl")
                 @time @safetestset "PolyAlgorithms Autodiff" include("PolyAlgorithms/core_tests__item4.jl")
@@ -127,6 +131,7 @@ else
                 @time @safetestset "Inplace Matrix Resizing" include("PolyAlgorithms/core_tests__item15.jl")
                 @time @safetestset "Default Algorithm Singular Handling" include("PolyAlgorithms/core_tests__item19.jl")
                 @time @safetestset "Default polyalgs are forward-mode only: Issue #837" include("PolyAlgorithms/core_tests__item20.jl")
+                @time @safetestset "Generated polyalg solve infers with alias_u0" include("PolyAlgorithms/alias_u0_inference_tests.jl")
                 return @time @safetestset "23 Test Problems: PolyAlgorithms" include("PolyAlgorithms/23_test_problems_tests__item1.jl")
             end,
             "Verbosity" => function ()
@@ -169,6 +174,7 @@ else
                     @time @safetestset "FastLevenbergMarquardt.jl + StaticArrays" include("Wrappers/least_squares_tests__item4.jl")
                     @time @safetestset "Steady State Problems" include("Wrappers/rootfind_tests__item1.jl")
                     @time @safetestset "Nonlinear Root Finding Problems" include("Wrappers/rootfind_tests__item2.jl")
+                    @time @safetestset "Extension jac scalar and matrix u0" include("Wrappers/extension_jac_shapes_tests.jl")
                     return @time @safetestset "PETSc buffer ownership" include("Wrappers/petsc_gc_tests__item1.jl")
                 end,
             ),

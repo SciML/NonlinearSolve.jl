@@ -13,22 +13,30 @@ using NonlinearSolveBase: NonlinearSolveBase, LinearSolveJLCache, LinearSolveRes
 
 Utils.is_extension_loaded(::Val{:LinearSolve}) = true
 
-function (cache::LinearSolveJLCache)(;
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
+    nothing
+
+@inline function (cache::LinearSolveJLCache)(;
         A = nothing, b = nothing, linu = nothing,
-        reuse_A_if_factorization = false, kwargs...
+        reuse_A_if_factorization = false, reuse_preconditioner = false, kwargs...
     )
     cache.stats.nsolve += 1
 
-    update_A!(cache, A, reuse_A_if_factorization)
+    update_A!(cache, A, reuse_A_if_factorization, reuse_preconditioner)
     b !== nothing && setproperty!(cache.lincache, :b, b)
     linu !== nothing && NonlinearSolveBase.set_lincache_u!(cache, linu)
 
     linres = solve!(cache.lincache)
-    if linres.retcode === ReturnCode.Failure
-        return LinearSolveResult(; linres.u, success = false)
+    retcode = linres.retcode
+    success = if retcode === ReturnCode.Infeasible
+        # SimpleGMRES can supply a usable partial Newton direction on a singular system.
+        cache.lincache.alg isa LinearSolve.SimpleGMRES && all(isfinite, linres.u)
     else
-        return LinearSolveResult(; linres.u)
+        retcode !== ReturnCode.Failure && retcode !== SINGULAR_RETCODE &&
+            retcode !== ReturnCode.APosterioriSafetyFailure
     end
+    return LinearSolveResult(; linres.u, success, retcode)
 end
 
 function NonlinearSolveBase.needs_square_A(linsolve::SciMLLinearSolveAlgorithm, ::Any)
@@ -63,8 +71,8 @@ function NonlinearSolveBase.needs_concrete_A(linsolve::SciMLLinearSolveAlgorithm
     return LinearSolve.needs_concrete_A(linsolve)
 end
 
-update_A!(cache::LinearSolveJLCache, ::Nothing, reuse) = cache
-function update_A!(cache::LinearSolveJLCache, A, reuse)
+update_A!(cache::LinearSolveJLCache, ::Nothing, reuse, reuse_precs) = cache
+@inline function update_A!(cache::LinearSolveJLCache, A, reuse, reuse_precs)
     # Dispatch on the *resolved* algorithm stored in the LinearSolve cache.
     # `cache.linsolve` is the user-passed object (e.g. `KLUFactorization()`), which has
     # no `alg` field, so the old `safe_getproperty(cache.linsolve, Val(:alg))` returned
@@ -72,28 +80,30 @@ function update_A!(cache::LinearSolveJLCache, A, reuse)
     # method re-sets `A` unconditionally, marking the LinearSolve cache fresh, so
     # factorization algorithms refactorized on every call even when the caller asked
     # for reuse via `reuse_A_if_factorization` (and `nfactors` was never incremented).
-    return update_A!(cache, cache.lincache.alg, A, reuse)
+    return update_A!(cache, cache.lincache.alg, A, reuse, reuse_precs)
 end
 
-function update_A!(cache::LinearSolveJLCache, alg, A, reuse)
+function update_A!(cache::LinearSolveJLCache, alg, A, reuse, reuse_precs)
     # Not a Factorization Algorithm so don't update `nfactors`. `A` is always rebound
-    # (a matrix-free `A` follows the iterate); a reuse request keeps the preconditioner.
-    set_lincache_A!(cache.lincache, A; reuse_precs = reuse)
+    # (a matrix-free `A` follows the iterate); only a policy-driven step keeps the
+    # preconditioner.
+    set_lincache_A!(cache.lincache, A; reuse_precs)
     return cache
 end
-function update_A!(cache::LinearSolveJLCache, ::LinearSolve.AbstractFactorization, A, reuse)
+function update_A!(
+        cache::LinearSolveJLCache, ::LinearSolve.AbstractFactorization, A, reuse, reuse_precs
+    )
     reuse && return cache
     set_lincache_A!(cache.lincache, A)
     cache.stats.nfactors += 1
     return cache
 end
-function update_A!(
-        cache::LinearSolveJLCache, alg::LinearSolve.DefaultLinearSolver, A, reuse
+@inline function update_A!(
+        cache::LinearSolveJLCache, alg::LinearSolve.DefaultLinearSolver, A, reuse, reuse_precs
     )
-    if alg ==
-            LinearSolve.DefaultLinearSolver(LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES)
+    if alg.alg === LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES
         # Force a reset of the cache. This is not properly handled in LinearSolve.jl
-        set_lincache_A!(cache.lincache, A; reuse_precs = reuse)
+        set_lincache_A!(cache.lincache, A; reuse_precs)
         return cache
     end
     reuse && return cache
@@ -122,8 +132,7 @@ function LinearSolve.update_tolerances!(cache::LinearSolveJLCache; kwargs...)
 end
 
 function InternalAPI.reinit!(
-        cache::LinearSolveJLCache, args...; u = missing, p = missing,
-        reuse_jacobian::Bool = false, kwargs...
+        cache::LinearSolveJLCache, args...; u = missing, p = missing, kwargs...
     )
     # `u`/`p` left as `missing` mean "unchanged" — preserve the current values rather than
     # overwriting them with `missing`. Otherwise a `reinit!` that only updates `u` (the
@@ -140,10 +149,8 @@ function InternalAPI.reinit!(
         cur.u
     end
     p_new = p === missing ? cur.p : p
-    return SciMLBase.reinit!(
-        cache.lincache; p = LinearSolveParameters(u_fixed, p_new),
-        reuse_precs = reuse_jacobian
-    )
+    cache.lincache.p = LinearSolveParameters(u_fixed, p_new)
+    return nothing
 end
 
 end

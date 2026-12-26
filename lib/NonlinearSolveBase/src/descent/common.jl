@@ -1,7 +1,8 @@
 """
     DescentResult(;
         δu = missing, u = missing, success::Bool = true, linsolve_success::Bool = true,
-        extras = (;)
+        extras = (;),
+        linsolve_retcode::ReturnCode.T = linsolve_success ? ReturnCode.Success : ReturnCode.Failure
     )
 
 Construct a `DescentResult` object.
@@ -12,10 +13,12 @@ Construct a `DescentResult` object.
   - `u`: The new iterate. This is provided only for multi-step methods currently.
   - `success`: Certain Descent Algorithms can reject a descent direction for example
     [`GeodesicAcceleration`](@ref).
-  - `linsolve_success`: Whether the line search was successful.
+  - `linsolve_success`: Whether the linear solve succeeded.
   - `extras`: A named tuple containing intermediates computed during the solve.
     For example, [`GeodesicAcceleration`](@ref) returns `NamedTuple{(:v, :a)}` containing
     the "velocity" and "acceleration" terms.
+  - `linsolve_retcode`: Return code of an unsuccessful linear solve, when available. Defaults
+    to `ReturnCode.Failure` if the linear solve failed and `ReturnCode.Success` otherwise.
 """
 @concrete struct DescentResult
     δu
@@ -23,14 +26,23 @@ Construct a `DescentResult` object.
     success::Bool
     linsolve_success::Bool
     extras
+    linsolve_retcode::ReturnCode.T
+end
+
+function DescentResult(δu, u, success::Bool, linsolve_success::Bool, extras)
+    return DescentResult(
+        δu, u, success, linsolve_success, extras,
+        linsolve_success ? ReturnCode.Success : ReturnCode.Failure
+    )
 end
 
 function DescentResult(;
         δu = missing, u = missing, success::Bool = true, linsolve_success::Bool = true,
-        extras = (;)
+        extras = (;),
+        linsolve_retcode::ReturnCode.T = linsolve_success ? ReturnCode.Success : ReturnCode.Failure
     )
     @assert δu !== missing || u !== missing
-    return DescentResult(δu, u, success, linsolve_success, extras)
+    return DescentResult(δu, u, success, linsolve_success, extras, linsolve_retcode)
 end
 
 """
@@ -80,4 +92,32 @@ function _more_scaling(s)
         ArgumentError("`scaling` must be a `TrustRegionScaling` (`None`, `Jacobian`, \
                        or `Auto`), got `$(s)`.")
     )
+end
+
+"""
+    normal_form_workspace(J)
+
+Return a workspace that lets [`normal_form_jacobian!!`](@ref) overwrite an existing `JᵀJ`
+with `transpose(J) * J` without allocating, or `nothing` when `J`'s type has no specialized
+in-place kernel. Descent caches build it once at `init` from the initial Jacobian.
+
+`SparseMatrixCSC` Jacobians get a workspace from the SparseArrays extension. A new Jacobian
+type opts in by adding a method of this function together with the matching
+`normal_form_jacobian!!(JᵀJ, J, workspace)` method.
+"""
+normal_form_workspace(::Any) = nothing
+
+"""
+    normal_form_jacobian!!(JᵀJ, J, workspace)
+
+Return `transpose(J) * J`, writing it into `JᵀJ` when `JᵀJ` is mutable, and returning a
+new array otherwise. The destination must not share storage with `J`.
+
+`workspace` is the result of [`normal_form_workspace`](@ref) on a Jacobian of the same
+type as `J`. Callers must use the returned value: a specialized method falls back to the
+allocating product when `J`'s sparsity pattern no longer matches `JᵀJ`.
+"""
+function normal_form_jacobian!!(JᵀJ, J, ::Any)
+    @bb JᵀJ = transpose(J) × J
+    return JᵀJ
 end

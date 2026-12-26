@@ -1,56 +1,50 @@
-using NonlinearSolveQuasiNewton, SciMLBase, Test
+using NonlinearSolveQuasiNewton, NonlinearSolveBase, LinearSolve, ForwardDiff, SciMLBase, Test
 
-cubic(u, p) = u.^3 .+ u .- p
-cubic!(du, u, p) = (du .= u.^3 .+ u .- p; nothing)
+f(u, p) = [u[1]^2 - p, u[1] * u[2] - 1.0]
+prob = NonlinearProblem(f, [1.0, 1.0], 2.0)
+root(p) = [sqrt(p), inv(sqrt(p))]
 
-algs = (
-    "Broyden" => Broyden(),
-    "Broyden (bad)" => Broyden(; update_rule = Val(:bad_broyden)),
-    "Broyden (true jacobian)" => Broyden(; init_jacobian = Val(:true_jacobian)),
-    "Klement" => Klement(),
-    "Klement (true jacobian diagonal)" => Klement(; init_jacobian = Val(
-        :true_jacobian_diagonal,
-    )),
-    "LimitedMemoryBroyden" => LimitedMemoryBroyden(),
-)
-true_jacobian_algs = ("Broyden (true jacobian)", "Klement (true jacobian diagonal)")
-kw = (; abstol = 1.0e-10, reltol = 1.0e-10)
+# the linear-solve cache that inverts the Jacobian when Broyden (re)builds its inverse
+inverse_solver(cache) = cache.linsolve_workspace.lincache.lincache.alg
 
-@testset "$(algname)" for (algname, alg) in algs
-    @testset "$(name)" for (name, f, iip) in (("oop", cubic, false), ("iip", cubic!, true))
-        carried = init(NonlinearProblem{iip}(f, fill(1.5, 4), 2.0), alg; kw...)
-        solve!(carried)
-        for p in (2.1, 2.2)
-            reinit!(carried, copy(carried.u); p, reuse_jacobian = true)
-            sol = solve!(carried)
+default_alg = Broyden(; init_jacobian = Val(:true_jacobian))
+alg = Broyden(; init_jacobian = Val(:true_jacobian), linsolve = LUFactorization())
 
-            plain = init(NonlinearProblem{iip}(f, fill(1.5, 4), p), alg; kw...)
-            plain_sol = solve!(plain)
+@testset "linsolve selects the inverse-Jacobian solver" begin
+    @test inverse_solver(init(prob, alg)) isa LUFactorization
+    @test !(inverse_solver(init(prob, default_alg)) isa LUFactorization)
 
-            @test SciMLBase.successful_retcode(sol)
-            @test sol.u ≈ plain_sol.u rtol = 1.0e-8
-            if algname in true_jacobian_algs
-                @test carried.stats.njacs == 0
-                @test plain.stats.njacs ≥ 1
-            end
-        end
-    end
+    sol = solve(prob, alg; abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(2.0) atol = 1.0e-8
+    @test maximum(abs, f(sol.u, 2.0)) < 1.0e-8
 end
 
-@testset "a forced refresh still reinitializes a carried Jacobian" begin
-    alg = Broyden(; init_jacobian = Val(:true_jacobian))
-    cache = init(NonlinearProblem(cubic, fill(1.5, 4), 2.0), alg; kw...)
+@testset "linsolve is used again when the inverse is rebuilt" begin
+    cache = init(prob, alg; abstol = 1.0e-10)
     solve!(cache)
-    reinit!(cache, copy(cache.u); p = 2.1, reuse_jacobian = true)
-    step!(cache; recompute_jacobian = true)
-    @test cache.stats.njacs == 1
-    @test SciMLBase.successful_retcode(solve!(cache))
+    reinit!(cache; u0 = [1.0, 1.0], p = 3.0)
+    SciMLBase.step!(cache)
+    SciMLBase.step!(cache; recompute_jacobian = true)
+    @test inverse_solver(cache) isa LUFactorization
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(3.0) atol = 1.0e-8
 end
 
-@testset "reuse_jacobian before any step has no Jacobian to carry" begin
-    alg = Broyden(; init_jacobian = Val(:true_jacobian))
-    cache = init(NonlinearProblem(cubic, fill(1.5, 4), 2.0), alg; kw...)
-    reinit!(cache, fill(1.5, 4); p = 2.1, reuse_jacobian = true)
-    @test SciMLBase.successful_retcode(solve!(cache))
-    @test cache.stats.njacs ≥ 1
+@testset "a descent's linsolve does not select the inverse-Jacobian solver" begin
+    # an inverse-storing QuasiNewtonAlgorithm whose descent carries a linear solver keeps
+    # LinearSolve's default algorithm for the inverse, as Broyden without `linsolve` does
+    legacy = QuasiNewtonAlgorithm(;
+        default_alg.linesearch, default_alg.update_rule, default_alg.reinit_rule,
+        default_alg.initialization, default_alg.max_resets, default_alg.concrete_jac,
+        default_alg.name,
+        descent = NonlinearSolveBase.NewtonDescent(; linsolve = LUFactorization())
+    )
+    @test typeof(inverse_solver(init(prob, legacy))) ==
+        typeof(inverse_solver(init(prob, default_alg)))
+    @test !(inverse_solver(init(prob, legacy)) isa LUFactorization)
+    sol = solve(prob, legacy; abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ root(2.0) atol = 1.0e-8
 end

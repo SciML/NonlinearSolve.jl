@@ -87,6 +87,9 @@ end
 
     # State Affect
     make_new_jacobian::Bool
+    # Whether `jac_cache` still holds the Jacobian it evaluated during construction, which
+    # is valid at the construction state and parameters until the first step or `reinit!`.
+    initial_jacobian_valid::Bool
     # Whether `fu` still belongs to the iterate before the last step, because that step was
     # taken with `evaluate_residual = false`.
     fu_deferred::Bool
@@ -147,12 +150,14 @@ function InternalAPI.reinit_self!(
     cache.total_time = 0.0
     cache.force_stop = false
     cache.retcode = ReturnCode.Default
-    if reuse_jacobian
+    # A deferred residual leaves an accepted step uncounted, so it cannot be carried.
+    carried = reuse_jacobian && !cache.fu_deferred &&
         carry_jacobian_reuse!(cache.jacobian_reuse_cache, cache.fu)
-    else
+    if !carried
         cache.make_new_jacobian = true
         reset_jacobian_reuse!(cache.jacobian_reuse_cache, cache.fu)
     end
+    cache.initial_jacobian_valid = false
     cache.fu_deferred = false
 
     NonlinearSolveBase.reset!(cache.trace)
@@ -327,7 +332,7 @@ function SciMLBase.__init(
 
         if has_forcing
             forcing_cache = InternalAPI.init(
-                _ad_prob, alg.forcing, fu, u, u, _ad_prob.p; stats, internalnorm,
+                _ad_prob, alg.forcing, _ad_prob.f, fu, u, _ad_prob.p; stats, internalnorm,
                 autodiff = ifelse(
                     provided_jvp_autodiff, alg.jvp_autodiff, alg.vjp_autodiff
                 ),
@@ -349,7 +354,9 @@ function SciMLBase.__init(
             jac_cache, descent_cache, forcing_cache, jacobian_reuse_cache,
             linesearch_cache, trustregion_cache,
             stats, 0, maxiters, maxtime, alg.max_shrink_times, timer,
-            0.0, true, false, termination_cache, trace, ReturnCode.Default, false, kwargs,
+            0.0, true,
+            jacobian_computed_at_construction(jac_cache), false,
+            termination_cache, trace, ReturnCode.Default, false, kwargs,
             initializealg, verbose
         )
         NonlinearSolveBase.run_initialization!(cache)
@@ -372,11 +379,21 @@ function NonlinearSolveBase.supports_deferred_residual(
     return !NonlinearSolveBase.trace_is_active(cache.trace)
 end
 
+function _active_forcing_cache(cache, J)
+    fc = cache.forcing_cache
+    if fc === nothing || fc === missing || cache.u isa Number || J isa Diagonal
+        return nothing
+    end
+    return fc
+end
+
 function NonlinearSolveBase.refresh_residual!(cache::GeneralizedFirstOrderAlgorithmCache)
     cache.fu_deferred || return nothing
     cache.fu_deferred = false
     Utils.evaluate_f!(cache, cache.u, cache.p)
     schedule_next_jacobian!(cache)
+    fc = _active_forcing_cache(cache, nothing)
+    fc !== nothing && post_step_forcing!(fc, nothing, cache.u, cache.fu, nothing, cache.nsteps)
     NonlinearSolveBase.check_and_update!(cache, cache.fu, cache.u, cache.u_cache)
     return nothing
 end
@@ -404,11 +421,17 @@ function InternalAPI.step!(
     policy_driven = recompute_jacobian === nothing
     @static_timeit cache.timer "jacobian" begin
         new_jacobian = policy_driven ? cache.make_new_jacobian : recompute_jacobian
-        if new_jacobian
+        # `u_cache` is compared because a polyalgorithm with `alias_u0 = true` shares `u`
+        # between its subcaches, so an earlier subalgorithm may have moved it.
+        reuse_initial = policy_driven && cache.initial_jacobian_valid &&
+            all(isequal.(cache.u, cache.u_cache)) &&
+            jacobian_computed_at_construction(cache.jac_cache, cache.p)
+        if new_jacobian && !reuse_initial
             J = cache.jac_cache(cache.u)
         else
             J = reused_jacobian(cache.jac_cache, cache.u)
         end
+        cache.initial_jacobian_valid = false
     end
     new_jacobian && reset_jacobian_reuse!(cache.jacobian_reuse_cache, cache.fu)
 
@@ -421,22 +444,30 @@ function InternalAPI.step!(
         return
     end
 
-    has_forcing = cache.forcing_cache !== nothing && cache.forcing_cache !== missing && !(cache.u isa Number) && !(J isa Diagonal)
+    forcing_cache = _active_forcing_cache(cache, J)
+    has_forcing = forcing_cache !== nothing
 
     if has_forcing
-        pre_step_forcing!(cache.forcing_cache, cache.descent_cache, J, cache.u, cache.fu, cache.nsteps)
+        pre_step_forcing!(forcing_cache, cache.descent_cache, J, cache.u, cache.fu, cache.nsteps)
     end
+
+    # Only a policy-driven reuse keeps an iterative solver's preconditioner; a manual
+    # `recompute_jacobian` override leaves the solver to rebuild it.
+    reuse_preconditioner = policy_driven && !new_jacobian &&
+        reuses_jacobian(cache.jacobian_reuse_cache.policy)
 
     @static_timeit cache.timer "descent" begin
         if cache.trustregion_cache !== nothing &&
                 hasfield(typeof(cache.trustregion_cache), :trust_region)
             descent_result = InternalAPI.solve!(
                 cache.descent_cache, J, cache.fu, cache.u;
-                new_jacobian, cache.trustregion_cache.trust_region, cache.kwargs...
+                new_jacobian, reuse_preconditioner,
+                cache.trustregion_cache.trust_region, cache.kwargs...
             )
         else
             descent_result = InternalAPI.solve!(
-                cache.descent_cache, J, cache.fu, cache.u; new_jacobian, cache.kwargs...
+                cache.descent_cache, J, cache.fu, cache.u;
+                new_jacobian, reuse_preconditioner, cache.kwargs...
             )
         end
     end
@@ -444,7 +475,12 @@ function InternalAPI.step!(
     if !descent_result.linsolve_success
         if new_jacobian
             # Jacobian Information is current and linear solve failed terminate the solve
-            cache.retcode = ReturnCode.InternalLinearSolveFailed
+            cache.retcode = if hasfield(typeof(descent_result), :linsolve_retcode) &&
+                    descent_result.linsolve_retcode === SINGULAR_RETCODE
+                descent_result.linsolve_retcode
+            else
+                ReturnCode.InternalLinearSolveFailed
+            end
             cache.force_stop = true
             return
         else
@@ -461,10 +497,6 @@ function InternalAPI.step!(
     δu, descent_intermediates = descent_result.δu, descent_result.extras
 
     if descent_result.success
-        if has_forcing
-            post_step_forcing!(cache.forcing_cache, J, cache.u, cache.fu, δu, cache.nsteps)
-        end
-
         accepted_step = false
         if cache.globalization isa Val{:LineSearch}
             @static_timeit cache.timer "linesearch" begin
@@ -521,7 +553,7 @@ function InternalAPI.step!(
             end
         elseif cache.globalization isa Val{:None}
             @static_timeit cache.timer "step" begin
-                @bb axpy!(1, δu, cache.u)
+                @bb cache.u .+= δu
                 cache.u = NonlinearSolveBase.apply_postcondition!!(
                     cache.u, cache.u_cache, cache
                 )
@@ -537,6 +569,12 @@ function InternalAPI.step!(
             cache.fu_deferred = true
         else
             accepted_step && schedule_next_jacobian!(cache)
+            if has_forcing &&
+                    (accepted_step || cache.globalization isa Val{:LineSearch})
+                post_step_forcing!(
+                    forcing_cache, J, cache.u, cache.fu, δu, cache.nsteps
+                )
+            end
             NonlinearSolveBase.check_and_update!(cache, cache.fu, cache.u, cache.u_cache)
         end
     else
@@ -545,7 +583,11 @@ function InternalAPI.step!(
     end
 
     update_trace!(cache, α)
-    @bb copyto!(cache.u_cache, cache.u)
+    # A deferred step implies a residual-only termination mode, which leaves a postcondition
+    # as the only reader of the previous iterate after the first step.
+    if !defer_residual || NonlinearSolveBase.get_postcondition(cache) !== nothing
+        @bb copyto!(cache.u_cache, cache.u)
+    end
 
     NonlinearSolveBase.callback_into_cache!(cache)
 
@@ -561,22 +603,26 @@ function _default_bounded_alg(prob, kwargs)
 end
 
 function SciMLBase.__init(prob::NonlinearLeastSquaresProblem, ::Nothing, args...; kwargs...)
+    if prob.lb !== nothing || prob.ub !== nothing
+        return SciMLBase.__init(
+            prob, _default_bounded_alg(prob, kwargs), Val(:bounded_default), args...; kwargs...
+        )
+    end
     return SciMLBase.__init(
-        prob,
-        prob.lb !== nothing || prob.ub !== nothing ? _default_bounded_alg(prob, kwargs) :
-            FastShortcutNLLSPolyalg(eltype(prob.u0)),
-        args...; kwargs...
+        prob, FastShortcutNLLSPolyalg(eltype(prob.u0)), args...; kwargs...
     )
 end
 
 function SciMLBase.__solve(
         prob::NonlinearLeastSquaresProblem, ::Nothing, args...; kwargs...
     )
+    if prob.lb !== nothing || prob.ub !== nothing
+        return SciMLBase.__solve(
+            prob, _default_bounded_alg(prob, kwargs), Val(:bounded_default), args...; kwargs...
+        )
+    end
     return SciMLBase.__solve(
-        prob,
-        prob.lb !== nothing || prob.ub !== nothing ? _default_bounded_alg(prob, kwargs) :
-            FastShortcutNLLSPolyalg(eltype(prob.u0)),
-        args...; kwargs...
+        prob, FastShortcutNLLSPolyalg(eltype(prob.u0)), args...; kwargs...
     )
 end
 

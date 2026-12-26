@@ -145,30 +145,35 @@ end
     residual_norm
     age::Int
     internalnorm
+    stale::Bool
 end
 
 function init_jacobian_reuse_cache(policy::JacobianReuse, u, J, linsolve, fu, internalnorm)
     return JacobianReuseCache(
-        applicable_jacobian_reuse(policy, u, J, linsolve), internalnorm(fu), 0, internalnorm
+        applicable_jacobian_reuse(policy, u, J, linsolve), internalnorm(fu), 0, internalnorm, false
     )
 end
 
-# Starts a new solve from the Jacobian the previous one ended on: the age keeps counting,
-# and the first step's contraction is measured against the new initial residual.
+# Starts a new solve from the Jacobian the previous one ended on, if the policy reuses
+# one: the age keeps counting, the first step's contraction is measured against the new
+# initial residual, and the Jacobian counts as stale until it is refreshed, even at age
+# zero, because it was evaluated for the previous solve's iterate and parameters.
 function carry_jacobian_reuse!(cache::JacobianReuseCache, fu)
-    if reuses_jacobian(cache.policy)
-        cache.residual_norm = cache.internalnorm(fu)
-    end
-    return nothing
+    reuses_jacobian(cache.policy) || return false
+    cache.residual_norm = cache.internalnorm(fu)
+    cache.stale = true
+    return true
 end
 
 function reset_jacobian_reuse!(cache::JacobianReuseCache, fu)
     cache.age = 0
-    return carry_jacobian_reuse!(cache, fu)
+    cache.stale = false
+    reuses_jacobian(cache.policy) && (cache.residual_norm = cache.internalnorm(fu))
+    return nothing
 end
 
 function jacobian_is_stale(cache::JacobianReuseCache)
-    return reuses_jacobian(cache.policy) && cache.age > 0
+    return reuses_jacobian(cache.policy) && (cache.age > 0 || cache.stale)
 end
 
 function prepare_next_jacobian!(cache::JacobianReuseCache, fu)

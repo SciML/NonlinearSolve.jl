@@ -94,9 +94,10 @@ function InternalAPI.init(
     )
 end
 
-function InternalAPI.solve!(
+@inline function InternalAPI.solve!(
         cache::NewtonDescentCache, J, fu, u, idx::Val = Val(1);
-        skip_solve::Bool = false, new_jacobian::Bool = true, kwargs...
+        skip_solve::Bool = false, new_jacobian::Bool = true,
+        reuse_preconditioner::Bool = false, kwargs...
     )
     δu = SciMLBase.get_du(cache, idx)
     skip_solve && return DescentResult(; δu)
@@ -114,7 +115,8 @@ function InternalAPI.solve!(
                 linres = cache.lincache(;
                     A = Utils.maybe_symmetric(cache.JᵀJ_cache), b = cache.Jᵀfu_cache,
                     kwargs..., linu = Utils.safe_vec(δu),
-                    reuse_A_if_factorization = !new_jacobian || (idx !== Val(1))
+                    reuse_A_if_factorization = !new_jacobian || (idx !== Val(1)),
+                    reuse_preconditioner = reuse_preconditioner && idx === Val(1)
                 )
             end
         else
@@ -122,7 +124,8 @@ function InternalAPI.solve!(
                 linres = cache.lincache(;
                     A = J, b = Utils.safe_vec(fu),
                     kwargs..., linu = Utils.safe_vec(δu),
-                    reuse_A_if_factorization = !new_jacobian || idx !== Val(1)
+                    reuse_A_if_factorization = !new_jacobian || idx !== Val(1),
+                    reuse_preconditioner = reuse_preconditioner && idx === Val(1)
                 )
             end
         end
@@ -130,7 +133,10 @@ function InternalAPI.solve!(
             δu = Utils.restructure(SciMLBase.get_du(cache, idx), linres.u)
             if !linres.success
                 set_du!(cache, δu, idx)
-                return DescentResult(; δu, success = false, linsolve_success = false)
+                return DescentResult(;
+                    δu, success = false, linsolve_success = false,
+                    linsolve_retcode = linres.retcode
+                )
             end
         end
     end

@@ -6,6 +6,7 @@ end
 @kwdef @concrete struct LinearSolveResult
     u
     success::Bool = true
+    retcode::ReturnCode.T = success ? ReturnCode.Success : ReturnCode.Failure
 end
 
 @concrete mutable struct LinearSolveJLCache <: AbstractLinearSolverCache
@@ -39,7 +40,8 @@ handled:
 
 ```julia
 (cache::LinearSolverCache)(;
-    A = nothing, b = nothing, linu = nothing, reuse_A_if_factorization = false, kwargs...
+    A = nothing, b = nothing, linu = nothing, reuse_A_if_factorization = false,
+    reuse_preconditioner = false, kwargs...
 )
 ```
 
@@ -59,7 +61,12 @@ matrices.
   - `reuse_A_if_factorization`: If `true`, then the factorization of `A` is reused if
     possible. This is useful when solving the same system with different `b` values.
     If the algorithm is an iterative solver, then we reset the internal linear solve cache
-    but keep its preconditioner, which is built for the `A` of the last non-reusing call.
+    and rebuild its preconditioner.
+
+  - `reuse_preconditioner`: If `true`, an iterative solver keeps the preconditioner that
+    was built for the `A` of an earlier call, even though `A` is rebound. This is
+    independent of `reuse_A_if_factorization`; it is `false` by default and set by the
+    first-order solvers only for steps taken under a Jacobian reuse policy.
 
   - `alias`: A `LinearAliasSpecifier` forwarded to the LinearSolve cache construction, or
     `nothing` (the default) to let the `alias_A_for_refactorization` trait decide:
