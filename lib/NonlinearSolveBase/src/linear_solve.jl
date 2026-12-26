@@ -193,12 +193,6 @@ end
 get_linear_cache(cache::LinearSolveJLCache) = cache.lincache
 get_linear_cache(::NativeJLLinearSolveCache) = nothing
 
-function wrap_preconditioners(Pl, Pr, u)
-    Pl = Pl === nothing ? IdentityOperator(length(u)) : Pl
-    Pr = Pr === nothing ? IdentityOperator(length(u)) : Pr
-    return Pl, Pr
-end
-
 """
     needs_square_A(linsolve, u)::Bool
 
