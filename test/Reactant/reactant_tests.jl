@@ -79,6 +79,54 @@ end
     @test Array(p.value) == Float32[2]
 end
 
+mutable struct PartialParam{A}
+    const value::A
+    scratch
+    PartialParam{A}(value) where {A} = new{A}(value)
+end
+PartialParam(value::A) where {A} = PartialParam{A}(value)
+
+mutable struct MutableBox{A}
+    value::A
+end
+
+@testset "Compiled Newton with an undefined parameter field" begin
+    f(u, p) = u .- p.value
+    jac(u, p) = Diagonal(one.(u))
+    function solve_partial(u, p)
+        return solve(NonlinearProblem(NonlinearFunction(f; jac), u, p), NewtonRaphson())
+    end
+    u, target = Float32[1], Float32[2]
+    host_p = PartialParam(target)
+    p = PartialParam(Reactant.to_rarray(target))
+    @test !isdefined(host_p, :scratch)
+    @test !isdefined(p, :scratch)
+    host = solve_partial(u, host_p)
+    compiled = Reactant.@jit solve_partial(Reactant.to_rarray(u), p)
+    @test host.retcode == compiled.retcode == ReturnCode.Success
+    @test Array(compiled.u) == host.u == Float32[2]
+    @test Array(compiled.resid) == host.resid == Float32[0]
+    @test !isdefined(p, :scratch)
+    @test Array(p.value) == Float32[2]
+end
+
+@testset "Dealiasing copies shared mutable boxes" begin
+    function copy_box(x)
+        box = MutableBox(x)
+        a, b = NonlinearSolveBase.dealias_traced!((box, box))
+        a.value .+= 1
+        return a === b, a.value, b.value, box.value, x
+    end
+    shared, updated_a, updated_b, box_value, original = Reactant.@jit copy_box(
+        Reactant.to_rarray(Float32[2])
+    )
+    @test Bool(shared)
+    @test Array(updated_a) == Float32[3]
+    @test Array(updated_b) == Float32[3]
+    @test Array(box_value) == Float32[2]
+    @test Array(original) == Float32[2]
+end
+
 f(u, p) = u .* u .- p
 jac(u, p) = reshape(2 .* u, :, 1) .* Float32[1 0; 0 1]
 nonlinear_function = NonlinearFunction(f; jac)

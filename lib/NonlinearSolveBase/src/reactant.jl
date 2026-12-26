@@ -26,7 +26,86 @@ loop-carried paths share a traced value.
 function dealias_traced!(x)
     ReactantCore.within_compile() || return x
     scalar = typejoin(typeof(maybe_traced(false)), typeof(maybe_traced(0)))
-    return _dealias_traced!(x, scalar, IdDict())
+    y = _dealias_traced!(x, scalar, IdDict())
+    return _publish_dealiased!(x, y)
+end
+
+# Solver loops ignore the bang return, so a mutable root keeps identity when its
+# const fields are unchanged and receives the dealiased non-const fields.
+function _publish_dealiased!(x, y)
+    (ismutable(x) && y !== x && !(x isa Base.RefValue)) || return y
+    T = typeof(x)
+    names = fieldnames(T)
+    for name in names
+        isconst(T, name) || continue
+        isdefined(x, name) && isdefined(y, name) || return y
+        getfield(x, name) === getfield(y, name) || return y
+    end
+    for name in names
+        (isdefined(y, name) && !isconst(T, name)) || continue
+        setfield!(x, name, getfield(y, name))
+    end
+    return x
+end
+
+function _all_fields_defined(x, names)
+    for name in names
+        isdefined(x, name) || return false
+    end
+    return true
+end
+
+function _clone_mutable_shell(x, names)
+    if _all_fields_defined(x, names)
+        vals = map(name -> getfield(x, name), names)
+        cloned = try
+            ConstructionBase.setproperties(x, NamedTuple{names}(vals))
+        catch
+            nothing
+        end
+        cloned !== nothing && cloned !== x && return cloned
+    end
+    return deepcopy(x)
+end
+
+function _defined_prefix_length(x, names)
+    n = 0
+    for name in names
+        isdefined(x, name) || break
+        n += 1
+    end
+    for i in (n + 1):length(names)
+        isdefined(x, names[i]) && return 0
+    end
+    return n
+end
+
+function _rebuild_mutable(x, names, new_vals)
+    if _all_fields_defined(x, names)
+        return ConstructionBase.setproperties(x, NamedTuple{names}(new_vals))
+    end
+    n = _defined_prefix_length(x, names)
+    n == 0 && return nothing
+    prefix = ntuple(i -> new_vals[i], n)
+    T = typeof(x)
+    rebuilt = try
+        T(prefix...)
+    catch
+        try
+            ConstructionBase.constructorof(T)(prefix...)
+        catch
+            nothing
+        end
+    end
+    rebuilt === nothing && return nothing
+    for i in 1:n
+        name = names[i]
+        isconst(T, name) && continue
+        value = new_vals[i]
+        isdefined(rebuilt, name) && getfield(rebuilt, name) === value && continue
+        setfield!(rebuilt, name, value)
+    end
+    return rebuilt
 end
 
 function _dealias_traced!(x, scalar, visited)
@@ -56,36 +135,30 @@ function _dealias_traced!(x, scalar, visited)
             isassigned(x) && (result[] = _dealias_traced!(x[], scalar, visited))
             return result
         end
-        has_const = any(name -> isconst(T, name), names)
-        if !has_const
-            visited[x] = x
-            for name in names
-                isdefined(x, name) || continue
-                field = getfield(x, name)
-                value = _dealias_traced!(field, scalar, visited)
-                value !== field && setfield!(x, name, value)
-            end
-            return x
-        end
+        clone = _clone_mutable_shell(x, names)
+        visited[x] = clone
         const_changed = false
-        init_vals = map(names) do name
-            if isdefined(x, name) && isconst(T, name)
-                field = getfield(x, name)
-                value = _dealias_traced!(field, scalar, visited)
-                value !== field && (const_changed = true)
-                return value
-            end
-            return isdefined(x, name) ? getfield(x, name) : nothing
-        end
-        result = const_changed ? ConstructionBase.setproperties(x, NamedTuple{names}(init_vals)) : x
-        visited[x] = result
-        for name in names
-            (isdefined(x, name) && !isconst(T, name)) || continue
+        new_vals = map(names) do name
+            isdefined(x, name) || return nothing
             field = getfield(x, name)
             value = _dealias_traced!(field, scalar, visited)
-            value !== getfield(result, name) && setfield!(result, name, value)
+            if isconst(T, name)
+                value !== field && (const_changed = true)
+            elseif isdefined(clone, name)
+                value !== getfield(clone, name) && setfield!(clone, name, value)
+            else
+                setfield!(clone, name, value)
+            end
+            return value
         end
-        return result
+        if const_changed
+            rebuilt = _rebuild_mutable(x, names, new_vals)
+            if rebuilt !== nothing
+                clone = rebuilt
+                visited[x] = clone
+            end
+        end
+        return clone
     end
     fields = map(name -> getfield(x, name), names)
     values = map(field -> _dealias_traced!(field, scalar, visited), fields)
