@@ -117,6 +117,34 @@ run_tests(;
                 @test cache.retcode == SciMLBase.ReturnCode.Stalled
             end
 
+            @testset "patience check compares max against min_max_factor * min" begin
+                mode = NonlinearSolveBase.AbsNormSafeBestTerminationMode(
+                    Base.Fix1(maximum, abs); patience_steps = 5,
+                    patience_objective_multiplier = 3, min_max_factor = 1.3
+                )
+                prob = SciMLBase.NonlinearProblem((u, p) -> u, [1.0])
+                # Decreasing residual that enters (criteria, 3 * criteria] after patience_steps
+                # must not be flagged as stalled.
+                cache = SciMLBase.init(
+                    prob, mode, [1.0], [1.0]; abstol = 1.0e-3, reltol = 1.0e-3
+                )
+                for r in (1.0, 0.5, 0.25, 0.1, 0.02, 0.002)
+                    @test !cache([r], [r], [r + 0.01])
+                    @test cache.retcode != SciMLBase.ReturnCode.Stalled
+                end
+
+                # Flat residual within min_max_factor inside (criteria, 3 * criteria] must stall.
+                cache_flat = SciMLBase.init(
+                    prob, mode, [0.002], [1.0]; abstol = 1.0e-3, reltol = 1.0e-3
+                )
+                terminated = false
+                for _ in 1:6
+                    terminated = cache_flat([0.002], [1.0], [1.0])
+                end
+                @test terminated
+                @test cache_flat.retcode == SciMLBase.ReturnCode.Stalled
+            end
+
             @testset "protective_threshold measures against the initial residual" begin
                 mode = NonlinearSolveBase.AbsNormSafeTerminationMode(
                     Base.Fix1(maximum, abs); protective_threshold = 1.0
