@@ -107,13 +107,17 @@ function CommonSolve.solve(
     return CommonSolve.solve(prob, SCCAlg(; nlalg = alg); sensealg, u0, p, kwargs...)
 end
 
+"""
+    solve(prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg; u0 = nothing, p = nothing, kwargs...)
+
+Solve the SCC blocks in order. Non-default `u0` and `p` overrides are applied
+as in `SciMLBase.remake`: `u0` is split across the blocks, and replacing `p`
+requires aliased parameters.
+"""
 function CommonSolve.solve(
         prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg;
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
     )
-    # Note: SCCNonlinearProblem does not have a u0 field - each subproblem has its own u0.
-    # The u0 parameter here is only used for AD hooks, not for actual solving.
-    p = p !== nothing ? p : prob.p
     return scc_solve_up(prob, sensealg, u0, p, alg; kwargs...)
 end
 
@@ -140,6 +144,7 @@ function CommonSolve.init(
         prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg;
         sensealg = nothing, u0 = nothing, p = nothing, kwargs...
     )
+    prob = __scc_apply_overrides(prob, u0, p)
     concrete_prob = __scc_concretize(prob)
     return SCCNonlinearCache(
         prob, concrete_prob, alg, kwargs, __scc_fresh_sols(concrete_prob.probs), 1, nothing
@@ -162,7 +167,47 @@ function scc_solve_up(
         prob::SciMLBase.SCCNonlinearProblem, sensealg, u0, p, alg::SCCAlg;
         kwargs...
     )
+    prob = __scc_apply_overrides(prob, u0, p)
     return _scc_solve(__scc_concretize(prob), alg; kwargs...)
+end
+
+function __scc_apply_overrides(prob, u0, p)
+    u0 = u0 === nothing ? missing : u0
+    p = p === nothing ? missing : p
+    (u0 === missing && p === missing) && return prob
+    u0 = __scc_noop_override(u0, prob.u0) ? missing : u0
+    if p !== missing && prob.parameters_alias !== Val(false)
+        p = __scc_noop_override(p, prob.p) ? missing : p
+    end
+    (u0 === missing && p === missing) && return prob
+    remade = SciMLBase.remake(prob; u0, p)
+    return u0 === missing ? __scc_restore_block_layouts(prob, remade) : remade
+end
+
+__scc_noop_override(::Missing, current) = true
+function __scc_noop_override(supplied, current)
+    supplied === current && return true
+    supplied isa AbstractArray || supplied isa Number || return false
+    current isa AbstractArray || current isa Number || return false
+    return isequal(supplied, current)
+end
+
+function __scc_restore_block_layouts(orig, remade)
+    restored = map(__scc_restore_block_layout, orig.probs, remade.probs)
+    all(i -> restored[i] === remade.probs[i], eachindex(restored)) && return remade
+    if restored isa AbstractVector && orig.probs isa AbstractVector &&
+            all(Base.Fix2(isa, eltype(orig.probs)), restored)
+        restored = copyto!(similar(orig.probs), restored)
+    end
+    return SciMLBase.remake(remade; probs = restored)
+end
+
+function __scc_restore_block_layout(orig_block, remade_block)
+    ou = orig_block.u0
+    ru = remade_block.u0
+    (ou === nothing || ru === nothing || size(ou) == size(ru) || length(ou) != length(ru)) &&
+        return remade_block
+    return SciMLBase.remake(remade_block; u0 = reshape(ru, size(ou)))
 end
 
 function __scc_concretize(prob::SciMLBase.SCCNonlinearProblem)
@@ -336,7 +381,8 @@ end
 """
     SCCNonlinearCache
 
-Cache returned by `init(prob::SCCNonlinearProblem, alg)`. An `SCCNonlinearProblem`
+Cache returned by `init(prob::SCCNonlinearProblem, alg; u0 = nothing, p = nothing)`.
+As with `solve`, overrides are applied using `SciMLBase.remake`. An `SCCNonlinearProblem`
 solves as an ordered sequence of block solves rather than through a single mutable
 nonlinear solver state, so this cache tracks progress through that sequence
 (which blocks are solved, and their solutions so far) instead of wrapping one
