@@ -337,6 +337,67 @@ end
     @test_throws ArgumentError init(unaliased, alg; p)
 end
 
+@testset "explicit current u0/p overrides keep supported SCC solves" begin
+    alg = NewtonRaphson()
+    p = [4.0]
+    nl = NonlinearProblem((u, p) -> u .^ 2 .- p[1], [1.0], p)
+    lin = LinearProblem([2.0;;], p, p)
+    callbacks = (Returns(nothing), Returns(nothing))
+
+    @testset "$container current overrides" for container in (:tuple, :vector)
+        probs = container === :tuple ? (nl, lin) : [nl, lin]
+        funs = container === :tuple ? callbacks : collect(callbacks)
+        prob = SciMLBase.SCCNonlinearProblem(probs, funs, p, true)
+        for overrides in (
+                (; p = prob.p),
+                (; u0 = prob.u0),
+                (; u0 = prob.u0, p = prob.p),
+                (; p = copy(prob.p)),
+                (; u0 = copy(prob.u0)),
+            )
+            for sol in (solve(prob, alg; overrides...), solve!(init(prob, alg; overrides...)))
+                @test SciMLBase.successful_retcode(sol)
+                @test sol.u ≈ [2.0, 2.0]
+            end
+        end
+    end
+end
+
+@testset "SCC parameter overrides keep Some wrappers" begin
+    alg = NewtonRaphson()
+    p = Some(4.0)
+    seen = Ref{Any}(nothing)
+    f(u, p) = (seen[] = p; u .^ 2 .- something(p))
+    block = NonlinearProblem(f, [1.0], p)
+    prob = SciMLBase.SCCNonlinearProblem((block,), (Returns(nothing),), p, true)
+
+    for (pval, root) in ((Some(4.0), 2.0), (Some(9.0), 3.0))
+        for sol in (solve(prob, alg; p = pval), solve!(init(prob, alg; p = pval)))
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.u[1] ≈ root
+            @test seen[] isa Some
+            @test something(seen[]) == something(pval)
+        end
+    end
+end
+
+@testset "parameter-only SCC overrides keep matrix block state" begin
+    alg = NewtonRaphson()
+    p = [4.0]
+    f(u::AbstractMatrix, p) = u .^ 2 .- p[1]
+    block = NonlinearProblem(f, [1.0;;], p)
+    prob = SciMLBase.SCCNonlinearProblem((block,), (Returns(nothing),), p, true)
+
+    for (pval, root) in ((prob.p, 2.0), ([9.0], 3.0))
+        for sol in (solve(prob, alg; p = pval), solve!(init(prob, alg; p = pval)))
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.u isa AbstractMatrix
+            @test size(sol.u) == (1, 1)
+            @test sol.u[1, 1] ≈ root
+        end
+    end
+end
+
 # `reinit!(cache, u0; p)`/`reinit!(cache; p)`/`reinit!(cache, u0)` must match a fresh
 # `solve` of `remake(prob; u0, p)`, both right after `init` and after the cache has
 # already been (partially or fully) stepped.

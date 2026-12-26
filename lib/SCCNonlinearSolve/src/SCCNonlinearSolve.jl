@@ -172,9 +172,42 @@ function scc_solve_up(
 end
 
 function __scc_apply_overrides(prob, u0, p)
-    u0 = something(u0, missing)
-    p = something(p, missing)
-    return u0 === missing && p === missing ? prob : SciMLBase.remake(prob; u0, p)
+    u0 = u0 === nothing ? missing : u0
+    p = p === nothing ? missing : p
+    (u0 === missing && p === missing) && return prob
+    u0 = __scc_noop_override(u0, prob.u0) ? missing : u0
+    if p !== missing && prob.parameters_alias !== Val(false)
+        p = __scc_noop_override(p, prob.p) ? missing : p
+    end
+    (u0 === missing && p === missing) && return prob
+    remade = SciMLBase.remake(prob; u0, p)
+    return u0 === missing ? __scc_restore_block_layouts(prob, remade) : remade
+end
+
+__scc_noop_override(::Missing, current) = true
+function __scc_noop_override(supplied, current)
+    supplied === current && return true
+    supplied isa AbstractArray || supplied isa Number || return false
+    current isa AbstractArray || current isa Number || return false
+    return isequal(supplied, current)
+end
+
+function __scc_restore_block_layouts(orig, remade)
+    restored = map(__scc_restore_block_layout, orig.probs, remade.probs)
+    all(i -> restored[i] === remade.probs[i], eachindex(restored)) && return remade
+    if restored isa AbstractVector && orig.probs isa AbstractVector &&
+            all(Base.Fix2(isa, eltype(orig.probs)), restored)
+        restored = copyto!(similar(orig.probs), restored)
+    end
+    return SciMLBase.remake(remade; probs = restored)
+end
+
+function __scc_restore_block_layout(orig_block, remade_block)
+    ou = orig_block.u0
+    ru = remade_block.u0
+    (ou === nothing || ru === nothing || size(ou) == size(ru) || length(ou) != length(ru)) &&
+        return remade_block
+    return SciMLBase.remake(remade_block; u0 = reshape(ru, size(ou)))
 end
 
 function __scc_concretize(prob::SciMLBase.SCCNonlinearProblem)
