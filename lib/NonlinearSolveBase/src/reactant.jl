@@ -27,13 +27,16 @@ function dealias_traced!(x)
     ReactantCore.within_compile() || return x
     scalar = typejoin(typeof(maybe_traced(false)), typeof(maybe_traced(0)))
     y = _dealias_traced!(x, scalar, IdDict())
-    return _publish_dealiased!(x, y)
+    return _publish_dealiased!(x, y, scalar)
 end
 
 # Solver loops ignore the bang return, so a mutable root keeps identity when its
 # const fields are unchanged and receives the dealiased non-const fields.
-function _publish_dealiased!(x, y)
+# Traced arrays and scalars are replaced by copies; publishing onto them would
+# keep the original object and leave loop-carried aliases intact.
+function _publish_dealiased!(x, y, scalar)
     (ismutable(x) && y !== x && !(x isa Base.RefValue)) || return y
+    (x isa AbstractArray || x isa scalar) && return y
     T = typeof(x)
     names = fieldnames(T)
     for name in names
