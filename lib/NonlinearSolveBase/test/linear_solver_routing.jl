@@ -210,3 +210,30 @@ end
         @test stats.nfactors == 0
     end
 end
+
+struct RankRevealingRHS <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(b::RankRevealingRHS) = size(b.data)
+Base.getindex(b::RankRevealingRHS, i::Int) = b.data[i]
+function LinearAlgebra.ldiv!(u::Vector{Float64}, A::Diagonal, b::RankRevealingRHS)
+    u .= (0.0, b[2] / A[2, 2])
+    return u
+end
+Base.:\(A::Diagonal, b::RankRevealingRHS) = [0.0, b[2] / A[2, 2]]
+
+@testset "Native diagonal solves honor custom RHS dispatch" begin
+    A = Diagonal([0.0, 2.0])
+    b = RankRevealingRHS([0.0, 2.0])
+    for linsolve in (nothing, \)
+        cache = NonlinearSolveBase.construct_linear_solver(
+            nothing, linsolve, A, b, zeros(2), nothing;
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        for u in (zeros(2), nothing)
+            result = cache(; A, b, linu = u)
+            @test result.success
+            @test result.u == [0.0, 1.0]
+        end
+    end
+end
