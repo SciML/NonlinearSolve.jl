@@ -58,5 +58,10 @@ end
 
 export TERMINATION_CONDITIONS
 export quadratic_f, quadratic_f!, quadratic_f2, newton_fails
-export solve_oop, solve_iip
+function alloc_solve!(cache)
+    solve!(cache)
+    return @allocated solve!(cache)
+end
+
+export solve_oop, solve_iip, alloc_solve!
 export nlprob_iterator_interface
