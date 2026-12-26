@@ -41,10 +41,14 @@ function _run_initialization!(
     end
     tol_T = cache isa AbstractNonlinearProblem ?
         _primal_real_type(eltype(SII.state_values(cache))) : nothing
-    init_abstol = abstol === nothing ? get_abstol(cache) :
-        (tol_T === nothing ? abstol : get_tolerance(abstol, tol_T))
-    init_reltol = reltol === nothing ? get_reltol(cache) :
-        (tol_T === nothing ? reltol : get_tolerance(reltol, tol_T))
+    init_abstol = _primal_real_value(
+        abstol === nothing ? get_abstol(cache) :
+            (tol_T === nothing ? abstol : get_tolerance(_primal_real_value(abstol), tol_T))
+    )
+    init_reltol = _primal_real_value(
+        reltol === nothing ? get_reltol(cache) :
+            (tol_T === nothing ? reltol : get_tolerance(_primal_real_value(reltol), tol_T))
+    )
     u0, p, success = SciMLBase.get_initial_values(
         prob, cache, prob.f, initalg, Val(isinplace); nlsolve_alg = alg,
         abstol = init_abstol, reltol = init_reltol
@@ -62,14 +66,22 @@ function _primal_real_type(::Type{T}) where {T}
     return V === T ? real(T) : _primal_real_type(V)
 end
 
+function _primal_real_value(x::Number)
+    v = Utils.value(x)
+    return v === x ? x : _primal_real_value(v)
+end
+_primal_real_value(x) = x
+
 function get_abstol(prob::AbstractNonlinearProblem)
     return get_tolerance(
-        get(prob.kwargs, :abstol, nothing), _primal_real_type(eltype(SII.state_values(prob)))
+        _primal_real_value(get(prob.kwargs, :abstol, nothing)),
+        _primal_real_type(eltype(SII.state_values(prob))),
     )
 end
 function get_reltol(prob::AbstractNonlinearProblem)
     return get_tolerance(
-        get(prob.kwargs, :reltol, nothing), _primal_real_type(eltype(SII.state_values(prob)))
+        _primal_real_value(get(prob.kwargs, :reltol, nothing)),
+        _primal_real_type(eltype(SII.state_values(prob))),
     )
 end
 

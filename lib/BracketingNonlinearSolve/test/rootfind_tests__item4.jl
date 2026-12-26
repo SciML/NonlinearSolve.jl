@@ -426,3 +426,18 @@ end
     end
     @test d_zw_fwd ≈ 1.0 atol = 1.0e-6
 end
+
+
+@testset "Mixed Dual tspan and captured Dual stays zero-alloc and inferred" begin
+    D_iv = ForwardDiff.Dual{ForwardDiff.Tag{:p3, Float64}, Float64, 1}
+    p_d = D_iv(2.0, Partials((1.0,)))
+    prob_mix = IntervalNonlinearProblem{false}(
+        (u, _) -> u^2 - p_d,
+        (D_iv(0.0, Partials((0.0,))), D_iv(2.0, Partials((0.0,)))),
+    )
+    for alg in (ModAB(), Bisection(), NewtonBracket(ModAB()))
+        sol_m = @inferred solve(prob_mix, alg)
+        @test SciMLBase.successful_retcode(sol_m)
+        @test (@allocated solve(prob_mix, alg)) == 0
+    end
+end

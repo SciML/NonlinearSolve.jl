@@ -190,4 +190,13 @@ Aqua.test_deps_compat(SimpleNonlinearSolve; ignore = [:SciMLJacobianOperators])
         solve, Tuple{typeof(prob_iv_dual_tspan), typeof(NonlinearSolve.ModAB())};
         target_modules = targetmods,
     )
+    p_d_iv = D_iv(2.0, ForwardDiff.Partials((1.0,)))
+    prob_iv_mixed = IntervalNonlinearProblem{false}(
+        (u, _) -> u^2 - p_d_iv,
+        (D_iv(0.0, ForwardDiff.Partials((0.0,))), D_iv(2.0, ForwardDiff.Partials((0.0,)))),
+    )
+    JET.test_opt(
+        solve, Tuple{typeof(prob_iv_mixed), typeof(NonlinearSolve.ModAB())};
+        target_modules = targetmods,
+    )
 end

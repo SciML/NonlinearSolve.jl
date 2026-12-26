@@ -1259,3 +1259,180 @@ end
     )
     @test ForwardDiff.partials.(sol_nte.u, 1) ≈ [1.0, 2.0] atol = 1.0e-10
 end
+
+
+@testset "Dual abstol/reltol and OverrideInitData single execution with captured Dual" begin
+    d_tol = ForwardDiff.derivative(4.0) do a
+        prob = NonlinearProblem{false}((u, p) -> u .^ 2 .- p.a, [1.0], (; a))
+        only(solve(prob, NewtonRaphson(); abstol = 1.0e-8 * one(a)).u)
+    end
+    @test d_tol ≈ 0.25 atol = 1.0e-10
+
+    for run in (solve, (prob, alg; kw...) -> solve!(init(prob, alg; kw...)))
+        calls = Ref(0)
+        d_cap = ForwardDiff.derivative(3.0) do a
+            initprob = NonlinearProblem{false}((v, p) -> v .- p.a, [1.0], (; a))
+            data = SciMLBase.OverrideInitData(
+                initprob, nothing,
+                isol -> (calls[] += 1; isol.u),
+                (vp, isol) -> (; a = only(isol.u)),
+            )
+            fn = NonlinearFunction{false}((u, p) -> u .- p.a .- a; initialization_data = data)
+            prob = NonlinearProblem(fn, [one(a)], (; a))
+            only(run(prob, NewtonRaphson(); abstol = 1.0e-8, reltol = 1.0e-8).u)
+        end
+        @test d_cap ≈ 2.0 atol = 1.0e-10
+        @test calls[] == 1
+    end
+
+    calls2 = Ref(0)
+    d_cap2 = ForwardDiff.derivative(3.0) do a
+        initprob = NonlinearProblem{false}((v, p) -> v .- 2.0, [one(a)])
+        data = SciMLBase.OverrideInitData(
+            initprob, nothing,
+            isol -> (calls2[] += 1; [one(a)]),
+            (vp, isol) -> (; a = vp.p.a),
+        )
+        fn = NonlinearFunction{false}((u, p) -> u .- p.a .- a; initialization_data = data)
+        prob = NonlinearProblem(fn, [one(a)], (; a))
+        only(solve(prob, NewtonRaphson()).u)
+    end
+    @test d_cap2 ≈ 2.0 atol = 1.0e-10
+    @test calls2[] == 1
+end
+
+@testset "Foreign u0 Dual tag and OverrideInitData moving Dual from p to u0" begin
+    d_foreign = ForwardDiff.derivative(3.0) do a
+        val_u2 = Ref{Any}(nothing)
+        ForwardDiff.derivative(2.0) do b
+            residual(u, p) = [u[1] - p.b, 2u[1] - 2p.b]
+            jac(u, p) = [1.0 0.0; 2.0 0.0]
+            prob = NonlinearLeastSquaresProblem(
+                NonlinearFunction(residual; jac), [1.0 + zero(a), a], (; b)
+            )
+            sol = solve(prob, GaussNewton())
+            val_u2[] = sol.u[2]
+            return sol.u[1]
+        end
+        return ForwardDiff.value(val_u2[])
+    end
+    @test d_foreign ≈ 1.0 atol = 1.0e-10
+
+    d_moved = ForwardDiff.derivative(3.0) do a
+        initprob = NonlinearProblem((v, p) -> v - p, 1.0, a)
+        data = SciMLBase.OverrideInitData(
+            initprob, nothing,
+            isol -> [1.0 + zero(isol.u), isol.u],
+            (vp, isol) -> (; c = 2.0),
+        )
+        residual(u, p) = [u[1] - p.c, 2u[1] - 2p.c]
+        jac(u, p) = [1.0 0.0; 2.0 0.0]
+        fn = NonlinearFunction(residual; jac, initialization_data = data)
+        prob = NonlinearLeastSquaresProblem(fn, [0.0, 0.0], (; a))
+        solve(prob, GaussNewton()).u[2]
+    end
+    @test d_moved ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "Bounded NamedTuple init, nested AD reinit!, and nested symbol tags" begin
+    for alg in (NewtonRaphson(), TrustRegion())
+        d_b = ForwardDiff.derivative(4.0) do x
+            prob = NonlinearProblem(
+                (u, p) -> u .^ 2 .- p.a, [1.0], (; a = x); lb = [0.0], ub = [10.0]
+            )
+            only(solve!(init(prob, alg)).u)
+        end
+        @test d_b ≈ 0.25 atol = 1.0e-10
+    end
+
+    d_nest_imm = ForwardDiff.derivative(4.0) do a
+        ForwardDiff.derivative(1.0) do b
+            prob = NonlinearProblem(
+                (u, p) -> [u[1]^2 - p[:a]], [1.0], Base.ImmutableDict(:a => a + b)
+            )
+            cache = init(prob, Broyden())
+            sol1 = solve!(cache)
+            SciMLBase.reinit!(cache, [1.0]; p = Base.ImmutableDict(:a => 9.0))
+            only(sol1.u) + only(solve!(cache).u)
+        end
+    end
+    @test isapprox(d_nest_imm, -1 / (4 * 5^(3 / 2)); atol = 1.0e-8)
+
+    d_nest_sciml = ForwardDiff.derivative(4.0) do a
+        ForwardDiff.derivative(1.0) do b
+            prob = NonlinearProblem(
+                (u, p) -> [u[1]^2 - p.vals[1]], [1.0], ReinitTestStructP([a + b])
+            )
+            cache = init(prob, Broyden())
+            sol1 = solve!(cache)
+            SciMLBase.reinit!(cache, [1.0]; p = ReinitTestStructP([9.0]))
+            only(sol1.u) + only(solve!(cache).u)
+        end
+    end
+    @test isapprox(d_nest_sciml, -1 / (4 * 5^(3 / 2)); atol = 1.0e-8)
+
+    D2 = ForwardDiff.Dual{:t2, Float64, 1}
+    D1 = ForwardDiff.Dual{:t1, D2, 1}
+    d_sym = D1(
+        D2(4.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((D2(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    sol_sym = solve!(init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.0], (; a = d_sym)), Broyden()))
+    u_sym = only(sol_sym.u)
+    @test ForwardDiff.value(ForwardDiff.value(u_sym)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u_sym), 1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u_sym, 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_sym, 1), 1) ≈ -0.03125 atol = 1.0e-10
+end
+
+@testset "Cyclic SciMLStructures containers and shared immutable DAGs" begin
+    d = ForwardDiff.Dual{:t1}(4.0, 1.0)
+    arr = Union{ReinitTestStructP{Vector{typeof(d)}}, AbstractVector}[ReinitTestStructP([d])]
+    push!(arr, arr)
+    sol_a = solve(NonlinearProblem((u, p) -> [u[1]^2 - p[1].vals[1]], [1.0], arr), Broyden())
+    @test ForwardDiff.value(only(sol_a.u)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_a.u), 1) ≈ 0.25 atol = 1.0e-10
+
+    dct = Dict{Symbol, Union{ReinitTestStructP{Vector{typeof(d)}}, AbstractDict}}(
+        :s => ReinitTestStructP([d])
+    )
+    dct[:self] = dct
+    sd = NonlinearSolveBase.nodual_value(dct)
+    @test sd[:s].vals == [4.0]
+    @test sd[:self] === sd
+    sol_d = solve(
+        NonlinearProblem{false}((u, p) -> u^2 - p[:s].vals[1], 1.0, dct),
+        SimpleNewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_d.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_d.u, 1) ≈ 0.25 atol = 1.0e-10
+
+    # Shared binary immutable DAGs and deep SVector{1, Any} chain
+    imm_dag = Base.ImmutableDict{Symbol, Any}(:v, d)
+    for _ in 1:18
+        imm_dag = Base.ImmutableDict{Symbol, Any}(
+            Base.ImmutableDict{Symbol, Any}(:l, imm_dag), :r, imm_dag
+        )
+    end
+    imm_s = NonlinearSolveBase.nodual_value(imm_dag)
+    @test imm_s isa Base.ImmutableDict{Symbol, Any}
+
+    sv_dag = SA{Any}[d, d]
+    for _ in 1:18
+        sv_dag = SA{Any}[sv_dag, sv_dag]
+    end
+    sv_s = NonlinearSolveBase.nodual_value(sv_dag)
+    @test sv_s isa SVector{2, Any}
+
+    sv_ch = SA{Any}[d]
+    for _ in 1:400
+        sv_ch = SA{Any}[sv_ch]
+    end
+    sv_cs = NonlinearSolveBase.nodual_value(sv_ch)
+    @test sv_cs isa SVector{1, Any}
+    cur_sv = sv_cs
+    for _ in 1:400
+        cur_sv = cur_sv[1]
+    end
+    @test cur_sv[1] === 4.0
+end
