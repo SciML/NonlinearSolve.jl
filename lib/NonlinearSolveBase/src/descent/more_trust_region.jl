@@ -1586,10 +1586,17 @@ function _more_gn_solve(cache, lincache, J_, Jᵀfu, fu, gn_buf, u, kwargs)
         J_, zero(promote_type(eltype(u), eltype(fu))), cache.dtd, cache.augmented, fu, u
     )
     b = _more_augmented_rhs!(cache.rhs, fu)
-    return lincache(;
-        A, b, linu = Utils.safe_vec(gn_buf),
-        reuse_A_if_factorization = false, kwargs...
-    )
+    return try
+        lincache(;
+            A, b, linu = Utils.safe_vec(gn_buf),
+            reuse_A_if_factorization = false, kwargs...
+        )
+    catch err
+        # The QR of a generic number type throws on a rank-deficient `J`. The damped solve
+        # then finds the step.
+        err isa LinearAlgebra.SingularException || rethrow()
+        LinearSolveResult(; u = gn_buf, success = false)
+    end
 end
 
 # Damped solve: normal form `(JᵀJ + λD²) p = Jᵀfu` (negated after); augmented
