@@ -59,6 +59,7 @@ function InternalAPI.solve!(
         new_jacobian::Bool = true, kwargs...
     )
     δu = SciMLBase.get_du(cache, idx)
+    linsolve_success = true
     if Utils.unwrap_val(cache.preinverted_jacobian)
         A = J === nothing ? nothing : transpose(J)
         linres = cache.lincache(;
@@ -66,7 +67,10 @@ function InternalAPI.solve!(
             reuse_A_if_factorization = !new_jacobian || idx !== Val(1)
         )
         δu = Utils.restructure(SciMLBase.get_du(cache, idx), linres.u)
-        if !linres.success
+        if ReactantCore.within_compile()
+            linsolve_success = linres.success
+            δu = select(linsolve_success, δu, zero(δu))
+        elseif !linres.success
             set_du!(cache, δu, idx)
             return DescentResult(;
                 δu, success = false, linsolve_success = false,
@@ -79,5 +83,5 @@ function InternalAPI.solve!(
     end
     @bb @. δu *= -1
     set_du!(cache, δu, idx)
-    return DescentResult(; δu)
+    return DescentResult(; δu, linsolve_success)
 end
