@@ -6,6 +6,7 @@ using CommonSolve: CommonSolve, init, solve!
 using LinearSolve: LinearSolve, QRFactorization, SciMLLinearSolveAlgorithm
 using SciMLBase: SciMLBase, ReturnCode, LinearProblem, LinearAliasSpecifier
 using SciMLLogging: @SciMLMessage
+using SciMLOperators: MatrixOperator
 
 using LinearAlgebra: ColumnNorm, Symmetric
 
@@ -61,6 +62,15 @@ end
 # allocation. The cache is inited on an owned copy either way, so aliasing is at
 # worst neutral for default choices without an in-place path.
 NonlinearSolveBase.alias_A_for_refactorization(::Nothing, ::Matrix) = true
+# A `MatrixOperator` hands its own matrix to the solver, so give algorithms that may write
+# into it a copy. `set_lincache_A!` refreshes that copy for exactly these algorithms and
+# rebinds the operator for the others, which only read it.
+NonlinearSolveBase.alias_A_for_refactorization(::Nothing, ::MatrixOperator) = true
+function NonlinearSolveBase.alias_A_for_refactorization(
+        linsolve::SciMLLinearSolveAlgorithm, A::MatrixOperator
+    )
+    return !LinearSolve.default_alias_A(linsolve, A, nothing)
+end
 function NonlinearSolveBase.default_spd_linsolve(::Symmetric{<:Real})
     return LinearSolve.CholeskyFactorization()
 end
