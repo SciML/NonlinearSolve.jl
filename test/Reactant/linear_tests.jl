@@ -45,7 +45,10 @@ end
     end
     inverse(A) = NonlinearSolveBase.Utils.linsolve_identity!!(nothing, A)
     for (pivot, expected) in ((2.0f0^-26, 2.0f0^26), (0.0f0, 0.0f0))
-        result = Reactant.@jit inverse(Reactant.to_rarray(diagm(Float32[1, pivot])))
+        original = diagm(Float32[1, pivot])
+        A = Reactant.to_rarray(copy(original))
+        result = Reactant.@jit inverse(A)
         @test Array(result) == diagm(Float32[1, expected])
+        @test Array(A) == original
     end
 end

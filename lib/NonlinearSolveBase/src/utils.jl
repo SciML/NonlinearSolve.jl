@@ -301,8 +301,7 @@ function linsolve_identity!!(workspace, A::AbstractMatrix)
             if ReactantCore.within_compile()
                 rhs = similar(workspace_A)
                 rhs .= axes(workspace_A, 1) .== axes(workspace_A, 2)'
-                workspace_A .= traced_matrix_solve(workspace_A, rhs)
-                return workspace_A
+                return traced_matrix_solve(workspace_A, rhs)
             end
             return pinv(workspace_A)
         end
