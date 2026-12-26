@@ -1,6 +1,6 @@
 name = "BracketingNonlinearSolve"
 uuid = "70df07ce-3d50-431d-a3e7-ca6ddb60ac1e"
-version = "1.17.0"
+version = "1.17.1"
 authors = ["Avik Pal <avikpal@mit.edu> and contributors"]
 
 [deps]
@@ -24,7 +24,6 @@ NonlinearSolveBase = {path = "../NonlinearSolveBase"}
 
 [extensions]
 BracketingNonlinearSolveChainRulesCoreExt = ["ChainRulesCore", "ForwardDiff"]
-BracketingNonlinearSolveForwardDiffExt = "ForwardDiff"
 
 [compat]
 ADTypes = "1.22"
@@ -35,7 +34,7 @@ DifferentiationInterface = "0.7.18"
 FiniteDiff = "2.31"
 ForwardDiff = "1.4"
 InteractiveUtils = "<0.0.1, 1"
-NonlinearSolveBase = "2.31"
+NonlinearSolveBase = "2.60"
 PrecompileTools = "1.2.1"
 Reexport = "1.2.2"
 SciMLBase = "3.57"

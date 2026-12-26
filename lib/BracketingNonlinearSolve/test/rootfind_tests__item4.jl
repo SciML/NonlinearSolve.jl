@@ -98,3 +98,331 @@ end
     @test abs(ForwardDiff.value(sol_stored.u) - sqrt(2)) > eps(Float64)
     @test ForwardDiff.value(sol_stored.u) == ForwardDiff.value(sol_passed.u)
 end
+
+@testset "captured Duals with real and Dual endpoints" begin
+    for alg in (Bisection(), Brent(), ModAB()),
+            (dualspan, capture) in ((false, true), (true, true), (true, false))
+        local last_sol = nothing
+        deriv = ForwardDiff.derivative(2.0) do x
+            shift = capture ? x : 1.0
+            f(t, p) = t - p - (shift > 0 ? 1.0 : -1.0)
+            span = dualspan ? (zero(x), 5 * one(x)) : (0.0, 5.0)
+            sol = solve(IntervalNonlinearProblem{false}(f, span, x), alg; abstol = 1.0e-13)
+            @test sol !== nothing
+            last_sol = sol
+            return sol.u
+        end
+        @test ForwardDiff.value(last_sol.u) ≈ 3.0 atol = 1.0e-10
+        @test deriv ≈ 1.0 atol = 1.0e-6
+        @test partials(last_sol.left, 1) ≈ 1.0 atol = 1.0e-6
+        @test partials(last_sol.right, 1) ≈ 1.0 atol = 1.0e-6
+    end
+
+    for alg in (Bisection(), Brent(), ModAB())
+        local last_sol = nothing
+        deriv = ForwardDiff.derivative(2.0) do x
+            f(t, p) = t - p.a - (x > 0 ? 1.0 : -1.0)
+            sol = solve(
+                IntervalNonlinearProblem{false}(f, (0.0, 5.0), (; a = x)), alg;
+                abstol = 1.0e-13
+            )
+            @test sol !== nothing
+            last_sol = sol
+            return sol.u
+        end
+        @test ForwardDiff.value(last_sol.u) ≈ 3.0 atol = 1.0e-10
+        @test deriv ≈ 1.0 atol = 1.0e-6
+        @test partials(last_sol.left, 1) ≈ 1.0 atol = 1.0e-6
+        @test partials(last_sol.right, 1) ≈ 1.0 atol = 1.0e-6
+    end
+end
+
+@testset "captured Duals in narrow Float32 brackets" begin
+    a = 1.0f-4
+    for span in ((0.0f0, 3a), (3a, 0.0f0))
+        local last_sol = nothing
+        deriv = ForwardDiff.derivative(1.0f0) do x
+            function f(t, p)
+                0.0f0 ≤ t ≤ 3a || throw(DomainError(t))
+                return (t / a)^2 - (x > 0 ? p : -p)
+            end
+            sol = solve(IntervalNonlinearProblem{false}(f, span, x), Falsi(); abstol = eps(a))
+            last_sol = sol
+            return sol.u
+        end
+        expected_deriv = a / (2 * sqrt(1.0f0))
+        @test ForwardDiff.value(last_sol.u) ≈ a rtol = 1.0f-4
+        @test deriv ≈ expected_deriv rtol = 1.0f-2
+        @test partials(last_sol.left, 1) ≈ expected_deriv rtol = 1.0f-2
+        @test partials(last_sol.right, 1) ≈ expected_deriv rtol = 1.0f-2
+    end
+end
+
+@testset "captured Duals recover local interval slopes" begin
+    for (T, k, widths) in (
+                (Float64, 1000.0, (2.0, 1024.0)),
+                (Float32, 100.0f0, (2.0f0, 1024.0f0)),
+            ), width in widths, alg in (Bisection(), ModAB(), NewtonBracket(ModAB()))
+        local last_sol = nothing
+        deriv = ForwardDiff.derivative(zero(T)) do x
+            function f(t, p)
+                t isa T || throw(TypeError(:f, "real time argument", T, t))
+                return tanh(k * (t - one(T))) - (p.a + x) / T(2)
+            end
+            sol = solve(
+                IntervalNonlinearProblem{false}(f, (zero(x), width * one(x)), (; a = x)),
+                alg; abstol = eps(T)
+            )
+            @test SciMLBase.successful_retcode(sol)
+            last_sol = sol
+            return sol.u
+        end
+        expected = inv(k)
+        @test last_sol.alg == alg
+        @test ForwardDiff.value(last_sol.u) ≈ one(T) atol = sqrt(eps(T))
+        @test deriv ≈ expected rtol = 1.0e-3
+        @test partials(last_sol.left, 1) ≈ expected rtol = 1.0e-3
+        @test partials(last_sol.right, 1) ≈ expected rtol = 1.0e-3
+    end
+end
+
+@testset "Dual tspan with real-only, Ref-backed, and nested AD residuals" begin
+    for alg in (Bisection(), ModAB(), NewtonBisection(), NewtonBracket(ModAB()), nothing)
+        d = ForwardDiff.derivative(0.0) do x
+            f(t::Float64, _) = t - 0.3
+            return solve(
+                IntervalNonlinearProblem{false}(f, (0.0 + zero(x), 1.0 + zero(x))), alg
+            ).u
+        end
+        @test d == 0.0
+    end
+
+    ref = Ref{Any}(0.0)
+    f_ref(t, _) = t - ref[]
+    for alg in (Bisection(), ModAB(), NewtonBisection(), NewtonBracket(ModAB()), nothing)
+        d = ForwardDiff.derivative(0.3) do x
+            ref[] = x
+            return solve(
+                IntervalNonlinearProblem{false}(f_ref, (0.0 + zero(x), 1.0 + zero(x))),
+                alg; abstol = 1.0e-13
+            ).u
+        end
+        @test d ≈ 1.0 atol = 1.0e-8
+    end
+
+    for alg in (Bisection(), ModAB(), NewtonBisection(), NewtonBracket(ModAB()))
+        g_dualspan(x) = solve(
+            IntervalNonlinearProblem{false}(
+                (t, _) -> t^2 - x, (1.0 + zero(x), 3.0 + zero(x))
+            ),
+            alg; abstol = 1.0e-14
+        ).u
+        @test ForwardDiff.derivative(g_dualspan, 4.0) ≈ 0.25 atol = 1.0e-8
+        @test ForwardDiff.derivative(x -> ForwardDiff.derivative(g_dualspan, x), 4.0) ≈
+            -1 / 32 atol = 1.0e-6
+
+        g_realspan(x) = solve(
+            IntervalNonlinearProblem{false}(
+                (t, p) -> t^2 - (p.a + x) / 2, (1.0, 3.0), (; a = x)
+            ),
+            alg; abstol = 1.0e-14
+        ).u
+        @test ForwardDiff.derivative(g_realspan, 4.0) ≈ 0.25 atol = 1.0e-8
+        @test ForwardDiff.derivative(x -> ForwardDiff.derivative(g_realspan, x), 4.0) ≈
+            -1 / 32 atol = 1.0e-6
+    end
+end
+
+@testset "Nested AD tag ordering across structured p, tspan, and closure" begin
+    for alg in (Bisection(), ModAB(), NewtonBracket(ModAB()))
+        mixed_inner_span = ForwardDiff.derivative(3.0) do a
+            ForwardDiff.derivative(0.5) do b
+                prob = IntervalNonlinearProblem{false}(
+                    (t, p) -> t - p.a * b, (zero(b), 4one(b)), (; a)
+                )
+                return solve(prob, alg; abstol = 1.0e-14).u
+            end
+        end
+        @test mixed_inner_span ≈ 1.0 atol = 1.0e-8
+
+        mixed_nested_span = ForwardDiff.derivative(3.0) do a
+            ForwardDiff.derivative(0.5) do b
+                z = zero(a + b)
+                prob = IntervalNonlinearProblem{false}(
+                    (t, p) -> t - p.a * b, (z, 4one(z)), (; a)
+                )
+                return solve(prob, alg; abstol = 1.0e-14).u
+            end
+        end
+        @test mixed_nested_span ≈ 1.0 atol = 1.0e-8
+
+        mixed_real_span = ForwardDiff.derivative(3.0) do a
+            ForwardDiff.derivative(0.5) do b
+                prob = IntervalNonlinearProblem{false}(
+                    (t, p) -> t - p.a * b, (0.0, 4.0), (; a)
+                )
+                return solve(prob, alg; abstol = 1.0e-14).u
+            end
+        end
+        @test mixed_real_span ≈ 1.0 atol = 1.0e-8
+
+        mixed_scalar_p = ForwardDiff.derivative(3.0) do a
+            ForwardDiff.derivative(0.5) do b
+                prob = IntervalNonlinearProblem{false}(
+                    (t, p) -> t - p * b, (zero(b), 4one(b)), a
+                )
+                return solve(prob, alg; abstol = 1.0e-14).u
+            end
+        end
+        @test mixed_scalar_p ≈ 1.0 atol = 1.0e-8
+    end
+end
+
+@testset "Exact-root bracketing: zero-width and reversed spans" begin
+    for alg in (Bisection(), ModAB(), NewtonBracket(ModAB()))
+        rev_deriv = ForwardDiff.derivative(0.0) do p
+            function f(t, _)
+                t == 1 && error("callback evaluated the unused right endpoint")
+                return t - p
+            end
+            return solve(IntervalNonlinearProblem{false}(f, (one(p), zero(p))), alg).u
+        end
+        @test rev_deriv ≈ 1.0 atol = 1.0e-8
+
+        deg_deriv = ForwardDiff.derivative(0.3) do p
+            f(t, _) = t - p
+            t = 0.3 + zero(p)
+            return solve(IntervalNonlinearProblem{false}(f, (t, t)), alg).u
+        end
+        @test deg_deriv ≈ 1.0 atol = 1.0e-8
+    end
+end
+
+@testset "Captured Dual with Float64-returning callback stays unwrapped" begin
+    for alg in (Bisection(), ModAB(), NewtonBisection(), nothing)
+        d = ForwardDiff.derivative(2.0) do p
+            f(t, _) = (p > 0 ? 1.0 : -1.0) * (t - 0.3)
+            sol = solve(IntervalNonlinearProblem{false}(f, (0.0, 1.0)), alg)
+            @test sol.u isa Float64
+            return sol.u
+        end
+        @test d == 0.0
+    end
+end
+
+@testset "Nested AD with Float64-only callback" begin
+    for alg in (Bisection(), ModAB(), nothing)
+        d_real = ForwardDiff.derivative(0.0) do a
+            ForwardDiff.derivative(0.0) do b
+                f(t::Float64, _) = t - 0.3
+                return solve(IntervalNonlinearProblem{false}(f, (0.0, 1.0)), alg).u
+            end
+        end
+        @test d_real == 0.0
+    end
+
+    for alg in (Bisection(), ModAB(), NewtonBisection(), nothing)
+        d_nested = ForwardDiff.derivative(0.0) do a
+            ForwardDiff.derivative(0.0) do b
+                f(t::Float64, _) = t - 0.3
+                return solve(
+                    IntervalNonlinearProblem{false}(f, (0.0 + zero(a + b), 1.0 + zero(a + b))),
+                    alg
+                ).u
+            end
+        end
+        @test d_nested == 0.0
+    end
+end
+
+@testset "NewtonBisection with maxiters = 1" begin
+    deriv = ForwardDiff.derivative(0.3) do x
+        sol = solve(
+            IntervalNonlinearProblem{false}((t, p) -> t - p, (0.0, 1.0), x),
+            NewtonBisection(); maxiters = 1
+        )
+        @test sol.retcode == ReturnCode.Success
+        return sol.u
+    end
+    @test deriv ≈ 1.0 atol = 1.0e-8
+end
+
+@testset "Non-indexable 2-element tspan and 3-element tuple rejection" begin
+    for alg in (Bisection(), Falsi(), ModAB())
+        d_p = ForwardDiff.derivative(0.3) do x
+            span = Iterators.filter(isfinite, (0.0, 1.0))
+            return solve(IntervalNonlinearProblem{false}((t, p) -> t - p, span, x), alg).u
+        end
+        @test d_p ≈ 1.0 atol = 1.0e-8
+
+        d_t = ForwardDiff.derivative(0.0) do x
+            span = Iterators.filter(isfinite, (0.0 + zero(x), 1.0 + zero(x)))
+            return solve(IntervalNonlinearProblem{false}((t, _) -> t - 0.3, span), alg).u
+        end
+        @test d_t == 0.0
+
+        d_c = ForwardDiff.derivative(0.3) do x
+            span = Iterators.filter(isfinite, (0.0, 1.0))
+            return solve(IntervalNonlinearProblem{false}((t, _) -> t - x, span), alg).u
+        end
+        @test d_c ≈ 1.0 atol = 1.0e-8
+    end
+
+    @test_throws ArgumentError solve(
+        IntervalNonlinearProblem{false}(
+            (t, p) -> t - p, (0.0, 0.5, 1.0), ForwardDiff.Dual{:bad}(0.3, 1.0)
+        ),
+        Bisection()
+    )
+end
+
+@testset "Adjacent-float, zero-width DomainError, and Muller outside bracket" begin
+    d_adj = ForwardDiff.derivative(0.5) do p
+        span = (prevfloat(0.5), 0.5)
+        return solve(IntervalNonlinearProblem{false}((t, _) -> t - p, span), Bisection()).u
+    end
+    @test d_adj ≈ 1.0 atol = 1.0e-6
+
+    d_zw = ForwardDiff.derivative(0.5) do p
+        function f(t, _)
+            t > 0.5 && throw(DomainError(t))
+            return t - p
+        end
+        return solve(IntervalNonlinearProblem{false}(f, (0.5, 0.5)), Bisection()).u
+    end
+    @test d_zw ≈ 1.0 atol = 1.0e-6
+
+    d_mul = ForwardDiff.derivative(2.0) do p
+        return solve(IntervalNonlinearProblem{false}((t, _) -> t - p, (0.0, 1.0)), Muller()).u
+    end
+    @test d_mul ≈ 1.0 atol = 1.0e-6
+end
+
+
+@testset "Dual tspan zero-alloc inference, unorderable tags, and forward zero-width" begin
+    D_iv = ForwardDiff.Dual{ForwardDiff.Tag{:p3, Float64}, Float64, 1}
+    for alg in (ModAB(), Bisection())
+        prob_iv = IntervalNonlinearProblem{false}(
+            (u, p) -> u^2 - p, (D_iv(0.0, Partials((1.0,))), D_iv(2.0, Partials((1.0,)))), 2.0
+        )
+        sol_iv = @inferred solve(prob_iv, alg)
+        @test SciMLBase.successful_retcode(sol_iv)
+        @test (@allocated solve(prob_iv, alg)) == 0
+    end
+
+    prob_unord = IntervalNonlinearProblem(
+        (t, p) -> t - p,
+        (ForwardDiff.Dual{:t}(0.0, 1.0), ForwardDiff.Dual{:t}(5.0, 1.0)),
+        ForwardDiff.Dual{:p}(2.0, 1.0),
+    )
+    @test_throws ForwardDiff.DualMismatchError solve(prob_unord, Bisection())
+
+    d_zw_fwd = ForwardDiff.derivative(0.5) do p
+        function f(t, _)
+            t < 0.5 && throw(DomainError(t))
+            return t - p
+        end
+        return solve(IntervalNonlinearProblem{false}(f, (0.5, 0.5)), Bisection()).u
+    end
+    @test d_zw_fwd ≈ 1.0 atol = 1.0e-6
+end

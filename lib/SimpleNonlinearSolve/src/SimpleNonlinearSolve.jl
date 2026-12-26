@@ -29,7 +29,6 @@ using CommonSolve: CommonSolve, solve, init, solve!
 using LineSearch: AbstractLineSearchAlgorithm
 using MaybeInplace: @bb
 using NonlinearSolveBase: NonlinearSolveBase, L2_NORM,
-    nonlinearsolve_forwarddiff_solve, nonlinearsolve_dual_solution,
     AbstractNonlinearSolveAlgorithm, NonlinearVerbosity
 using SciMLBase: SciMLBase, NonlinearFunction, NonlinearProblem,
     NonlinearLeastSquaresProblem, ImmutableNonlinearProblem, ReturnCode, remake
@@ -42,19 +41,9 @@ using StaticArraysCore: StaticArray, SArray, SVector, MArray
 using ADTypes: ADTypes, AutoForwardDiff
 using DifferentiationInterface: DifferentiationInterface
 using FiniteDiff: FiniteDiff
-using ForwardDiff: ForwardDiff, Dual
+using ForwardDiff: ForwardDiff
 
 const DI = DifferentiationInterface
-
-const DualNonlinearProblem = NonlinearProblem{
-    <:Union{Number, <:AbstractArray}, iip,
-    <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
-} where {iip, T, V, P}
-
-const DualNonlinearLeastSquaresProblem = NonlinearLeastSquaresProblem{
-    <:Union{Number, <:AbstractArray}, iip,
-    <:Union{<:Dual{T, V, P}, <:AbstractArray{<:Dual{T, V, P}}},
-} where {iip, T, V, P}
 
 abstract type AbstractSimpleNonlinearSolveAlgorithm <: AbstractNonlinearSolveAlgorithm end
 configure_autodiff(prob, alg::AbstractSimpleNonlinearSolveAlgorithm) = alg
@@ -104,39 +93,28 @@ function CommonSolve.solve(
 end
 
 function CommonSolve.solve(
-        prob::DualNonlinearProblem, alg::AbstractSimpleNonlinearSolveAlgorithm,
-        args...; kwargs...
-    )
-    alg = configure_autodiff(prob, alg)
-    prob = convert(ImmutableNonlinearProblem, prob)
-    sol, partials = nonlinearsolve_forwarddiff_solve(prob, alg, args...; kwargs...)
-    dual_soln = nonlinearsolve_dual_solution(sol.u, partials, prob.p)
-    return SciMLBase.build_solution(
-        prob, alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original
-    )
-end
-
-function CommonSolve.solve(
-        prob::DualNonlinearLeastSquaresProblem, alg::AbstractSimpleNonlinearSolveAlgorithm,
-        args...; kwargs...
-    )
-    alg = configure_autodiff(prob, alg)
-    sol, partials = nonlinearsolve_forwarddiff_solve(prob, alg, args...; kwargs...)
-    dual_soln = nonlinearsolve_dual_solution(sol.u, partials, prob.p)
-    return SciMLBase.build_solution(
-        prob, alg, dual_soln, sol.resid; sol.retcode, sol.stats, sol.original
-    )
-end
-
-function CommonSolve.solve(
         prob::Union{ImmutableNonlinearProblem, NonlinearLeastSquaresProblem},
         alg::AbstractSimpleNonlinearSolveAlgorithm,
         args...; sensealg = nothing, u0 = nothing, p = nothing,
-        initializealg = SciMLBase.NoInit(), kwargs...
+        initializealg = get(prob.kwargs, :initializealg, SciMLBase.NoInit()), kwargs...
     )
     if prob.u0 === nothing
         return NonlinearSolveBase.build_null_solution(prob, args...; kwargs...)
     end
+    dual_sol = NonlinearSolveBase.InternalAPI.forwarddiff_solve(
+        prob, alg, args...; primal = simplenonlinearsolve_solve, sensealg, initializealg,
+        u0 = u0 === nothing ? prob.u0 : u0, p = p === nothing ? prob.p : p, kwargs...
+    )
+    dual_sol === nothing || return dual_sol
+    return simplenonlinearsolve_solve(
+        prob, alg, args...; sensealg, u0, p, initializealg, kwargs...
+    )
+end
+
+function simplenonlinearsolve_solve(
+        prob, alg, args...; sensealg = nothing, u0 = nothing, p = nothing,
+        initializealg = SciMLBase.NoInit(), kwargs...
+    )
     if NonlinearSolveBase.needs_conditioning(prob, kwargs)
         prob = NonlinearSolveBase.transform_conditioned_problem(prob, alg, kwargs)
     end
