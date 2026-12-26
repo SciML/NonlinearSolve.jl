@@ -56,7 +56,7 @@ end
 
 function InternalAPI.solve!(
         cache::SteepestDescentCache, J, fu, u, idx::Val = Val(1);
-        new_jacobian::Bool = true, kwargs...
+        new_jacobian::Bool = true, reuse_preconditioner::Bool = false, kwargs...
     )
     δu = SciMLBase.get_du(cache, idx)
     if Utils.unwrap_val(cache.preinverted_jacobian)

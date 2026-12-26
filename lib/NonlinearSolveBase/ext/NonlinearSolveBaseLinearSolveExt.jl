@@ -19,11 +19,11 @@ const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.S
 
 @inline function (cache::LinearSolveJLCache)(;
         A = nothing, b = nothing, linu = nothing,
-        reuse_A_if_factorization = false, kwargs...
+        reuse_A_if_factorization = false, reuse_preconditioner = false, kwargs...
     )
     cache.stats.nsolve += 1
 
-    update_A!(cache, A, reuse_A_if_factorization)
+    update_A!(cache, A, reuse_A_if_factorization, reuse_preconditioner)
     b !== nothing && setproperty!(cache.lincache, :b, b)
     linu !== nothing && NonlinearSolveBase.set_lincache_u!(cache, linu)
 
@@ -71,8 +71,8 @@ function NonlinearSolveBase.needs_concrete_A(linsolve::SciMLLinearSolveAlgorithm
     return LinearSolve.needs_concrete_A(linsolve)
 end
 
-update_A!(cache::LinearSolveJLCache, ::Nothing, reuse) = cache
-@inline function update_A!(cache::LinearSolveJLCache, A, reuse)
+update_A!(cache::LinearSolveJLCache, ::Nothing, reuse, reuse_precs) = cache
+@inline function update_A!(cache::LinearSolveJLCache, A, reuse, reuse_precs)
     # Dispatch on the *resolved* algorithm stored in the LinearSolve cache.
     # `cache.linsolve` is the user-passed object (e.g. `KLUFactorization()`), which has
     # no `alg` field, so the old `safe_getproperty(cache.linsolve, Val(:alg))` returned
@@ -80,26 +80,30 @@ update_A!(cache::LinearSolveJLCache, ::Nothing, reuse) = cache
     # method re-sets `A` unconditionally, marking the LinearSolve cache fresh, so
     # factorization algorithms refactorized on every call even when the caller asked
     # for reuse via `reuse_A_if_factorization` (and `nfactors` was never incremented).
-    return update_A!(cache, cache.lincache.alg, A, reuse)
+    return update_A!(cache, cache.lincache.alg, A, reuse, reuse_precs)
 end
 
-function update_A!(cache::LinearSolveJLCache, alg, A, reuse)
-    # Not a Factorization Algorithm so don't update `nfactors`
-    set_lincache_A!(cache.lincache, A)
+function update_A!(cache::LinearSolveJLCache, alg, A, reuse, reuse_precs)
+    # Not a Factorization Algorithm so don't update `nfactors`. `A` is always rebound
+    # (a matrix-free `A` follows the iterate); only a policy-driven step keeps the
+    # preconditioner.
+    set_lincache_A!(cache.lincache, A; reuse_precs)
     return cache
 end
-function update_A!(cache::LinearSolveJLCache, ::LinearSolve.AbstractFactorization, A, reuse)
+function update_A!(
+        cache::LinearSolveJLCache, ::LinearSolve.AbstractFactorization, A, reuse, reuse_precs
+    )
     reuse && return cache
     set_lincache_A!(cache.lincache, A)
     cache.stats.nfactors += 1
     return cache
 end
 @inline function update_A!(
-        cache::LinearSolveJLCache, alg::LinearSolve.DefaultLinearSolver, A, reuse
+        cache::LinearSolveJLCache, alg::LinearSolve.DefaultLinearSolver, A, reuse, reuse_precs
     )
     if alg.alg === LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES
         # Force a reset of the cache. This is not properly handled in LinearSolve.jl
-        set_lincache_A!(cache.lincache, A)
+        set_lincache_A!(cache.lincache, A; reuse_precs)
         return cache
     end
     reuse && return cache
@@ -108,14 +112,18 @@ end
     return cache
 end
 
-function set_lincache_A!(lincache, new_A)
+function set_lincache_A!(lincache, new_A; reuse_precs::Bool = false)
     if !LinearSolve.default_alias_A(lincache.alg, new_A, lincache.b) &&
             ArrayInterface.can_setindex(lincache.A)
         copyto!(lincache.A, new_A)
-        lincache.A = lincache.A # important!! triggers special code in `setproperty!`
-        return
+        new_A = lincache.A
     end
-    lincache.A = new_A
+    if reuse_precs
+        # `reinit!` rebinds `A` without marking `Pl`, `Pr` stale.
+        SciMLBase.reinit!(lincache; A = new_A, reuse_precs = true)
+    else
+        lincache.A = new_A # important!! triggers special code in `setproperty!`
+    end
     return
 end
 
@@ -123,7 +131,9 @@ function LinearSolve.update_tolerances!(cache::LinearSolveJLCache; kwargs...)
     return LinearSolve.update_tolerances!(cache.lincache; kwargs...)
 end
 
-function InternalAPI.reinit!(cache::LinearSolveJLCache, args...; u = missing, p = missing, kwargs...)
+function InternalAPI.reinit!(
+        cache::LinearSolveJLCache, args...; u = missing, p = missing, kwargs...
+    )
     # `u`/`p` left as `missing` mean "unchanged" — preserve the current values rather than
     # overwriting them with `missing`. Otherwise a `reinit!` that only updates `u` (the
     # usual case in a continuation loop, parameters fixed) would rebuild the parameters as

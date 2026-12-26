@@ -28,7 +28,7 @@ run_qa(
         #     requires_normal_form_jacobian, requires_normal_form_rhs, reset!, reset_timer!,
         #     returns_norm_form_damping, run_initialization!, safe_dot, safe_vec, solve!,
         #     standardize_forwarddiff_tag, step!
-        #   ForwardDiff: partials;  LinearSolve: update_tolerances!
+        #   ForwardDiff: partials;  LinearSolve: update_tolerances!, DEFAULT_PRECS
         all_qualified_accesses_are_public = (;
             ignore = (
                 Symbol("@internal_caches"), :NewtonDescentCache,
@@ -41,7 +41,7 @@ run_qa(
                 :reinit!, :reinit_common!, :reinit_self!, :requires_normal_form_jacobian,
                 :requires_normal_form_rhs, :reset!, :reset_timer!, :returns_norm_form_damping,
                 :run_initialization!, :safe_dot, :safe_vec, :solve!,
-                :standardize_forwarddiff_tag, :step!, :update_tolerances!,
+                :standardize_forwarddiff_tag, :step!, :update_tolerances!, :DEFAULT_PRECS,
             ),
         ),
         # Still non-public in their owning packages. @SciMLMessage / AbstractVerbosityPreset

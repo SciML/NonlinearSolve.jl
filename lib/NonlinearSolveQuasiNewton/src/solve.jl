@@ -111,6 +111,7 @@ end
     retcode::ReturnCode.T
     force_stop::Bool
     force_reinit::Bool
+    carry_jacobian::Bool
     kwargs
 
     # Initialization
@@ -137,7 +138,8 @@ function InternalAPI.reinit_self!(
         cache::QuasiNewtonCache, args...; p = cache.p, u0 = cache.u,
         alias_u0::Bool = hasproperty(cache, :alias_u0) ? cache.alias_u0 : false,
         maxiters = hasproperty(cache, :maxiters) ? cache.maxiters : 1000,
-        maxtime = hasproperty(cache, :maxtime) ? cache.maxtime : nothing, kwargs...
+        maxtime = hasproperty(cache, :maxtime) ? cache.maxtime : nothing,
+        reuse_jacobian::Bool = false, kwargs...
     )
     Utils.reinit_common!(cache, u0, p, alias_u0)
 
@@ -146,9 +148,15 @@ function InternalAPI.reinit_self!(
     )
 
     InternalAPI.reinit!(cache.stats)
+    # A carried Jacobian keeps its age; refreshes follow the reset rule and `max_resets`.
+    carry = reuse_jacobian && (cache.nsteps > 0 || cache.carry_jacobian) && !cache.force_reinit
+    cache.carry_jacobian = carry
+    carry && seed_residual!(cache.reinit_rule_cache, NonlinearSolveBase.get_fu(cache))
     cache.nsteps = 0
     cache.nresets = 0
-    cache.steps_since_last_reset = 0
+    if !carry
+        cache.steps_since_last_reset = 0
+    end
     cache.maxiters = maxiters
     cache.maxtime = maxtime
     cache.total_time = 0.0
@@ -303,7 +311,7 @@ function SciMLBase.__init(
             trustregion_cache, update_rule_cache, reinit_rule_cache,
             linsolve_workspace, stats, 0, 0, alg.max_resets, maxiters, maxtime,
             alg.max_shrink_times, 0, timer, 0.0, termination_cache, trace,
-            ReturnCode.Default, false, false, kwargs, initializealg, verbose
+            ReturnCode.Default, false, false, false, kwargs, initializealg, verbose
         )
         NonlinearSolveBase.run_initialization!(cache)
     end
@@ -316,7 +324,8 @@ function InternalAPI.step!(
     )
     new_jacobian = true
     @static_timeit cache.timer "jacobian init/reinit" begin
-        if cache.nsteps == 0  # The first step always uses the initialization cache
+        if cache.nsteps == 0 && !cache.carry_jacobian
+            # The first step always uses the initialization cache
             # A polyalgorithm with `alias_u0 = true` shares `u` between its subcaches.
             force_refresh = recompute_jacobian === true ||
                 !all(isequal.(cache.u, cache.u_cache))
@@ -351,8 +360,11 @@ function InternalAPI.step!(
                 reinit, countable_reinit = true, true
                 cache.force_reinit = false
             elseif recompute_jacobian === nothing
-                # Standard Step
-                reinit = InternalAPI.solve!(
+                # Standard Step. The first step of a carried restart has no direction of
+                # its own yet, so only a rule that looks at the Jacobian alone applies.
+                first_carried_step = cache.nsteps == 0 && cache.carry_jacobian
+                reinit = (!first_carried_step || !depends_on_step_history(cache.reinit_rule_cache)) &&
+                    InternalAPI.solve!(
                     cache.reinit_rule_cache, cache.J, cache.fu, cache.u, SciMLBase.get_du(cache)
                 )
                 reinit && (countable_reinit = true)
@@ -402,7 +414,8 @@ function InternalAPI.step!(
     end
 
     if !descent_result.linsolve_success
-        if (new_jacobian && cache.steps_since_last_reset == 0) || cache.nsteps == 0
+        if (new_jacobian && cache.steps_since_last_reset == 0) ||
+                (cache.nsteps == 0 && !cache.carry_jacobian)
             # Extremely pathological case. Jacobian was just initialized/reset and linear
             # solve failed. Should ideally never happen in practice unless true jacobian init
             # is used.

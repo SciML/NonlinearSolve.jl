@@ -137,7 +137,8 @@ function InternalAPI.reinit_self!(
         cache::GeneralizedFirstOrderAlgorithmCache, args...; p = cache.p, u0 = cache.u,
         alias_u0::Bool = hasproperty(cache, :alias_u0) ? cache.alias_u0 : false,
         maxiters = hasproperty(cache, :maxiters) ? cache.maxiters : 1000,
-        maxtime = hasproperty(cache, :maxtime) ? cache.maxtime : nothing, kwargs...
+        maxtime = hasproperty(cache, :maxtime) ? cache.maxtime : nothing,
+        reuse_jacobian::Bool = false, kwargs...
     )
     _validate_native_bounds(cache.prob, cache.alg, u0)
     Utils.reinit_common!(cache, u0, p, alias_u0)
@@ -149,10 +150,15 @@ function InternalAPI.reinit_self!(
     cache.total_time = 0.0
     cache.force_stop = false
     cache.retcode = ReturnCode.Default
-    cache.make_new_jacobian = true
+    # A deferred residual leaves an accepted step uncounted, so it cannot be carried.
+    carried = reuse_jacobian && !cache.fu_deferred &&
+        carry_jacobian_reuse!(cache.jacobian_reuse_cache, cache.fu)
+    if !carried
+        cache.make_new_jacobian = true
+        reset_jacobian_reuse!(cache.jacobian_reuse_cache, cache.fu)
+    end
     cache.initial_jacobian_valid = false
     cache.fu_deferred = false
-    reset_jacobian_reuse!(cache.jacobian_reuse_cache, cache.fu)
 
     NonlinearSolveBase.reset!(cache.trace)
     SciMLBase.reinit!(
@@ -336,7 +342,7 @@ function SciMLBase.__init(
         end
 
         jacobian_reuse_cache = init_jacobian_reuse_cache(
-            resolve_jacobian_reuse(alg.jacobian_reuse, u), J, fu, internalnorm
+            alg.jacobian_reuse, u, J, linsolve, fu, internalnorm
         )
 
         trace = NonlinearSolveBase.init_nonlinearsolve_trace(
@@ -445,16 +451,23 @@ function InternalAPI.step!(
         pre_step_forcing!(forcing_cache, cache.descent_cache, J, cache.u, cache.fu, cache.nsteps)
     end
 
+    # Only a policy-driven reuse keeps an iterative solver's preconditioner; a manual
+    # `recompute_jacobian` override leaves the solver to rebuild it.
+    reuse_preconditioner = policy_driven && !new_jacobian &&
+        reuses_jacobian(cache.jacobian_reuse_cache.policy)
+
     @static_timeit cache.timer "descent" begin
         if cache.trustregion_cache !== nothing &&
                 hasfield(typeof(cache.trustregion_cache), :trust_region)
             descent_result = InternalAPI.solve!(
                 cache.descent_cache, J, cache.fu, cache.u;
-                new_jacobian, cache.trustregion_cache.trust_region, cache.kwargs...
+                new_jacobian, reuse_preconditioner,
+                cache.trustregion_cache.trust_region, cache.kwargs...
             )
         else
             descent_result = InternalAPI.solve!(
-                cache.descent_cache, J, cache.fu, cache.u; new_jacobian, cache.kwargs...
+                cache.descent_cache, J, cache.fu, cache.u;
+                new_jacobian, reuse_preconditioner, cache.kwargs...
             )
         end
     end
