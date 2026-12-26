@@ -1007,3 +1007,69 @@ let
         end
     end
 end
+
+# Parameter structs with legally undefined `String`/`Symbol` fields must be treated as
+# opaque anchor snapshots (never crashing with `UndefRefError` or failing to convert on
+# undef <-> defined transitions across `reinit!`).
+mutable struct MutUndefSweepParam
+    a::Float64
+    label::String
+    tag::Symbol
+    MutUndefSweepParam(a::Float64) = (x = new(); x.a = a; x)
+    MutUndefSweepParam(a::Float64, label::String, tag::Symbol) = new(a, label, tag)
+end
+
+struct ImmUndefSweepParam
+    a::Float64
+    label::String
+    ImmUndefSweepParam(a::Float64) = new(a)
+    ImmUndefSweepParam(a::Float64, label::String) = new(a, label)
+end
+
+@testset "HomotopySweep undefined-field parameter structs" begin
+    h_struct(u, p, λ) = [u[1]^2 - (1.0 + (p.a - 1.0) * λ)]
+    h_tup(u, p, λ) = [u[1]^2 - (1.0 + (p[1].a - 1.0) * λ)]
+    post_id(u, up, p, c) = u
+    alg = HomotopySweep(; inner = NewtonRaphson(), nsteps = 2)
+
+    s_mut = solve(
+        HomotopyProblem(h_struct, [1.0], MutUndefSweepParam(4.0)), alg;
+        postcondition = post_id,
+    )
+    @test SciMLBase.successful_retcode(s_mut)
+    @test s_mut.u ≈ [2.0] atol = 1.0e-8
+
+    s_imm = solve(
+        HomotopyProblem(h_struct, [1.0], ImmUndefSweepParam(4.0)), alg;
+        postcondition = post_id,
+    )
+    @test SciMLBase.successful_retcode(s_imm)
+    @test s_imm.u ≈ [2.0] atol = 1.0e-8
+
+    s_tup = solve(
+        HomotopyProblem(h_tup, [1.0], (MutUndefSweepParam(4.0), 1.0)), alg;
+        postcondition = post_id,
+    )
+    @test SciMLBase.successful_retcode(s_tup)
+    @test s_tup.u ≈ [2.0] atol = 1.0e-8
+
+    # Transitions: undef at init -> defined at reinit! -> undef at reinit!
+    c = init(
+        HomotopyProblem(h_struct, [1.0], MutUndefSweepParam(4.0)), alg;
+        postcondition = post_id, abstol = 1.0e-8,
+    )
+    @test solve!(c).u ≈ [2.0] atol = 1.0e-8
+    reinit!(c, [1.0]; p = MutUndefSweepParam(9.0, "ok", :ok), abstol = 1.0e-9)
+    @test solve!(c).u ≈ [3.0] atol = 1.0e-8
+    reinit!(c, [1.0]; p = MutUndefSweepParam(16.0), abstol = 1.0e-10)
+    @test solve!(c).u ≈ [4.0] atol = 1.0e-8
+
+    # Same transition nested in a tuple
+    c_tup = init(
+        HomotopyProblem(h_tup, [1.0], (MutUndefSweepParam(4.0), 1.0)), alg;
+        postcondition = post_id, abstol = 1.0e-8,
+    )
+    @test solve!(c_tup).u ≈ [2.0] atol = 1.0e-8
+    reinit!(c_tup, [1.0]; p = (MutUndefSweepParam(9.0, "ok", :ok), 1.0), abstol = 1.0e-9)
+    @test solve!(c_tup).u ≈ [3.0] atol = 1.0e-8
+end

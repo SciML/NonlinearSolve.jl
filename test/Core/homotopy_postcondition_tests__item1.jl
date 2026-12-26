@@ -690,3 +690,96 @@ end
         @test solve!(c_sa).u ≈ SA[exp(1.0)] atol = 1.0e-8
     end
 end
+
+# Untyped wrappers, functors, and `PostconditionSpecifier`s delegating to `Vector`-typed
+# helpers must receive length-`n` `Vector` buffers rather than `SubArray` views inside
+# `ArcLengthContinuation`, leaving λ untouched.
+_arclength_vec_helper(u::Vector{Float64}) = [max(u[1], 0.25)]
+_arclength_vec_helper_iip!(u::Vector{Float64}) = (u[1] = max(u[1], 0.25); nothing)
+
+struct ArcLengthVecHelperFunctor
+    calls::Base.RefValue{Int}
+    lengths::Vector{Int}
+    lambdas::Vector{Float64}
+end
+function (f::ArcLengthVecHelperFunctor)(u, u_prev, p, cache)
+    f.calls[] += 1
+    push!(f.lengths, length(u))
+    if cache !== nothing
+        lam = NonlinearSolveBase.get_homotopy_lambda(cache)
+        lam === nothing || push!(f.lambdas, lam)
+    end
+    return _arclength_vec_helper(u)
+end
+
+@testset "ArcLengthContinuation Vector-typed postcondition delegates" begin
+    alg = ArcLengthContinuation(; inner = NewtonRaphson())
+    f_oop(u, p, λ) = [log(u[1]) - λ]
+    f_iip!(r, u, p, λ) = (r[1] = log(u[1]) - λ; nothing)
+    prob_oop = SciMLBase.HomotopyProblem(f_oop, [0.5])
+    prob_iip = SciMLBase.HomotopyProblem(f_iip!, [0.5])
+
+    calls_oop = Ref(0)
+    lens_oop = Int[]
+    wrap_oop = (u, u_prev, p, cache) -> begin
+        calls_oop[] += 1
+        push!(lens_oop, length(u))
+        return _arclength_vec_helper(u)
+    end
+    sol_oop = solve(prob_oop, alg; postcondition = wrap_oop, abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol_oop)
+    @test sol_oop.u ≈ [exp(1.0)] atol = 1.0e-8
+    @test calls_oop[] > 0 && all(==(1), lens_oop)
+
+    calls_func = Ref(0)
+    lens_func = Int[]
+    lams_func = Float64[]
+    sol_func = solve(
+        prob_oop, alg;
+        postcondition = ArcLengthVecHelperFunctor(calls_func, lens_func, lams_func),
+        abstol = 1.0e-10,
+    )
+    @test SciMLBase.successful_retcode(sol_func)
+    @test sol_func.u ≈ [exp(1.0)] atol = 1.0e-8
+    @test calls_func[] > 0 && all(==(1), lens_func)
+    @test !isempty(lams_func) && all(isfinite, lams_func)
+
+    calls_spec = Ref(0)
+    lens_spec = Int[]
+    spec = PostconditionSpecifier(
+        (u, u_prev, p, cache) -> begin
+            calls_spec[] += 1
+            push!(lens_spec, length(u))
+            return _arclength_vec_helper(u)
+        end
+    )
+    sol_spec = solve(prob_oop, alg; postcondition = spec, abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol_spec)
+    @test sol_spec.u ≈ [exp(1.0)] atol = 1.0e-8
+    @test calls_spec[] > 0 && all(==(1), lens_spec)
+
+    calls_iip = Ref(0)
+    lens_iip = Int[]
+    wrap_iip! = (u, u_prev, p, cache) -> begin
+        calls_iip[] += 1
+        push!(lens_iip, length(u))
+        _arclength_vec_helper_iip!(u)
+        return nothing
+    end
+    sol_iip = solve(prob_iip, alg; postcondition = wrap_iip!, abstol = 1.0e-10)
+    @test SciMLBase.successful_retcode(sol_iip)
+    @test sol_iip.u ≈ [exp(1.0)] atol = 1.0e-8
+    @test calls_iip[] > 0 && all(==(1), lens_iip)
+
+    # Confirm λ at index n + 1 is left untouched by the OOP wrapper on AugmentedPostcondition.
+    ap_oop = NonlinearSolveBase.AugmentedPostcondition{false}(wrap_oop, 1, Float64)
+    x = [0.1, 0.75]
+    x_new = ap_oop(x, [0.1, 0.5], SciMLBase.NullParameters(), nothing)
+    @test x_new == [0.25, 0.75]
+    @test x == [0.1, 0.75]
+
+    ap_iip = NonlinearSolveBase.AugmentedPostcondition{true}(wrap_iip!, 1, Float64)
+    x_iip = [0.1, 0.75]
+    ap_iip(x_iip, [0.1, 0.5], SciMLBase.NullParameters(), nothing)
+    @test x_iip == [0.25, 0.75]
+end

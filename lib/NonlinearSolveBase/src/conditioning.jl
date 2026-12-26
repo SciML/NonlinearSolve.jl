@@ -101,8 +101,6 @@ end
 
 # Bare correctors are Original: with no bounds the two spaces coincide, and with
 # bounds the original variable is the one the corrector was written for.
-_unwrap_postcondition(post) = post
-_unwrap_postcondition(spec::PostconditionSpecifier) = spec.corrector
 _skip_initial_postcondition(_) = false
 _skip_initial_postcondition(::FixedLambdaPostcondition) = true
 postcondition_space(_) = PostconditionSpace.Original

@@ -308,7 +308,7 @@ const MAX_ANCHOR_DICT_ENTRIES = 128
 struct _OpaqueAnchor end
 
 struct _RecordSnapshot{T, F <: Tuple}
-    fields::F
+    fields::Union{Nothing, F}
 end
 
 struct _DictSnapshot{D <: Dict}
@@ -344,6 +344,18 @@ end
     return ok
 end
 
+@generated function _anchor_record_snapshot(x::T) where {T}
+    FT = Tuple{fieldtypes(T)...}
+    n = fieldcount(T)
+    checks = [:(isdefined(x, $i)) for i in 1:n]
+    fields = [:(getfield(x, $i)) for i in 1:n]
+    cond = isempty(checks) ? true : foldr((a, b) -> :($a && $b), checks)
+    return quote
+        $cond || return _RecordSnapshot{$T, $FT}(nothing)
+        return _RecordSnapshot{$T, $FT}(($(fields...),))
+    end
+end
+
 function _anchor_snapshot(x::T) where {T}
     _is_immutable_anchor_value(T) && return x
     if x isa AbstractArray && _is_immutable_anchor_value(eltype(T))
@@ -361,8 +373,7 @@ function _anchor_snapshot(x::T) where {T}
         return _OpaqueAnchor()
     end
     if _is_plain_value_record(T)
-        fields = ntuple(i -> getfield(x, i), Val(fieldcount(T)))
-        return _RecordSnapshot{T, typeof(fields)}(fields)
+        return _anchor_record_snapshot(x)
     end
     return _OpaqueAnchor()
 end
@@ -391,6 +402,9 @@ function _anchor_snapshot!(dst::_DictSnapshot{D}, src::D) where {D <: Dict}
 end
 _anchor_snapshot!(dst, src) = _anchor_snapshot(src)
 
+function _invalidate_anchor_snapshot(snap::_RecordSnapshot{T, F}) where {T, F}
+    return _RecordSnapshot{T, F}(nothing)
+end
 _invalidate_anchor_snapshot(snap::_DictSnapshot) = _DictSnapshot(snap.entries, false)
 _invalidate_anchor_snapshot(snap) = snap
 
@@ -418,8 +432,12 @@ function _anchor_matches(snap::_DictSnapshot, live::Dict)
 end
 _anchor_matches(::_DictSnapshot, live) = false
 function _anchor_matches(snap::_RecordSnapshot{T}, live::T) where {T}
-    return isequal(snap.fields, ntuple(i -> getfield(live, i), Val(fieldcount(T))))
+    fields = snap.fields
+    fields === nothing && return false
+    all(i -> isdefined(live, i), 1:fieldcount(T)) || return false
+    return isequal(fields, ntuple(i -> getfield(live, i), Val(fieldcount(T))))
 end
+_anchor_matches(::_RecordSnapshot, live) = false
 _anchor_matches(snap, live) = isequal(snap, live)
 
 @concrete mutable struct HomotopySweepCache

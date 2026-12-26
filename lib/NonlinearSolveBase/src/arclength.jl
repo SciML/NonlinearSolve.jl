@@ -281,9 +281,9 @@ end
 end
 
 # Wraps a `postcondition` corrector for the augmented (n+1) corrector solve so it always
-# sees the n-element state `u` (and `u_prev`), leaving λ at its proposed value. Uses
-# views when the callback accepts them, and falls back to independent length-`n` vector
-# buffers for `Vector`-typed callbacks.
+# sees n-element `Vector` states `u` and `u_prev`, leaving λ at its proposed value.
+# Always copying into length-`n` buffers avoids passing `SubArray` views to untyped
+# wrappers, functors, or `PostconditionSpecifier`s that delegate to `Vector`-typed helpers.
 struct AugmentedPostcondition{iip, F, B}
     post::F
     n::Int
@@ -297,28 +297,25 @@ function AugmentedPostcondition{iip}(post::F, n::Int, ::Type{T}) where {iip, F, 
     )
 end
 
-@inline function _augmented_post_args(ap::AugmentedPostcondition, x, x_prev, p, cache)
+@inline function _augmented_post_args(ap::AugmentedPostcondition, x, x_prev)
     n = ap.n
     uview = view(x, 1:n)
     uprev_view = view(x_prev, 1:n)
-    if applicable(_unwrap_postcondition(ap.post), uview, uprev_view, p, cache)
-        return uview, uprev_view, false
-    end
     if eltype(x) === eltype(ap.ubuf) && eltype(x_prev) === eltype(ap.uprev_buf)
-        return copyto!(ap.ubuf, uview), copyto!(ap.uprev_buf, uprev_view), true
+        return copyto!(ap.ubuf, uview), copyto!(ap.uprev_buf, uprev_view)
     end
-    return collect(uview), collect(uprev_view), true
+    return collect(uview), collect(uprev_view)
 end
 
 function (ap::AugmentedPostcondition{true})(x, x_prev, p, cache)
-    u_arg, uprev_arg, needs_copyback = _augmented_post_args(ap, x, x_prev, p, cache)
+    u_arg, uprev_arg = _augmented_post_args(ap, x, x_prev)
     ap.post(u_arg, uprev_arg, p, cache)
-    needs_copyback && copyto!(view(x, 1:(ap.n)), u_arg)
+    copyto!(view(x, 1:(ap.n)), u_arg)
     return nothing
 end
 
 function (ap::AugmentedPostcondition{false})(x, x_prev, p, cache)
-    u_arg, uprev_arg, _ = _augmented_post_args(ap, x, x_prev, p, cache)
+    u_arg, uprev_arg = _augmented_post_args(ap, x, x_prev)
     u_new = ap.post(u_arg, uprev_arg, p, cache)
     x_new = similar(x)
     copyto!(view(x_new, 1:(ap.n)), u_new)
