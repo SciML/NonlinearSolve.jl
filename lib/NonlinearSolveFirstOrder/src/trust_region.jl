@@ -621,17 +621,27 @@ function InternalAPI.solve!(
         )
     elseif cache.method isa RUS.__NLsolve
         shrink = cache.ρ < cache.shrink_threshold
-        δu_norm = cache.internalnorm(δu)
-        cache.trust_region = ifelse(
-            shrink, cache.shrink_factor * cache.trust_region,
+        cache.trust_region = if ReactantCore.within_compile()
+            δu_norm = cache.internalnorm(δu)
             ifelse(
-                cache.ρ ≥ cache.expand_threshold, cache.expand_factor * δu_norm,
+                shrink, cache.shrink_factor * cache.trust_region,
                 ifelse(
-                    cache.ρ ≥ cache.p1, max(cache.trust_region, cache.expand_factor * δu_norm),
-                    cache.trust_region
+                    cache.ρ ≥ cache.expand_threshold, cache.expand_factor * δu_norm,
+                    ifelse(
+                        cache.ρ ≥ cache.p1, max(cache.trust_region, cache.expand_factor * δu_norm),
+                        cache.trust_region
+                    )
                 )
             )
-        )
+        elseif shrink
+            cache.shrink_factor * cache.trust_region
+        elseif cache.ρ ≥ cache.expand_threshold
+            cache.expand_factor * cache.internalnorm(δu)
+        elseif cache.ρ ≥ cache.p1
+            max(cache.trust_region, cache.expand_factor * cache.internalnorm(δu))
+        else
+            cache.trust_region
+        end
         cache.shrink_counter = ifelse(
             shrink, cache.shrink_counter + one(cache.shrink_counter),
             zero(cache.shrink_counter)
@@ -682,7 +692,12 @@ function InternalAPI.solve!(
         cache.trust_region = tr_new
     elseif cache.method isa RUS.__Yuan
         shrink = cache.ρ < cache.shrink_threshold
-        expand = (cache.ρ ≥ cache.expand_threshold) & (2 * cache.internalnorm(δu) > cache.trust_region)
+        expand = if ReactantCore.within_compile()
+            (cache.ρ ≥ cache.expand_threshold) & (2 * cache.internalnorm(δu) > cache.trust_region)
+        else
+            !shrink && cache.ρ ≥ cache.expand_threshold &&
+                2 * cache.internalnorm(δu) > cache.trust_region
+        end
         cache.p1 = ifelse(shrink, cache.p2 * cache.p1, ifelse(expand, cache.p3 * cache.p1, cache.p1))
         cache.shrink_counter = ifelse(shrink, cache.shrink_counter + one(cache.shrink_counter), zero(cache.shrink_counter))
         u_tr = NonlinearSolveBase.select(finite_residual, cache.u_cache, u)
