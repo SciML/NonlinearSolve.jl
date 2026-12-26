@@ -253,7 +253,7 @@ end
                 Vᵀₚ = first_n_getindex(Vᵀ, $(static_idx_p1))
                 δx = -NLBUtils.restructure(fx, matvec!!(Uₚ, Vᵀₚ, vec(fx), init_α))
 
-                x0, fo = x, fx
+                xo, fo = x, fx
             end
         )
     end
