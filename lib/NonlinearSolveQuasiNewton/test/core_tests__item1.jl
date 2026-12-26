@@ -77,3 +77,21 @@ end
     @test (@allocated api.solve!(cache, H, dfu, du, du)) == 0
     @test H * dfu ≈ du
 end
+
+@testset "Dense real Broyden update" for T in (Float32, Float64),
+        update_rule in (Val(:good_broyden), Val(:bad_broyden)),
+        n in (8, 128, 1024)
+
+    du = T.(1:n) ./ T(n)
+    dfu = reverse(du) ./ T(2)
+    H = diagm(one.(du))
+    api = NonlinearSolveBase.InternalAPI
+    cache = api.init(
+        NonlinearProblem((x, p) -> x, du),
+        Broyden(; update_rule).update_rule,
+        H, zero(dfu), du, du,
+    )
+    api.solve!(deepcopy(cache), copy(H), dfu, du, du)
+    @test (@allocated api.solve!(cache, H, dfu, du, du)) == 0
+    @test H * dfu ≈ du
+end
