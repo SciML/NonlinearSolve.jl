@@ -61,10 +61,11 @@ attempt.
 The handoff only engages when the natural-parameter stage made real progress (the
 backed-off `λ_h` lies strictly past `λspan[1]`); a stage that failed at the `λspan[1]`
 anchor itself, or within the backoff width of it, leaves the fallback stages with the
-current cold full-range behavior. A warm-handoff success is returned as a solution of
-the *original* problem (same `prob`, same `u` type); the stage's solution of the
-shrunken problem is attached as `original` only when `store_original = Val(true)` (see
-below) — by default it is dropped so the returned solution stays concretely typed.
+current cold full-range behavior. A warm-handoff success retains the full `λ` span and the effective solve-time `u0` and `p`
+(without overrides it retains the original problem object) with the same `u` type; the
+stage's solution of the shrunken problem is attached as `original` only when
+`store_original = Val(true)` (see below) — by default it is dropped so the returned solution
+stays concretely typed.
 
 ### Arguments
 
@@ -168,10 +169,11 @@ end
 
 function CommonSolve.solve(
         prob::SciMLBase.HomotopyProblem{uType, iip}, alg::HomotopyPolyAlgorithm,
-        args...; kwargs...
+        args...; u0 = nothing, p = nothing, kwargs...
     ) where {uType, iip}
     isempty(alg.algs) &&
         throw(ArgumentError("HomotopyPolyAlgorithm requires at least one algorithm"))
+    prob = _remake_homotopy_overrides(prob, u0, p)
     nstages = length(alg.algs)
     λ0, λ1 = prob.λspan
     # Handoff seed `(u_last, λ_h)` from the most recent partway-failed natural-parameter
@@ -189,8 +191,9 @@ function CommonSolve.solve(
                 hprob, _rescale_step_caps(stage, scale), args...; kwargs...
             )
             if SciMLBase.successful_retcode(hsol)
-                # Rebuild against the ORIGINAL problem: the caller handed in `prob`
-                # and must get a solution whose `prob`/λspan semantics match it. The
+                # Rebuild against the full-span effective problem: the caller handed in
+                # `prob` (with any solve-time `u0`/`p` overrides applied) and must get a
+                # solution whose `prob`/λspan/observed semantics match it. The
                 # shrunken-problem solution stays reachable through `original` when
                 # `store_original = Val(true)`; by default the slot is pinned to
                 # `Nothing` so the warm-handoff solution stays concretely typed (the
@@ -248,17 +251,19 @@ end
 # `_sweep_nonlinear_function` fixes `λ` across the residual and every derivative field it
 # carries (`jac`/`jac_prototype`/`sparsity`/`colorvec`) — the same λ-fixed
 # `NonlinearFunction` the sweep hands its own inner solver at each step. The result is
-# rebuilt against the original `HomotopyProblem` so the returned solution keeps its symbolic
-# indexing (`prob.f.sys`).
+# rebuilt against the effective `HomotopyProblem` (full `λ` span, solve-time `u0` and `p`,
+# and original problem object when no overrides are given) so the returned solution keeps
+# its symbolic indexing (`prob.f.sys`).
 function CommonSolve.solve(
         prob::SciMLBase.HomotopyProblem{uType, iip},
-        alg::AbstractNonlinearSolveAlgorithm, args...; kwargs...
+        alg::AbstractNonlinearSolveAlgorithm, args...;
+        u0 = nothing, p = nothing, kwargs...
     ) where {uType, iip}
-    fixλ = FixLambda(prob.f, prob.λspan[2])
-    f = _sweep_nonlinear_function(Val(iip), prob.f, fixλ)
-    nlprob = NonlinearProblem{iip}(f, copy(prob.u0), prob.p)
-    sol = CommonSolve.solve(nlprob, alg, args...; prob.kwargs..., kwargs...)
+    _prob = _remake_homotopy_overrides(prob, u0, p)
+    sol = _sweep_exempt_solve(
+        _prob, alg, _prob.u0, _prob.λspan[2], args...; kwargs...
+    )
     return build_solution_less_specialize(
-        prob, alg, sol.u, sol.resid; sol.retcode, sol.stats
+        _prob, alg, sol.u, sol.resid; sol.retcode, sol.stats
     )
 end

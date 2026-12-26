@@ -161,3 +161,25 @@ sol_32 = solve(
 @test SciMLBase.successful_retcode(sol_32)
 @test eltype(sol_32.u) === Float32
 @test sol_32.u[1] ≈ Float32(target) atol = 1.0f-3
+
+# --- warm handoff with solve-time parameter override preserves effective `p` and observed ---
+let
+    Hfold_p(u, p, λ) = [u[1]^3 - 3 * u[1] - (-3 + 6λ) - (p[1] - 3.0)]
+    obs_fold(sym, u, p) = u[1] * p[1]
+    prob_fold_p = SciMLBase.HomotopyProblem(
+        SciMLBase.NonlinearFunction{false}(Hfold_p; observed = obs_fold),
+        [-target], [1.0]; λspan = (0.0, 1.0),
+    )
+    sol_wh_p = solve(
+        prob_fold_p,
+        HomotopyPolyAlgorithm((stage1, stage2); store_original = Val(true));
+        p = [3.0], maxiters = 10,
+    )
+    @test SciMLBase.successful_retcode(sol_wh_p)
+    @test sol_wh_p.u[1] ≈ target atol = 1.0e-4
+    @test sol_wh_p.prob.p == [3.0]
+    @test sol_wh_p.prob.λspan == (0.0, 1.0)
+    @test SciMLBase.observed(sol_wh_p, :scaled) ≈ 3.0 * sol_wh_p.u[1] atol = 1.0e-8
+    @test Hfold_p(sol_wh_p.u, sol_wh_p.prob.p, 1.0) ≈ sol_wh_p.resid atol = 1.0e-8
+    @test sol_wh_p.original.prob.λspan[1] > 0.0
+end

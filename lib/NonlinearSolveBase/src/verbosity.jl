@@ -142,3 +142,9 @@ NonlinearVerbosity
         sensitivity = (:sensitivity_vjp_choice,),
     )
 end
+
+function _normalize_verbosity(verbose)
+    verbose isa Bool && return verbose ? NonlinearVerbosity() : NonlinearVerbosity(None())
+    verbose isa AbstractVerbosityPreset && return NonlinearVerbosity(verbose)
+    return verbose
+end

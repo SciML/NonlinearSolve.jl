@@ -26,9 +26,9 @@ end
 SciMLBase.isinplace(w::PreconditionWrapper{iip}) where {iip} = iip
 
 # Solve keywords take precedence over the problem's stored keywords, matching `alias`.
+# Key presence is checked so an explicit `nothing` overrides a stored problem option.
 function _conditioning_option(prob, kwargs, key::Symbol)
-    val = get(kwargs, key, nothing)
-    val === nothing || return val
+    haskey(kwargs, key) && return kwargs[key]
     has_kwargs(prob) || return nothing
     return get(prob.kwargs, key, nothing)
 end
@@ -101,8 +101,12 @@ end
 
 # Bare correctors are Original: with no bounds the two spaces coincide, and with
 # bounds the original variable is the one the corrector was written for.
+_skip_initial_postcondition(_) = false
+_skip_initial_postcondition(::FixedLambdaPostcondition) = true
 postcondition_space(_) = PostconditionSpace.Original
 postcondition_space(::PostconditionSpecifier{space}) where {space} = space
+postcondition_space(fp::FixedLambdaPostcondition) = postcondition_space(fp.post)
+postcondition_space(ap::AugmentedPostcondition) = postcondition_space(ap.post)
 
 """
     get_postcondition(prob, kwargs)
@@ -128,6 +132,48 @@ iterate-commit points. Algorithms without support must not silently ignore the o
 `transform_conditioned_problem` throws for them.
 """
 supports_postcondition(alg) = false
+function supports_postcondition(
+        alg::Union{HomotopySweep, KantorovichHomotopy, ArcLengthContinuation}
+    )
+    return alg.inner === nothing || supports_postcondition(alg.inner)
+end
+supports_postcondition(alg::HomotopyPolyAlgorithm) = all(supports_postcondition, alg.algs)
+
+_unwrap_homotopy_f(f) = f
+_unwrap_homotopy_f(f::AutoSpecializeCallable) = _unwrap_homotopy_f(f.orig)
+_unwrap_homotopy_f(f::AutoDePSpecializeCallable) = _unwrap_homotopy_f(f.orig)
+_unwrap_homotopy_f(f::PreconditionWrapper) = _unwrap_homotopy_f(f.f)
+_unwrap_homotopy_f(f::BoundedWrapper) = _unwrap_homotopy_f(f.f)
+_unwrap_homotopy_f(f::ParameterDespecializationWrapper) = _unwrap_homotopy_f(f.f)
+
+_homotopy_lambda(::Any, cache) = nothing
+_homotopy_lambda(f::FixLambda, cache) = f.λ
+_homotopy_lambda(f::AugmentedHomotopy, cache) = get_u(cache)[f.n + 1]
+
+_postcondition_lambda(::Any, cache) = nothing
+_postcondition_lambda(fp::FixedLambdaPostcondition, cache) = fp.fixλ.λ
+_postcondition_lambda(ap::AugmentedPostcondition, cache) = get_u(cache)[ap.n + 1]
+
+"""
+    get_homotopy_lambda(cache)
+
+Return the active `λ` in a homotopy inner solver cache, including `λspan[2]` for a direct
+target solve. Return `nothing` outside homotopy solves and during initial-guess correction.
+
+A `postcondition` corrector can use this to relax or disable limiting near `λ = 0` when
+the simplified homotopy problem does not need it.
+"""
+get_homotopy_lambda(::Nothing) = nothing
+function get_homotopy_lambda(cache)
+    if hasfield(typeof(cache), :kwargs)
+        lam = _postcondition_lambda(get_postcondition(cache), cache)
+        lam === nothing || return lam
+    end
+    hasfield(typeof(cache), :prob) || return nothing
+    f = cache.prob.f
+    hasfield(typeof(f), :f) || return nothing
+    return _homotopy_lambda(_unwrap_homotopy_f(f.f), cache)
+end
 
 """
     needs_conditioning(prob, kwargs)
@@ -149,6 +195,23 @@ function needs_conditioning(prob, kwargs)
     return get_postcondition(prob, kwargs) !== nothing
 end
 
+function _check_postcondition_support(alg, prob, kwargs)
+    if alg !== nothing && alg isa AbstractNonlinearSolveAlgorithm &&
+            !supports_postcondition(alg)
+        raw_verbose = _conditioning_option(prob, kwargs, :verbose)
+        verbose = raw_verbose === nothing ? NonlinearVerbosity() :
+            _normalize_verbosity(raw_verbose)
+        @SciMLMessage(
+            "The `postcondition` solver option is not supported by \
+            $(typeof(alg).name.name), so the corrector will not be applied. Use a \
+            solver that applies iterate corrections (e.g. the native \
+            NonlinearSolve.jl first-order, quasi-Newton, or spectral methods).",
+            verbose, :unsupported_postcondition
+        )
+    end
+    return nothing
+end
+
 """
     transform_conditioned_problem(prob, alg, kwargs)
 
@@ -158,31 +221,23 @@ start from a corrected iterate. Reports a `postcondition` combined with an algor
 does not apply it (see [`supports_postcondition`](@ref)) through the
 `unsupported_postcondition` verbosity toggle, which raises by default.
 
-The initial guess is skipped only for a `PostconditionSpace.Transformed` corrector on a
-bounded problem: `prob.u0` is still in the original coordinates here, since this pass
-runs before the bounds transform.
+Skip the initial correction when a fixed-λ driver has already applied it or when a bounded
+problem requires correction in transformed coordinates (`prob.u0` is still in the original
+coordinates here, since this pass runs before the bounds transform).
 """
 function transform_conditioned_problem(prob, alg, kwargs)
     pre = get_precondition(prob, kwargs)
     post = get_postcondition(prob, kwargs)
 
-    if post !== nothing &&
-            alg !== nothing && alg isa AbstractNonlinearSolveAlgorithm &&
-            !supports_postcondition(alg)
-        verbose = get(kwargs, :verbose, NonlinearVerbosity())
-        @SciMLMessage(
-            "The `postcondition` solver option is not supported by \
-            $(typeof(alg).name.name), so the corrector will not be applied. Use a \
-            solver that applies iterate corrections (e.g. the native \
-            NonlinearSolve.jl first-order, quasi-Newton, or spectral methods).",
-            verbose, :unsupported_postcondition
-        )
+    if post !== nothing && !_skip_initial_postcondition(post)
+        _check_postcondition_support(alg, prob, kwargs)
     end
 
     # Skip the initial-guess correction for a Transformed-space corrector on a bounded
     # problem: the bounds transform runs after this pass, so `prob.u0` is still in the
-    # original coordinates and applying H here would mix spaces.
-    skip_initial = post === nothing || (
+    # original coordinates and applying H here would mix spaces. Also skip when a
+    # continuation driver already applied the initial correction into its own buffer.
+    skip_initial = post === nothing || _skip_initial_postcondition(post) || (
         postcondition_space(post) === PostconditionSpace.Transformed &&
             hasfield(typeof(prob), :lb) && hasfield(typeof(prob), :ub) &&
             (prob.lb !== nothing || prob.ub !== nothing) &&
@@ -193,9 +248,13 @@ function transform_conditioned_problem(prob, alg, kwargs)
         prob.u0
     elseif SciMLBase.isinplace(prob)
         u0c = copy(prob.u0)
-        _apply_postcondition!!(post, u0c, prob.u0, prob.p, nothing, Val(true))
+        _apply_postcondition!!(
+            post, u0c, prob.u0, SciMLBase.unwrap_parameters(prob.p), nothing, Val(true)
+        )
     else
-        _apply_postcondition!!(post, prob.u0, prob.u0, prob.p, nothing, Val(false))
+        _apply_postcondition!!(
+            post, prob.u0, prob.u0, SciMLBase.unwrap_parameters(prob.p), nothing, Val(false)
+        )
     end
 
     if pre === nothing || (hasfield(typeof(prob.f), :f) && prob.f.f isa PreconditionWrapper)
@@ -223,8 +282,9 @@ consistent with the corrected iterates.
 
 Correctors always take the solver cache as their fourth argument; a corrector that does
 not need it simply ignores the parameter. Only the documented cache accessors (`get_u`,
-`get_fu`, `get_nsteps`, `get_abstol`, `get_reltol`) should be used on it. The argument is
-`nothing` for the initial-guess correction, which runs before any cache exists.
+`get_fu`, `get_nsteps`, `get_homotopy_lambda`, `get_abstol`, `get_reltol`) should be used
+on it. The argument is `nothing` for the initial-guess correction, which runs before any
+cache exists.
 
 On a bounded problem the solver iterates on the unconstrained variable produced by the
 `lb`/`ub` transform, so `u` here is in transformed coordinates. Unless the corrector was
@@ -236,10 +296,11 @@ function apply_postcondition!!(u, u_prev, cache)
     post = get_postcondition(cache)
     post === nothing && return u
     iip = Val(SciMLBase.isinplace(cache.prob))
+    p = SciMLBase.unwrap_parameters(hasfield(typeof(cache), :p) ? cache.p : cache.prob.p)
     bw = bounded_wrapper(cache)
     (bw === nothing || postcondition_space(post) === PostconditionSpace.Transformed) &&
-        return _apply_postcondition!!(post, u, u_prev, cache.prob.p, cache, iip)
-    return _apply_postcondition_bounded!!(post, u, u_prev, cache.prob.p, cache, iip, bw)
+        return _apply_postcondition!!(post, u, u_prev, p, cache, iip)
+    return _apply_postcondition_bounded!!(post, u, u_prev, p, cache, iip, bw)
 end
 
 # In-place and out-of-place are dispatched rather than branched on so the unused

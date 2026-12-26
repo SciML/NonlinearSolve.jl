@@ -280,6 +280,49 @@ end
     return wu * acc + wλ * (τ[n + 1] * (x[n + 1] - x0[n + 1]))
 end
 
+# Wraps a `postcondition` corrector for the augmented (n+1) corrector solve so it always
+# sees n-element `Vector` states `u` and `u_prev`, leaving λ at its proposed value.
+# Always copying into length-`n` buffers avoids passing `SubArray` views to untyped
+# wrappers, functors, or `PostconditionSpecifier`s that delegate to `Vector`-typed helpers.
+struct AugmentedPostcondition{iip, F, B}
+    post::F
+    n::Int
+    ubuf::B
+    uprev_buf::B
+end
+
+function AugmentedPostcondition{iip}(post::F, n::Int, ::Type{T}) where {iip, F, T}
+    return AugmentedPostcondition{iip, F, Vector{T}}(
+        post, n, Vector{T}(undef, n), Vector{T}(undef, n)
+    )
+end
+
+@inline function _augmented_post_args(ap::AugmentedPostcondition, x, x_prev)
+    n = ap.n
+    uview = view(x, 1:n)
+    uprev_view = view(x_prev, 1:n)
+    if eltype(x) === eltype(ap.ubuf) && eltype(x_prev) === eltype(ap.uprev_buf)
+        return copyto!(ap.ubuf, uview), copyto!(ap.uprev_buf, uprev_view)
+    end
+    return collect(uview), collect(uprev_view)
+end
+
+function (ap::AugmentedPostcondition{true})(x, x_prev, p, cache)
+    u_arg, uprev_arg = _augmented_post_args(ap, x, x_prev)
+    ap.post(u_arg, uprev_arg, p, cache)
+    copyto!(view(x, 1:(ap.n)), u_arg)
+    return nothing
+end
+
+function (ap::AugmentedPostcondition{false})(x, x_prev, p, cache)
+    u_arg, uprev_arg = _augmented_post_args(ap, x, x_prev)
+    u_new = ap.post(u_arg, uprev_arg, p, cache)
+    x_new = similar(x)
+    copyto!(view(x_new, 1:(ap.n)), u_new)
+    x_new[ap.n + 1] = x[ap.n + 1]
+    return x_new
+end
+
 # Residual of the augmented (n+1) corrector system: the n homotopy equations stacked
 # with the scalar Keller pseudo-arclength constraint. A named struct (not a closure) so
 # the inner solver's compilation is reused across continuation steps. `f` is the raw
@@ -536,12 +579,9 @@ end
 # final point exactly on λ = λspan[2]. Mirrors HomotopySweep's per-step solve, including
 # its derivative-field forwarding (λ-fixed jac, prototype/sparsity/colorvec unchanged).
 function _arclength_fixed_solve(
-        prob::SciMLBase.HomotopyProblem{uType, iip}, inner, uguess,
-        λfix, args...; kwargs...
-    ) where {uType, iip}
-    fλ = _sweep_nonlinear_function(Val(iip), prob.f, FixLambda(prob.f, λfix))
-    inner_prob = NonlinearProblem{iip}(fλ, copy(uguess), prob.p)
-    return solve(inner_prob, inner, args...; prob.kwargs..., kwargs...)
+        prob::SciMLBase.HomotopyProblem, inner, uguess, λfix, args...; kwargs...
+    )
+    return _sweep_exempt_solve(prob, inner, uguess, λfix, args...; kwargs...)
 end
 
 # Build the reusable Jacobian cache for the `:tangent` predictor's augmented Jacobian,
@@ -674,8 +714,10 @@ end
 
 function CommonSolve.solve(
         prob::SciMLBase.HomotopyProblem{uType, iip},
-        alg::ArcLengthContinuation, args...; kwargs...
+        alg::ArcLengthContinuation, args...;
+        u0 = nothing, p = nothing, kwargs...
     ) where {uType, iip}
+    prob = _remake_homotopy_overrides(prob, u0, p)
     λ0, λ1 = prob.λspan
     λ = float(λ0)
     λT = typeof(λ)
@@ -786,17 +828,15 @@ function CommonSolve.solve(
         Val(iip), prob.f, aug, aug_jac, aug_proto, aug_sparsity
     )
     xpred = copy(xcur)
-    corr_cache = if cap_active
-        init(
-            NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
-            prob.kwargs..., kwargs..., maxiters = budget
-        )
-    else
-        init(
-            NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
-            prob.kwargs..., kwargs...
-        )
-    end
+    post = get_postcondition(prob, kwargs)
+    corr_overrides = merge(
+        post === nothing ? (;) : (; postcondition = AugmentedPostcondition{iip}(post, n, Tx)),
+        cap_active ? (; maxiters = budget) : (;),
+    )
+    corr_cache = init(
+        NonlinearProblem{iip}(augf, xpred, prob.p), alg.inner, args...;
+        prob.kwargs..., kwargs..., corr_overrides...
+    )
     # Accepted-state buffers reused every step: `ubuf` receives the accepted u-block
     # (the failure returns hand it out), `uland` the interpolated warm start of the
     # λ-fixed landing solve.
@@ -924,7 +964,9 @@ function CommonSolve.solve(
     end
 
     # Ran out of attempts without bracketing λend: the path never reached the target.
-    return SciMLBase.build_solution(prob, alg, u, nothing; retcode = ReturnCode.MaxIters)
+    return SciMLBase.build_solution(
+        prob, alg, u, nothing; retcode = ReturnCode.MaxIters
+    )
 end
 
 struct ScalarHomotopy{F}

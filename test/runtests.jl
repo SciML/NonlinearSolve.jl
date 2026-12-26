@@ -63,6 +63,7 @@ else
             @time @safetestset "NLLS Hessian SciML/NonlinearSolve.jl#445" include("Core/forward_ad_tests__item2.jl")
             @time @safetestset "reinit! on ForwardDiff cache SciML/NonlinearSolve.jl#391" include("Core/forward_ad_tests__item3.jl")
             @time @safetestset "reinit! preserves parameters (LinearSolveParameters type stability)" include("Core/reinit_tests__item1.jl")
+            @time @safetestset "reinit! resets postcondition u_prev and p (#1506)" include("Core/postcondition_reinit_tests__item1.jl")
             @time @safetestset "step!-driven polyalgorithm cache survives reinit!" include("Core/polyalg_step_reinit_tests__item1.jl")
             @time @safetestset "Correct Best Solution: #565" include("Core/issue_tests__item1.jl")
             @time @safetestset "Polyalgorithm Fallback Path: CurveFit.jl#76" include("Core/issue_tests__item2.jl")
@@ -116,7 +117,8 @@ else
             @time @safetestset "HomotopyPolyAlgorithm stages, fallback, both-fail" include("Core/homotopy_polyalg_tests__item1.jl")
             @time @safetestset "HomotopyPolyAlgorithm warm sweep→fallback handoff" include("Core/homotopy_polyalg_tests__item2.jl")
             @time @safetestset "HomotopyProblem + standard nonlinear alg routes to continuation" include("Core/homotopy_polyalg_tests__item3.jl")
-            return @time @safetestset "FastShortcutHomotopyPolyalg + homotopy initialization_alg" include("Core/homotopy_polyalg_tests__item4.jl")
+            @time @safetestset "FastShortcutHomotopyPolyalg + homotopy initialization_alg" include("Core/homotopy_polyalg_tests__item4.jl")
+            return @time @safetestset "Homotopy postcondition limiters (#1511)" include("Core/homotopy_postcondition_tests__item1.jl")
         end,
         groups = Dict(
             "PolyAlgorithms" => function ()

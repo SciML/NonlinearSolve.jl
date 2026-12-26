@@ -1,6 +1,7 @@
+using CommonSolve
 using NonlinearSolve
-
 using SciMLBase
+using SymbolicIndexingInterface: parameter_values
 
 # --- construction + defaults ---
 alg = HomotopyPolyAlgorithm()
@@ -100,3 +101,67 @@ sol_32 = solve(prob_32, HomotopyPolyAlgorithm())
 @test SciMLBase.successful_retcode(sol_32)
 @test eltype(sol_32.u) === Float32
 @test sol_32.u[1] ≈ 2.0f0 atol = 1.0e-3
+
+# --- solve-time parameter override preserves stage solution, observed values, and diagnostics ---
+struct DummyExternalStage <: SciMLBase.AbstractNonlinearAlgorithm end
+function CommonSolve.solve(
+        prob::SciMLBase.HomotopyProblem, alg::DummyExternalStage, args...; kwargs...
+    )
+    u = [prob.p[1] + prob.λspan[2]]
+    return SciMLBase.build_solution(
+        prob, alg, u, [0.0];
+        retcode = ReturnCode.Success, original = :history, trace = [[4.0]]
+    )
+end
+
+let
+    f_obs(u, p, λ) = [u[1] - p[1] - λ]
+    obs_fn(sym, u, p) = u[1] * p[1]
+    hp_obs = HomotopyProblem(
+        NonlinearFunction{false}(f_obs; observed = obs_fn), [1.0], [1.0]
+    )
+    for s in (
+            solve(hp_obs; p = [3.0]),
+            solve(hp_obs, nothing; p = [3.0]),
+            solve(hp_obs, HomotopyPolyAlgorithm(); p = [3.0]),
+            solve(hp_obs, NewtonRaphson(); p = [3.0]),
+            solve(hp_obs, ArcLengthContinuation(; inner = NewtonRaphson()); p = [3.0]),
+        )
+        @test SciMLBase.successful_retcode(s)
+        @test s.u ≈ [4.0] atol = 1.0e-8
+        @test parameter_values(s) == [3.0]
+        @test SciMLBase.observed(s, :power) ≈ 12.0 atol = 1.0e-8
+        @test f_obs(s.u, parameter_values(s), 1.0) ≈ s.resid atol = 1.0e-10
+    end
+
+    # Without solve-time overrides, the unchanged problem identity is preserved.
+    for alg_id in (
+            HomotopyPolyAlgorithm(),
+            NewtonRaphson(),
+            ArcLengthContinuation(; inner = NewtonRaphson()),
+        )
+        @test solve(hp_obs, alg_id).prob === hp_obs
+    end
+
+    # Failing single stage with store_original=Val(true) preserves its attached original
+    f_fail(u, p, λ) = [u[1]^2 + p[1] + λ]
+    hp_fail = HomotopyProblem(f_fail, [1.0], [1.0])
+    s_fail = solve(
+        hp_fail,
+        HomotopyPolyAlgorithm(
+            (HomotopySweep(; inner = NewtonRaphson(), store_original = Val(true)),)
+        );
+        p = [2.0], maxiters = 2,
+    )
+    @test !SciMLBase.successful_retcode(s_fail)
+    @test s_fail.original !== nothing
+    @test parameter_values(s_fail) == [2.0]
+
+    # External stage wrapped in HomotopyPolyAlgorithm keeps original and trace under override
+    s_ext = solve(hp_obs, HomotopyPolyAlgorithm((DummyExternalStage(),)); p = [3.0])
+    @test SciMLBase.successful_retcode(s_ext)
+    @test s_ext.original === :history
+    @test s_ext.trace == [[4.0]]
+    @test parameter_values(s_ext) == [3.0]
+    @test SciMLBase.observed(s_ext, :power) ≈ 12.0 atol = 1.0e-8
+end

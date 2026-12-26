@@ -150,6 +150,7 @@ Accessors for the state of a running solve. These are the only cache accessors a
 NonlinearSolveBase.get_u
 NonlinearSolveBase.get_fu
 NonlinearSolveBase.get_nsteps
+NonlinearSolveBase.get_homotopy_lambda
 ```
 
 ## Cache Drivers
