@@ -58,6 +58,17 @@ function _publish_dealiased!(x, y, scalar)
     return x
 end
 
+function _matches_mutable_shell(x::T, candidate::T, names, values) where {T}
+    for (name, value) in zip(names, values)
+        if !isdefined(x, name)
+            isdefined(candidate, name) && return false
+        elseif isconst(T, name)
+            isdefined(candidate, name) && getfield(candidate, name) === value || return false
+        end
+    end
+    return true
+end
+
 function _construct_mutable_shell(x::T, names, values) where {T}
     prefix = findfirst(name -> !isdefined(x, name), names)
     n = prefix === nothing ? length(names) : prefix - 1
@@ -70,13 +81,7 @@ function _construct_mutable_shell(x::T, names, values) where {T}
             applicable(build, args...) || continue
             candidate = build(args...)
             candidate isa T && candidate !== x || continue
-            valid = all(eachindex(names)) do i
-                name = names[i]
-                isdefined(x, name) || return !isdefined(candidate, name)
-                isconst(T, name) || return true
-                return isdefined(candidate, name) && getfield(candidate, name) === values[i]
-            end
-            valid && return candidate
+            _matches_mutable_shell(x, candidate, names, values) && return candidate
         end
     end
     return deepcopy(x)

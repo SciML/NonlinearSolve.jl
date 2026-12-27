@@ -180,21 +180,25 @@ end
     @test Array(original) == Float32[2]
 end
 
+function copy_refs(value)
+    scalar = Ref(value)
+    indexed = Ref([value .+ 9, value], 2)
+    a, b = NonlinearSolveBase.dealias_traced!((scalar, indexed))
+    a_value, b_value = a[], b[]
+    a_value .+= 1
+    b_value .+= 2
+    same_types = typeof(a) === typeof(scalar) && typeof(b) === typeof(indexed)
+    return same_types, sum(a_value), sum(b_value), sum(scalar[]), sum(indexed[])
+end
+
 @testset "Dealiasing scalar and indexed references" begin
-    function copy_refs(value)
-        scalar = Ref(value)
-        indexed = Ref([value .+ 9, value], 2)
-        a, b = NonlinearSolveBase.dealias_traced!((scalar, indexed))
-        a[] .+= 1
-        b[] .+= 2
-        return a[], b[], scalar[], indexed[], value
-    end
-    a, b, scalar, indexed, value = Reactant.@jit copy_refs(
-        Reactant.to_rarray(Float32[2])
-    )
-    @test Array(a) == Float32[3]
-    @test Array(b) == Float32[4]
-    @test Array(scalar) == Array(indexed) == Array(value) == Float32[2]
+    value = Reactant.to_rarray(Float32[2])
+    same_types, a, b, scalar, indexed = Reactant.@jit copy_refs(value)
+    @test Bool(same_types)
+    @test Float32(a) == 3.0f0
+    @test Float32(b) == 4.0f0
+    @test Float32(scalar) == Float32(indexed) == 2.0f0
+    @test Array(value) == Float32[2]
 end
 
 f(u, p) = u .* u .- p
