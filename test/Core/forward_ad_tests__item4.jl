@@ -3493,3 +3493,113 @@ end
     end
     @test g_empty == Float64[]
 end
+
+@testset "Symbolic u0 overrides and primal partial symbolic p overrides with Duals" begin
+    sc = SymbolicIndexingInterface.SymbolCache([:x], [:a, :b])
+    fn = NonlinearFunction{true}((du, u, p) -> (du[1] = u[1]^2 - p[1] - p[2]; nothing); sys = sc)
+    prob = NonlinearProblem(fn, [1.0], [1.0, 1.0])
+    expected_1a = 1 / (2 * sqrt(3.0))
+    expected_1b = 1 / (2 * sqrt(5.0))
+
+    # Symbolic u0 override with Dual p (solve & init)
+    @test ForwardDiff.derivative(
+        a -> only(solve(prob, NewtonRaphson(); u0 = [:x => 1.5], p = [a, 1.0]).u), 2.0
+    ) ≈ expected_1a atol = 1.0e-10
+    @test ForwardDiff.derivative(
+        a -> only(solve(prob, Broyden(); u0 = Dict(:x => 1.5), p = Dict(:a => a)).u), 2.0
+    ) ≈ expected_1a atol = 1.0e-10
+    @test ForwardDiff.derivative(
+        a -> only(solve!(init(prob, Broyden(); u0 = [:x => 1.5], p = [a, 1.0])).u), 2.0
+    ) ≈ expected_1a atol = 1.0e-10
+
+    # NLLS with symbolic u0 override and Dual p
+    prob_nlls = NonlinearLeastSquaresProblem(fn, [1.0], [1.0, 1.0])
+    @test ForwardDiff.derivative(
+        a -> only(solve(prob_nlls, GaussNewton(); u0 = [:x => 1.5], p = [a, 1.0]).u), 2.0
+    ) ≈ expected_1a atol = 1.0e-10
+
+    # Symbolic u0 override with active Dual lower bound
+    g_lb = ForwardDiff.derivative(2.0) do a
+        prob_lb = NonlinearProblem(
+            NonlinearFunction{false}((u, p) -> [u[1] - 1.0]; sys = sc),
+            [1.0], [1.0, 1.0]; lb = [a],
+        )
+        only(solve(prob_lb, TrustRegion(); u0 = [:x => 2.5]).u)
+    end
+    @test g_lb ≈ 1.0 atol = 1.0e-10
+
+    # Primal partial symbolic p override on Dual prob.p
+    for (alg, p_ov) in (
+            (NewtonRaphson(), Dict(:b => 3.0)),
+            (Broyden(), Dict(:b => 3.0)),
+            (Broyden(), [:b => 3.0]),
+            (SimpleBroyden(), Dict(:b => 3.0)),
+            (SimpleKlement(), Dict(:b => 3.0)),
+            (SimpleDFSane(), Dict(:b => 3.0)),
+        )
+        g_s = ForwardDiff.derivative(2.0) do a
+            prob_d = NonlinearProblem(fn, [1.0], [a, 1.0])
+            only(solve(prob_d, alg; p = p_ov).u)
+        end
+        @test (alg isa SimpleDFSane ? abs(g_s) : g_s) ≈ expected_1b atol = 1.0e-10
+    end
+    g_i = ForwardDiff.derivative(2.0) do a
+        prob_d = NonlinearProblem(fn, [1.0], [a, 1.0])
+        only(solve!(init(prob_d, Broyden(); p = Dict(:b => 3.0))).u)
+    end
+    @test g_i ≈ expected_1b atol = 1.0e-10
+
+    # Primal symbolic override replacing the only Dual parameter drops Dual cleanly
+    g_replaced = ForwardDiff.derivative(2.0) do a
+        prob_d = NonlinearProblem(fn, [1.0], [a, 1.0])
+        only(solve(prob_d, NewtonRaphson(); p = Dict(:a => 3.0)).u)
+    end
+    @test g_replaced ≈ 0.0 atol = 1.0e-10
+end
+
+@testset "Nested Dual failing OverrideInitData preserves InitialFailure" begin
+    Tag1 = typeof(ForwardDiff.Tag(:nested_init_1, Float64))
+    Tag2 = typeof(ForwardDiff.Tag(:nested_init_2, Float64))
+    d1 = ForwardDiff.Dual{Tag1}(2.0, 1.0)
+    d2 = ForwardDiff.Dual{Tag2}(d1, ForwardDiff.Dual{Tag1}(1.0, 0.0))
+    expected_u = ForwardDiff.Dual{Tag2}(
+        ForwardDiff.Dual{Tag1}(1.0, 0.0), ForwardDiff.Dual{Tag1}(0.0, 0.0)
+    )
+
+    initprob = NonlinearProblem{false}((v, p) -> [v[1]^2 + 1.0], [1.0], (; a = d2))
+    data = SciMLBase.OverrideInitData(
+        initprob, (iprob, vp) -> remake(iprob; p = (; a = vp.p.a)), nothing,
+        (vp, isol) -> (; a = vp.p.a),
+    )
+
+    fn_oop = NonlinearFunction{false}((u, p) -> [u[1]^2 - p.a]; initialization_data = data)
+    prob_oop = NonlinearProblem(fn_oop, [1.0], (; a = d2))
+    for alg in (NewtonRaphson(), Broyden(), DFSane(), nothing)
+        sol_solve = solve(prob_oop, alg)
+        @test sol_solve.retcode == SciMLBase.ReturnCode.InitialFailure
+        @test sol_solve.u == [expected_u]
+        sol_init = solve!(init(prob_oop, alg))
+        @test sol_init.retcode == SciMLBase.ReturnCode.InitialFailure
+        @test sol_init.u == [expected_u]
+    end
+    # SimpleNonlinearSolve defaults initializealg to NoInit(), so pass DefaultInit explicitly.
+    sol_snr = solve(
+        prob_oop, SimpleNewtonRaphson();
+        initializealg = NonlinearSolveBase.NonlinearSolveDefaultInit(),
+    )
+    @test sol_snr.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test sol_snr.u == [expected_u]
+
+    fn_iip = NonlinearFunction{true}(
+        (du, u, p) -> (du[1] = u[1]^2 - p.a; nothing); initialization_data = data
+    )
+    prob_iip = NonlinearProblem(fn_iip, [1.0], (; a = d2))
+    for alg in (NewtonRaphson(), Broyden())
+        sol_solve = solve(prob_iip, alg)
+        @test sol_solve.retcode == SciMLBase.ReturnCode.InitialFailure
+        @test sol_solve.u == [expected_u]
+        sol_init = solve!(init(prob_iip, alg))
+        @test sol_init.retcode == SciMLBase.ReturnCode.InitialFailure
+        @test sol_init.u == [expected_u]
+    end
+end

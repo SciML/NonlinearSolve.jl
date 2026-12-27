@@ -2582,10 +2582,31 @@ function _refresh_dual(d, ad_prob)
     return d_out isa Dual ? d_out : d
 end
 
+@inline function _is_symbolic_p_override(p, prob_p)
+    return (p isa AbstractDict || p isa AbstractArray{<:Pair} || p isa Tuple{Vararg{Pair}}) &&
+        !(prob_p isa AbstractDict)
+end
+
+@inline function _candidate_dual(prob, p)
+    d = _dual_zero(p)
+    d isa Dual && return d
+    if p !== prob.p && _is_symbolic_p_override(p, prob.p)
+        d = _dual_zero(prob.p)
+        d isa Dual && return d
+    end
+    return _dual_zero_bounds(prob)
+end
+
 function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     u0 !== nothing && d isa Dual || return nothing
-    ForwardDiff.can_dual(eltype(u0)) || return nothing
-    u0 === prob.u0 && p === prob.p || (prob = _replace_u0_p(prob, u0, p))
+    if u0 === prob.u0
+        ForwardDiff.can_dual(eltype(u0)) || return nothing
+    end
+    if u0 !== prob.u0 || p !== prob.p
+        prob = _replace_u0_p(prob, u0, p)
+        ForwardDiff.can_dual(eltype(prob.u0)) || return nothing
+        (_dual_zero(prob.p) isa Dual || _dual_zero_bounds(prob) isa Dual) || return nothing
+    end
     _has_duals(_unwrap_f(prob).f.f) && return nothing
     precond = get(
         kwargs, :precondition,
@@ -2631,8 +2652,7 @@ function InternalAPI.forwarddiff_solve(
         initializealg = get(prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()),
         kwargs...
     ) where {F}
-    d = _dual_zero(p)
-    d isa Dual || (d = _dual_zero_bounds(prob))
+    d = _candidate_dual(prob, p)
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     probs isa _FallbackInitialized &&
@@ -2645,17 +2665,24 @@ function InternalAPI.forwarddiff_solve(
     if newprob === nothing
         failed_primal = _primal_problem(ad_prob)
         eval_prob = failed_primal === nothing ? ad_prob : failed_primal
+        while _has_duals(eval_prob.p) || _has_duals(eval_prob.u0)
+            next_prob = _primal_problem(eval_prob)
+            next_prob === nothing && break
+            eval_prob = next_prob
+        end
         resid = if SciMLBase.isinplace(eval_prob)
             proto = eval_prob.f.resid_prototype === nothing ? eval_prob.u0 :
                 eval_prob.f.resid_prototype
-            fu = Utils.safe_similar(proto, promote_type(eltype(proto), eltype(eval_prob.u0)))
+            d_ep = _dual_zero(eval_prob.p)
+            T_fu = promote_type(eltype(proto), eltype(eval_prob.u0))
+            d_ep isa Dual && (T_fu = promote_type(T_fu, typeof(d_ep)))
+            fu = Utils.safe_similar(proto, T_fu)
             eval_prob.f(fu, eval_prob.u0, eval_prob.p)
             fu
         else
             eval_prob.f(eval_prob.u0, eval_prob.p)
         end
-        u_out = failed_primal === nothing || _has_duals(ad_prob.u0) ? ad_prob.u0 :
-            _dual_or_nothing(ad_prob.u0, _zero_partials(ad_prob.u0, d), d)
+        u_out = failed_primal === nothing ? ad_prob.u0 : _lift_u0_to_dual(ad_prob.u0, d)
         return SciMLBase.build_solution(
             ad_prob, alg_in, u_out, resid;
             retcode = SciMLBase.ReturnCode.InitialFailure
@@ -3013,13 +3040,21 @@ end
 # `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`. Duals only in
 # `u0` keep the native cache, whose iterates `step!` exposes. Non-quasi-Newton solvers with
 # ordered tuple or `NamedTuple` parameter tags also retain native Dual stepping.
+function _set_initial_failure!(cache)
+    c = cache
+    while c isa NonlinearSolveForwardDiffCache
+        c = c.cache
+    end
+    isdefined(c, :retcode) && (c.retcode = SciMLBase.ReturnCode.InitialFailure)
+    return cache
+end
+
 function InternalAPI.forwarddiff_init(
         prob::InterceptedProblem, args...; primal::F = init, u0 = prob.u0, p = prob.p,
         initializealg = get(prob.kwargs, :initializealg, NonlinearSolveBase.NonlinearSolveDefaultInit()),
         kwargs...
     ) where {F}
-    d = _dual_zero(p)
-    d isa Dual || (d = _dual_zero_bounds(prob))
+    d = _candidate_dual(prob, p)
     probs = _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     probs === nothing && return nothing
     probs isa _FallbackInitialized &&
@@ -3038,14 +3073,13 @@ function InternalAPI.forwarddiff_init(
             cache = _call_primal_tols(
                 primal, ad_prob, args...; initializealg = SciMLBase.NoInit(), kwargs...
             )
-            isdefined(cache, :retcode) && (cache.retcode = SciMLBase.ReturnCode.InitialFailure)
-            return cache
+            return _set_initial_failure!(cache)
         end
         cache = _run_primal(
             primal, init, failed_primal, args...;
             initializealg = SciMLBase.NoInit(), kwargs...
         )
-        isdefined(cache, :retcode) && (cache.retcode = SciMLBase.ReturnCode.InitialFailure)
+        _set_initial_failure!(cache)
         alg = alg_in === nothing ? cache.alg : alg_in
         return NonlinearSolveForwardDiffCache(
             cache, ad_prob, alg, ad_prob.p, failed_primal.p, nothing, d,
