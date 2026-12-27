@@ -673,3 +673,28 @@ end
         @test ForwardDiff.partials(sol_nt.u, 1) ≈ expected atol = 1.0e-10
     end
 end
+
+
+@testset "Mutually unorderable Dual tags in tspan endpoints" begin
+    t1 = Dual{:ta}(0.0, Partials((1.0,)))
+    t2 = Dual{:tb}(2.0, Partials((1.0,)))
+    expected = 1 / (2 * sqrt(2.0))
+
+    for alg in (Brent(), Bisection(), NewtonBisection())
+        sol_a = solve(
+            IntervalNonlinearProblem((u, p) -> u^2 - p, (t1, t2), Dual{:tp}(2.0, Partials((1.0,)))),
+            alg,
+        )
+        @test SciMLBase.successful_retcode(sol_a)
+        @test sol_a.u isa Dual{:tp, Float64, 1}
+        @test ForwardDiff.value(sol_a.u) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.partials(sol_a.u, 1) ≈ expected atol = 1.0e-10
+    end
+
+    for alg in (Brent(), Bisection())
+        sol_b = solve(IntervalNonlinearProblem((u, p) -> u^2 - p, (t1, t2), 2.0), alg)
+        @test SciMLBase.successful_retcode(sol_b)
+        @test !(sol_b.u isa Dual)
+        @test sol_b.u ≈ sqrt(2.0) atol = 1.0e-10
+    end
+end

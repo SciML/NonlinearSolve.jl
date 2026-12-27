@@ -3689,3 +3689,207 @@ struct _CustomNonstandardTag end
         @test ForwardDiff.partials(ForwardDiff.partials(u1, 1), 1) ≈ expected_d2 atol = 1.0e-10
     end
 end
+
+
+mutable struct _CyclicSciMLParam{T}
+    vals::Vector{T}
+    self::Any
+end
+SciMLStructures.isscimlstructure(::_CyclicSciMLParam) = true
+SciMLStructures.ismutablescimlstructure(::_CyclicSciMLParam) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_CyclicSciMLParam) =
+    (p.vals, x -> _CyclicSciMLParam(x, p.self), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::_CyclicSciMLParam, x) =
+    _CyclicSciMLParam(x, p.self)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, p::_CyclicSciMLParam) =
+    (p.self, x -> _CyclicSciMLParam(p.vals, x), false)
+SciMLStructures.replace(::SciMLStructures.Constants, p::_CyclicSciMLParam, x) =
+    _CyclicSciMLParam(p.vals, x)
+
+@testset "Dual resid_prototype and jac_prototype stripping" begin
+    expected_d1 = 1 / (2 * sqrt(2.0))
+    expected_d2 = -1 / (4 * 2.0^(3 / 2))
+
+    # NonlinearProblem with Dual resid_prototype
+    d_rp = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a);
+            resid_prototype = zeros(typeof(a), 1),
+        )
+        solve(NonlinearProblem(fn, [one(a)], (a = a,)), NewtonRaphson()).u[1]
+    end
+    @test d_rp ≈ expected_d1 atol = 1.0e-10
+
+    # init + solve! with Broyden and Dual resid_prototype
+    d_broyden = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a);
+            resid_prototype = zeros(typeof(a), 1),
+        )
+        c = init(NonlinearProblem(fn, [one(a)], (a = a,)), Broyden())
+        solve!(c).u[1]
+    end
+    @test d_broyden ≈ expected_d1 atol = 1.0e-10
+
+    # NonlinearProblem with dense Dual jac_prototype
+    d_jp_dense = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a);
+            jac_prototype = zeros(typeof(a), 1, 1),
+        )
+        solve(NonlinearProblem(fn, [one(a)], (a = a,)), NewtonRaphson()).u[1]
+    end
+    @test d_jp_dense ≈ expected_d1 atol = 1.0e-10
+
+    # NonlinearProblem with sparse Dual jac_prototype
+    d_jp_sparse = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a; du[2] = u[2]^2 - p.a);
+            jac_prototype = sparse(Matrix{typeof(a)}(I, 2, 2)),
+        )
+        solve(NonlinearProblem(fn, [one(a), one(a)], (a = a,)), NewtonRaphson()).u[1]
+    end
+    @test d_jp_sparse ≈ expected_d1 atol = 1.0e-10
+
+    # NonlinearLeastSquaresProblem with Dual resid_prototype
+    d_nlls = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a; du[2] = u[1] - sqrt(p.a));
+            resid_prototype = zeros(typeof(a), 2),
+        )
+        solve(NonlinearLeastSquaresProblem(fn, [one(a)], (a = a,)), GaussNewton()).u[1]
+    end
+    @test d_nlls ≈ expected_d1 atol = 1.0e-10
+
+    # NonlinearProblem with explicit Dual sparsity matrix
+    d_sp = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a; du[2] = u[2]^2 - p.a);
+            sparsity = sparse(Matrix{typeof(a)}(I, 2, 2)),
+        )
+        solve(NonlinearProblem(fn, [one(a), one(a)], (a = a,)), NewtonRaphson()).u[1]
+    end
+    @test d_sp ≈ expected_d1 atol = 1.0e-10
+
+    # ImmutableNonlinearProblem with Dual resid_prototype
+    d_imm = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a);
+            resid_prototype = zeros(typeof(a), 1),
+        )
+        solve(SciMLBase.ImmutableNonlinearProblem(fn, [one(a)], (a = a,)), NewtonRaphson()).u[1]
+    end
+    @test d_imm ≈ expected_d1 atol = 1.0e-10
+
+    # Nested ForwardDiff.derivative with Dual resid_prototype
+    d2_rp = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(a) do b
+            fn = NonlinearFunction(
+                (du, u, p) -> (du[1] = u[1]^2 - p.b);
+                resid_prototype = zeros(typeof(b), 1),
+            )
+            solve(NonlinearProblem(fn, [one(b)], (b = b,)), NewtonRaphson()).u[1]
+        end
+    end
+    @test d2_rp ≈ expected_d2 atol = 1.0e-10
+end
+
+@testset "Nullspace u0-only partials with postcondition and non-standard inner tags" begin
+    for T_inner in (:inner, Val{:inner})
+        inner = ForwardDiff.Dual{T_inner}(2.0, 1.0)
+        res = ForwardDiff.derivative(1.0) do x
+            T_out = typeof(x).parameters[1]
+            u_nested = ForwardDiff.Dual{T_out}(inner, ForwardDiff.partials(x))
+            initprob = NonlinearProblem((u, p) -> u .- 1.0, [1.0], 0.0)
+            data = SciMLBase.OverrideInitData(
+                initprob, nothing,
+                isol -> [u_nested],
+                (prob, isol) -> (a = inner,),
+            )
+            fn = NonlinearFunction((u, p) -> [0.0 * u[1]]; initialization_data = data)
+            prob = NonlinearProblem(fn, [1.0], (a = x,))
+            post(u, u_prev, p, cache) = [u[1] * p.a]
+            solve(prob, NewtonRaphson(); postcondition = post).u[1]
+        end
+        @test res isa ForwardDiff.Dual{T_inner, Float64, 1}
+        @test ForwardDiff.value(res) ≈ 2.0 atol = 1.0e-10
+        @test ForwardDiff.partials(res, 1) ≈ 1.0 atol = 1.0e-10
+
+        # Outer-tag-only u0 with non-standard inner tag carried in values_p
+        res_vp = ForwardDiff.derivative(1.0) do x
+            initprob = NonlinearProblem((u, p) -> u .- 1.0, [1.0], 0.0)
+            data = SciMLBase.OverrideInitData(
+                initprob, nothing,
+                isol -> [x],
+                (prob, isol) -> (a = inner,),
+            )
+            fn = NonlinearFunction((u, p) -> [0.0 * u[1]]; initialization_data = data)
+            prob = NonlinearProblem(fn, [1.0], (a = x,))
+            post(u, u_prev, p, cache) = [u[1] * p.a]
+            solve(prob, NewtonRaphson(); postcondition = post).u[1]
+        end
+        @test res_vp isa ForwardDiff.Dual{T_inner, Float64, 1}
+        @test ForwardDiff.value(res_vp) ≈ 2.0 atol = 1.0e-10
+        @test ForwardDiff.partials(res_vp, 1) ≈ 1.0 atol = 1.0e-10
+    end
+end
+
+@testset "Cyclic mutable parametric SciMLStructures reinit" begin
+    d = ForwardDiff.Dual{:t}(2.0, 1.0)
+    p_dual = _CyclicSciMLParam([d], nothing)
+    p_dual.self = p_dual
+    p_primal = _CyclicSciMLParam([3.0], nothing)
+    p_primal.self = p_primal
+
+    prob = NonlinearProblem((u, p) -> [u[1]^2 - p.vals[1]], [1.0], p_dual)
+    c = init(prob, Broyden())
+    sol1 = solve!(c)
+    @test SciMLBase.successful_retcode(sol1)
+    SciMLBase.reinit!(c, [1.0]; p = p_primal)
+    sol2 = solve!(c)
+    @test SciMLBase.successful_retcode(sol2)
+    @test sol2.u[1] isa ForwardDiff.Dual{:t, Float64, 1}
+    @test ForwardDiff.value(sol2.u[1]) ≈ sqrt(3.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol2.u[1], 1) ≈ 0.0 atol = 1.0e-10
+    @test c.p.self === c.p
+end
+
+@testset "Unassigned leading array slots during reinit" begin
+    d = ForwardDiff.Dual{:t}(2.0, 1.0)
+    v_undef = Vector{Vector{typeof(d)}}(undef, 2)
+    v_undef[2] = [d]
+    # Wrap in a Dict to bypass SciMLBase's `should_warn_paramtype` traversal of `#undef` slots.
+    prob = NonlinearProblem((u, p) -> [u[1]^2 - p[:v][2][1]], [1.0], Dict(:v => v_undef))
+    c = init(prob, Broyden())
+    sol1 = solve!(c)
+    @test SciMLBase.successful_retcode(sol1)
+
+    v_primal = Vector{Vector{Float64}}(undef, 2)
+    v_primal[2] = [3.0]
+    SciMLBase.reinit!(c, [1.0]; p = Dict(:v => v_primal))
+    sol2 = solve!(c)
+    @test SciMLBase.successful_retcode(sol2)
+    @test sol2.u[1] isa ForwardDiff.Dual{:t, Float64, 1}
+    @test ForwardDiff.value(sol2.u[1]) ≈ sqrt(3.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol2.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    # All-undef template array fallback
+    v_all_undef = Vector{Vector{typeof(d)}}(undef, 2)
+    prob_u = NonlinearProblem((u, p) -> [u[1]^2 - 2.0], [1.0], Dict(:v => v_all_undef))
+    c_u = init(prob_u, Broyden())
+    SciMLBase.reinit!(c_u, [1.0]; p = Dict(:v => v_primal))
+    sol_u = solve!(c_u)
+    @test SciMLBase.successful_retcode(sol_u)
+    @test sol_u.u[1] isa ForwardDiff.Dual{:t, Float64, 1}
+    @test ForwardDiff.value(sol_u.u[1]) ≈ sqrt(2.0) atol = 1.0e-10
+end
+
+@testset "init with explicit custom AutoForwardDiff tag on structured parameters" begin
+    expected_d1 = 1 / (2 * sqrt(2.0))
+    r = ForwardDiff.derivative(2.0) do a
+        prob = NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.0], (a = a,))
+        c = init(prob, NewtonRaphson(; autodiff = AutoForwardDiff(; tag = :mycustomtag)))
+        solve!(c).u[1]
+    end
+    @test r ≈ expected_d1 atol = 1.0e-10
+end

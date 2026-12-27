@@ -1514,6 +1514,13 @@ function _set_p(prob::ImmutableNonlinearProblem, p)
     )
 end
 
+_set_f(prob, f) = @set prob.f = f
+function _set_f(prob::ImmutableNonlinearProblem, f)
+    return ImmutableNonlinearProblem{SciMLBase.isinplace(prob)}(
+        f, prob.u0, prob.p, prob.problem_type; prob.kwargs...
+    )
+end
+
 function _replace_u0_p(prob, u0, p)
     if p isa AbstractDict && prob.p isa AbstractDict
         newprob = u0 === prob.u0 ? prob : remake(prob; u0)
@@ -1575,14 +1582,28 @@ function _merge_outer_dual(d_cur, d_other)
     d_other isa Dual || return d_cur
     d_cur isa Dual || return d_other
     _same_tag(d_cur, d_other) && return d_cur
+    _has_dual_tag(_dual_tag(d_cur), typeof(ForwardDiff.value(d_other))) && return d_other
+    _has_dual_tag(_dual_tag(d_other), typeof(ForwardDiff.value(d_cur))) && return d_cur
     d_comb = _combine_dual(d_cur, d_other)
     return d_comb isa Dual ? d_comb : d_cur
 end
 
-function _problem_outer_dual(prob)
-    d = _dual_zero(prob.p)
-    d = _merge_outer_dual(d, _dual_zero(prob.u0))
-    hasfield(typeof(prob), :lb) && (d = _merge_outer_dual(d, _dual_zero_bounds(prob)))
+function _matching_outer_dual(d_hint, d_p, d_u, d_b = false)
+    d_hint isa Dual || return false
+    d_p isa Dual && _same_tag(d_hint, d_p) && return d_p
+    d_u isa Dual && _same_tag(d_hint, d_u) && return d_u
+    d_b isa Dual && _same_tag(d_hint, d_b) && return d_b
+    return false
+end
+
+function _problem_outer_dual(prob, d_hint = nothing)
+    d_p = _dual_zero(prob.p)
+    d_u = _dual_zero(prob.u0)
+    d_b = hasfield(typeof(prob), :lb) ? _dual_zero_bounds(prob) : false
+    d = _matching_outer_dual(d_hint, d_p, d_u, d_b)
+    d = _merge_outer_dual(d, d_p)
+    d = _merge_outer_dual(d, d_u)
+    d = _merge_outer_dual(d, d_b)
     return d
 end
 
@@ -1591,7 +1612,7 @@ end
     return dx isa Dual && _same_tag(d, dx)
 end
 
-function _primal_problem(prob)
+function _primal_problem(prob, d_hint = nothing)
     d_p = _dual_zero(prob.p)
     d_u = _dual_zero(prob.u0)
     (d_p isa _UnorderableDual || d_u isa _UnorderableDual) && return nothing
@@ -1599,12 +1620,12 @@ function _primal_problem(prob)
     d_lb = has_bounds ? _dual_zero(prob.lb) : false
     d_ub = has_bounds ? _dual_zero(prob.ub) : false
     (d_lb isa _UnorderableDual || d_ub isa _UnorderableDual) && return nothing
-    d_outer = _merge_outer_dual(d_p, d_u)
-    if has_bounds
-        d_b = _combine_dual(d_lb, d_ub)
-        d_b isa _UnorderableDual && return nothing
-        d_outer = _merge_outer_dual(d_outer, d_b)
-    end
+    d_b = has_bounds ? _combine_dual(d_lb, d_ub) : false
+    d_b isa _UnorderableDual && return nothing
+    d_outer = _matching_outer_dual(d_hint, d_p, d_u, d_b)
+    d_outer = _merge_outer_dual(d_outer, d_p)
+    d_outer = _merge_outer_dual(d_outer, d_u)
+    has_bounds && (d_outer = _merge_outer_dual(d_outer, d_b))
     if d_p isa Dual && (!(d_outer isa Dual) || _same_tag(d_outer, d_p))
         p = _strip_duals(prob.p)
         _is_stripped(prob.p, p) || return nothing
@@ -1636,6 +1657,40 @@ function _primal_problem(prob)
             newprob.ub
         end
         newprob = _with_bounds(newprob, lb, ub)
+    end
+    if hasfield(typeof(newprob.f), :resid_prototype) && newprob.f.resid_prototype !== nothing
+        d_rp = _dual_zero(newprob.f.resid_prototype)
+        d_rp isa _UnorderableDual && return nothing
+        if d_rp isa Dual && (!(d_outer isa Dual) || _same_tag(d_outer, d_rp))
+            rp = _strip_duals(newprob.f.resid_prototype)
+            _is_stripped(newprob.f.resid_prototype, rp) || return nothing
+            f_rp = newprob.f
+            newprob = _set_f(newprob, @set f_rp.resid_prototype = rp)
+        end
+    end
+    if hasfield(typeof(newprob.f), :jac_prototype) && newprob.f.jac_prototype !== nothing
+        old_jp = newprob.f.jac_prototype
+        d_jp = _dual_zero(old_jp)
+        d_jp isa _UnorderableDual && return nothing
+        if d_jp isa Dual && (!(d_outer isa Dual) || _same_tag(d_outer, d_jp))
+            jp = _strip_duals(old_jp)
+            _is_stripped(old_jp, jp) || return nothing
+            f_jp = newprob.f
+            same_sp = hasfield(typeof(f_jp), :sparsity) && f_jp.sparsity === old_jp
+            f_jp = @set f_jp.jac_prototype = jp
+            same_sp && (f_jp = @set f_jp.sparsity = jp)
+            newprob = _set_f(newprob, f_jp)
+        end
+    end
+    if hasfield(typeof(newprob.f), :sparsity) && newprob.f.sparsity isa AbstractMatrix
+        d_sp = _dual_zero(newprob.f.sparsity)
+        d_sp isa _UnorderableDual && return nothing
+        if d_sp isa Dual && (!(d_outer isa Dual) || _same_tag(d_outer, d_sp))
+            sp = _strip_duals(newprob.f.sparsity)
+            _is_stripped(newprob.f.sparsity, sp) || return nothing
+            f_sp = newprob.f
+            newprob = _set_f(newprob, @set f_sp.sparsity = sp)
+        end
     end
     return newprob
 end
@@ -2059,26 +2114,38 @@ function _u0_only_partials(
         d_work = san(d)
         u0_work = GC.@preserve u0_val _map_duals(san, u0_val)
         post_cache_work = _sanitize_post_cache(san, post_cache)
+        V_work = typeof(ForwardDiff.value(d_work))
+        V_tag = eltype(u_work) <: Dual ?
+            (V_work <: Dual ? promote_type(V_work, eltype(u_work)) : eltype(u_work)) : V_work
+        if d_vp isa Dual
+            d_vp_work = san(d_vp)
+            V_tag = V_tag <: Dual ? promote_type(V_tag, typeof(d_vp_work)) : typeof(d_vp_work)
+        end
+        T_retag = _safe_retag_type(postcondition, V_tag)
+        dual_post = Dual{T_retag}(
+            zero(V_tag),
+            _make_partials(V_tag, ntuple(_ -> zero(V_tag), Val(N))),
+        )
         if u isa Number
             u_p = iszero(Jᵤ) ?
                 ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, u0_work, j), Val(N))) :
                 zero(ForwardDiff.Partials(ntuple(_ -> zero(u_work), Val(N))))
             u_post = _apply_postcondition_dual(
-                postcondition, ad_prob, alg, u_work, u_p, d_work, values_p_work, post_cache_work
+                postcondition, ad_prob, alg, u_work, u_p, dual_post, values_p_work, post_cache_work
             )
             ps_work = u_post !== nothing ?
-                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, u_post, j), Val(N))) : u_p
+                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, u_post, j), Val(N))) : u_p
             return _restore_partials(rest, ps_work)
         end
         z0 = zeros(eltype(u_work), length(u_work), N)
         z = _apply_u0_kernel_partials(Jᵤ, z0, d_work, u0_work)
         u_partials = _partials_from_matrix(z, Val(N))
         u_post = _apply_postcondition_dual(
-            postcondition, ad_prob, alg, u_work, u_partials, d_work, values_p_work, post_cache_work
+            postcondition, ad_prob, alg, u_work, u_partials, dual_post, values_p_work, post_cache_work
         )
         ps_work = u_post !== nothing ?
             map(
-                x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, x, j), Val(N))),
+                x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, x, j), Val(N))),
                 vec(u_post),
             ) : u_partials
         return _restore_partials(rest, ps_work)
@@ -2259,9 +2326,112 @@ end
 
 _permuted_dims_perm(::PermutedDimsArray{T, N, perm}) where {T, N, perm} = perm
 
-function _lift_subarray(template::SubArray, p::AbstractArray, memo)
+struct _LiftState
+    memo::Base.IdDict{Any, Any}
+    active::Base.IdSet{Any}
+end
+_LiftState() = _LiftState(Base.IdDict{Any, Any}(), Base.IdSet{Any}())
+
+function _alloc_cyclic_lift_placeholder(tbuf, pbuf, st::_LiftState, depth::Int = 0)
+    depth > 4 && return pbuf
+    if tbuf isa Dual && pbuf isa Real
+        return convert(typeof(tbuf), pbuf)
+    elseif tbuf isa Complex{<:Dual} && pbuf isa Number
+        return convert(typeof(tbuf), pbuf)
+    elseif tbuf isa AbstractArray && pbuf isa AbstractArray
+        if ismutable(pbuf) && ArrayInterface.can_setindex(pbuf)
+            E = eltype(tbuf)
+            out = similar(pbuf, E)
+            if E <: Number
+                for i in eachindex(pbuf)
+                    isassigned(pbuf, i) || continue
+                    out[i] = convert(E, pbuf[i])
+                end
+            end
+            return out
+        elseif eltype(tbuf) <: Number
+            return convert(typeof(tbuf), pbuf)
+        end
+    elseif tbuf isa AbstractDict && pbuf isa AbstractDict && ismutable(pbuf)
+        return empty(tbuf, keytype(tbuf), valtype(tbuf))
+    elseif tbuf isa Tuple && pbuf isa Tuple && length(tbuf) == length(pbuf)
+        return map((tv, pv) -> _alloc_cyclic_lift_placeholder(tv, pv, st, depth + 1), tbuf, pbuf)
+    elseif tbuf isa NamedTuple && pbuf isa NamedTuple && keys(tbuf) === keys(pbuf)
+        return NamedTuple{keys(tbuf)}(
+            map(
+                (tv, pv) -> _alloc_cyclic_lift_placeholder(tv, pv, st, depth + 1),
+                values(tbuf), values(pbuf),
+            )
+        )
+    end
+    return pbuf
+end
+
+function _alloc_cyclic_lift_sciml(template, p, st::_LiftState)
+    shell = p
+    for portion in FD_PORTIONS
+        hasmethod(SciMLStructures.canonicalize, Tuple{typeof(portion), typeof(template)}) ||
+            continue
+        hasmethod(SciMLStructures.canonicalize, Tuple{typeof(portion), typeof(shell)}) || continue
+        tbuf = SciMLStructures.canonicalize(portion, template)[1]
+        pbuf = SciMLStructures.canonicalize(portion, shell)[1]
+        (tbuf === nothing || pbuf === nothing) && continue
+        (tbuf === template && pbuf === shell) && continue
+        (pbuf === shell || pbuf === p) && continue
+        lbuf = _alloc_cyclic_lift_placeholder(tbuf, pbuf, st)
+        if hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(lbuf)})
+            cand = SciMLStructures.replace(portion, shell, lbuf)
+            if cand !== shell && ismutable(cand)
+                shell = cand
+                continue
+            end
+        end
+        if shell === p && lbuf !== pbuf &&
+                hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(pbuf)})
+            cand2 = SciMLStructures.replace(portion, shell, pbuf)
+            if cand2 !== shell && ismutable(cand2)
+                shell = cand2
+            end
+        end
+    end
+    return shell
+end
+
+function _finish_mutable_lift_sciml!(p, out, st::_LiftState)
+    if haskey(st.memo, p)
+        shell = st.memo[p]
+        if typeof(shell) === typeof(out) && ismutable(shell) && shell !== out
+            ok = true
+            for i in 1:fieldcount(typeof(out))
+                isdefined(out, i) || continue
+                v = getfield(out, i)
+                if isconst(typeof(shell), i)
+                    if !isdefined(shell, i)
+                        ok = false
+                        break
+                    end
+                    sf = getfield(shell, i)
+                    sf === v && continue
+                    if (isdefined(p, i) && sf === getfield(p, i)) || !_copy_const_field!(sf, v)
+                        ok = false
+                        break
+                    end
+                elseif !isdefined(shell, i) || getfield(shell, i) !== v
+                    setfield!(shell, i, v)
+                end
+            end
+            ok && return shell::typeof(out)
+        end
+        st.memo[p] = out
+        return out
+    end
+    st.memo[p] = out
+    return out
+end
+
+function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     if p isa SubArray && typeof(p.indices) === typeof(template.indices)
-        return view(_lift_to_dual_p(parent(template), parent(p), memo), p.indices...)
+        return view(_lift_to_dual_p(parent(template), parent(p), st), p.indices...)
     end
     t_inds = template.indices
     parent_dims = Int[]
@@ -2290,23 +2460,23 @@ function _lift_subarray(template::SubArray, p::AbstractArray, memo)
         end
     end
     arr = reshape(collect(p), parent_dims...)
-    lifted_parent = _lift_to_dual_p(parent(template), arr, memo)
+    lifted_parent = _lift_to_dual_p(parent(template), arr, st)
     return view(lifted_parent, new_inds...)
 end
 
-function _lift_permuted_dims(template::PermutedDimsArray, p::AbstractArray, memo)
+function _lift_permuted_dims(template::PermutedDimsArray, p::AbstractArray, st::_LiftState)
     perm = _permuted_dims_perm(template)
     if p isa PermutedDimsArray && _permuted_dims_perm(p) == perm
-        return PermutedDimsArray(_lift_to_dual_p(parent(template), parent(p), memo), perm)
+        return PermutedDimsArray(_lift_to_dual_p(parent(template), parent(p), st), perm)
     end
     iperm = ntuple(i -> findfirst(==(i), perm)::Int, Val(length(perm)))
     return PermutedDimsArray(
-        _lift_to_dual_p(parent(template), permutedims(p, iperm), memo), perm
+        _lift_to_dual_p(parent(template), permutedims(p, iperm), st), perm
     )
 end
 
-function _lift_dict_val(template, k, v, ::Type{V}, memo) where {V}
-    haskey(template, k) && return _lift_to_dual_p(template[k], v, memo)
+function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
+    haskey(template, k) && return _lift_to_dual_p(template[k], v, st)
     if v isa V && !(v isa Number && _dual_type(V) !== Nothing)
         return v
     end
@@ -2318,16 +2488,16 @@ function _lift_dict_val(template, k, v, ::Type{V}, memo) where {V}
                 (tv isa AbstractArray && v isa AbstractArray) ||
                 (tv isa NamedTuple && v isa NamedTuple && keys(tv) === keys(v)) ||
                 (tv isa Tuple && v isa Tuple && length(tv) == length(v))
-            return _lift_to_dual_p(tv, v, memo)
+            return _lift_to_dual_p(tv, v, st)
         end
     end
     return convert(V, v)
 end
 
-function _lift_to_dual_p(template::T, p, memo = Base.IdDict{Any, Any}()) where {T}
+function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T}
     p isa T && return p
-    if ismutable(p) && haskey(memo, p)
-        return memo[p]
+    if ismutable(p) && haskey(st.memo, p)
+        return st.memo[p]
     end
     if template isa Dual && p isa Real
         return convert(T, p)
@@ -2336,64 +2506,88 @@ function _lift_to_dual_p(template::T, p, memo = Base.IdDict{Any, Any}()) where {
     elseif template isa Base.ImmutableDict && p isa Base.ImmutableDict
         K = keytype(template)
         V = valtype(template)
-        entries = [(k, _lift_dict_val(template, k, v, V, memo)) for (k, v) in p]
+        entries = [(k, _lift_dict_val(template, k, v, V, st)) for (k, v) in p]
         return _build_immutable_dict(K, V, entries)
     elseif template isa AbstractDict && p isa AbstractDict
         K = keytype(template)
         V = valtype(template)
         out = empty(template, K, V)
-        ismutable(p) && (memo[p] = out)
+        ismutable(p) && (st.memo[p] = out)
         for (k, v) in p
-            out[k] = _lift_dict_val(template, k, v, V, memo)
+            out[k] = _lift_dict_val(template, k, v, V, st)
         end
         return out
     elseif template isa NamedTuple && p isa NamedTuple && keys(template) === keys(p)
         return NamedTuple{keys(template)}(
-            map((tv, pv) -> _lift_to_dual_p(tv, pv, memo), values(template), values(p))
+            map((tv, pv) -> _lift_to_dual_p(tv, pv, st), values(template), values(p))
         )
     elseif template isa Tuple && p isa Tuple && length(template) == length(p)
-        return map((tv, pv) -> _lift_to_dual_p(tv, pv, memo), template, p)
+        return map((tv, pv) -> _lift_to_dual_p(tv, pv, st), template, p)
     elseif template isa SubArray && p isa AbstractArray
-        return _lift_subarray(template, p, memo)
+        return _lift_subarray(template, p, st)
     elseif template isa PermutedDimsArray && p isa AbstractArray
-        return _lift_permuted_dims(template, p, memo)
+        return _lift_permuted_dims(template, p, st)
     elseif template isa AbstractArray
         if eltype(T) <: Number
             return convert(T, p)
         elseif p isa AbstractArray && !isempty(template)
             if ismutable(p) && ArrayInterface.can_setindex(p)
                 out = similar(p, eltype(T))
-                memo[p] = out
-                exemplar = first(template)
+                st.memo[p] = out
+                ex_idx = findfirst(i -> isassigned(template, i), eachindex(template))
+                if ex_idx === nothing
+                    for i in eachindex(p)
+                        isassigned(p, i) || continue
+                        out[i] = convert(eltype(T), p[i])
+                    end
+                    return out
+                end
+                exemplar = template[ex_idx]
                 for i in eachindex(p)
                     isassigned(p, i) || continue
                     ti = size(template) == size(p) && isassigned(template, i) ? template[i] :
                         exemplar
-                    out[i] = _lift_to_dual_p(ti, p[i], memo)
+                    out[i] = _lift_to_dual_p(ti, p[i], st)
                 end
                 return out
             end
             if size(template) == size(p)
-                return map((tv, pv) -> _lift_to_dual_p(tv, pv, memo), template, p)
+                return map((tv, pv) -> _lift_to_dual_p(tv, pv, st), template, p)
             end
-            exemplar = first(template)
-            return map(v -> _lift_to_dual_p(exemplar, v, memo), p)
+            ex_idx = findfirst(i -> isassigned(template, i), eachindex(template))
+            ex_idx === nothing && return convert(T, p)
+            exemplar = template[ex_idx]
+            return map(v -> _lift_to_dual_p(exemplar, v, st), p)
         end
         return convert(T, p)
     elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
-        return _lift_portions(template, p, FD_PORTIONS, memo)
+        if ismutable(p)
+            if p in st.active
+                shell = _alloc_cyclic_lift_sciml(template, p, st)
+                st.memo[p] = shell
+                return shell
+            end
+            push!(st.active, p)
+            out = try
+                _lift_portions(template, p, FD_PORTIONS, st)
+            finally
+                delete!(st.active, p)
+            end
+            return _finish_mutable_lift_sciml!(p, out, st)
+        end
+        return _lift_portions(template, p, FD_PORTIONS, st)
     end
     return convert(T, p)
 end
 
-_lift_portions(template, p, ::Tuple{}, memo) = p
-function _lift_portions(template, p, portions::Tuple, memo)
+_lift_portions(template, p, ::Tuple{}, st::_LiftState) = p
+function _lift_portions(template, p, portions::Tuple, st::_LiftState)
     return _lift_portions(
-        template, _lift_portion(template, p, first(portions), memo), Base.tail(portions), memo
+        template, _lift_portion(template, p, first(portions), st), Base.tail(portions), st
     )
 end
 
-function _lift_portion(template, p, portion::S, memo) where {S}
+function _lift_portion(template, p, portion::S, st::_LiftState) where {S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(template)}) || return p
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(p)}) || return p
     tbuf = SciMLStructures.canonicalize(portion, template)[1]
@@ -2402,7 +2596,7 @@ function _lift_portion(template, p, portion::S, memo) where {S}
     (tbuf === template && pbuf === p) && return p
     typeof(pbuf) === typeof(tbuf) && return p
     _has_duals(tbuf) || return p
-    lifted = _lift_to_dual_p(tbuf, pbuf, memo)
+    lifted = _lift_to_dual_p(tbuf, pbuf, st)
     if hasmethod(SciMLStructures.replace, Tuple{S, typeof(p), typeof(lifted)})
         return SciMLStructures.replace(portion, p, lifted)
     end
@@ -2580,7 +2774,7 @@ struct _FallbackInitialized{P}
 end
 
 function _refresh_dual(d, ad_prob)
-    d_out = _problem_outer_dual(ad_prob)
+    d_out = _problem_outer_dual(ad_prob, d)
     return d_out isa Dual ? d_out : d
 end
 
@@ -2632,7 +2826,7 @@ function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     if _has_duals(_unwrap_f(ad_prob).f.f)
         return did_init ? _FallbackInitialized(prob) : nothing
     end
-    newprob = _primal_problem(prob)
+    newprob = _primal_problem(prob, d)
     if newprob === nothing || !ForwardDiff.can_dual(eltype(newprob.u0))
         return did_init ? _FallbackInitialized(prob) : nothing
     end
@@ -2990,7 +3184,8 @@ function InternalAPI.forwarddiff_solve(
     d_f = _dual_zero(_unwrap_f(prob).f.f)
     input_d = _combine_dual(d_p, d_t)
     d = _combine_dual(input_d, d_f)
-    if d isa _UnorderableDual && d_t isa Dual && !(d_p isa _UnorderableDual)
+    if d isa _UnorderableDual && (d_t isa Dual || d_t isa _UnorderableDual) &&
+            !(d_p isa _UnorderableDual)
         st1, st2 = _strip_all_duals(t1), _strip_all_duals(t2)
         d_pf = _combine_dual(d_p, d_f)
         d_pf isa _UnorderableDual && return nothing
@@ -3010,7 +3205,7 @@ function InternalAPI.forwarddiff_solve(
             sol_pf = _interval_secant_solve(
                 primal, prob, d_pf, st1, st2, d_p, args...; kwargs...
             )
-            if !(sol_pf.u isa Dual)
+            if d_t isa Dual && !(sol_pf.u isa Dual)
                 partials = zero(ForwardDiff.partials(d_t))
                 return SciMLBase.build_solution(
                     prob, sol_pf.alg, _dual_or_nothing(sol_pf.u, partials, d_t), sol_pf.resid;
@@ -3021,7 +3216,18 @@ function InternalAPI.forwarddiff_solve(
             end
             return sol_pf
         end
-        return _interval_secant_solve(primal, prob, d_t, t1, t2, d_t, args...; kwargs...)
+        if d_t isa Dual
+            return _interval_secant_solve(primal, prob, d_t, t1, t2, d_t, args...; kwargs...)
+        end
+        prob_st = IntervalNonlinearProblem(prob.f, (st1, st2), prob.p; prob.kwargs...)
+        sol = _run_primal(primal, solve, prob_st, args...; kwargs...)
+        alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
+        alg = alg_in === nothing ? sol.alg : alg_in
+        return SciMLBase.build_solution(
+            prob, alg, sol.u, sol.resid;
+            sol.retcode, sol.stats, sol.original, sol.trace,
+            left = sol.left, right = sol.right
+        )
     end
     d isa Dual || return nothing
     if d_f isa Dual || !(d_p isa Dual) || !_same_tag(d, d_p) ||
@@ -3051,6 +3257,20 @@ function _has_custom_linsolve(alg)
     hasfield(T, :descent) && _has_custom_linsolve(getfield(alg, :descent)) && return true
     hasfield(T, :newton_descent) && _has_custom_linsolve(getfield(alg, :newton_descent)) && return true
     hasfield(T, :alg) && _has_custom_linsolve(getfield(alg, :alg)) && return true
+    return false
+end
+
+function _has_custom_ad_tag(alg)
+    alg === nothing && return false
+    T = typeof(alg)
+    if hasfield(T, :autodiff)
+        ad = getfield(alg, :autodiff)
+        ad isa AutoForwardDiff && ad.tag !== nothing && return true
+    end
+    hasfield(T, :descent) && _has_custom_ad_tag(getfield(alg, :descent)) && return true
+    hasfield(T, :newton_descent) && _has_custom_ad_tag(getfield(alg, :newton_descent)) &&
+        return true
+    hasfield(T, :alg) && _has_custom_ad_tag(getfield(alg, :alg)) && return true
     return false
 end
 
@@ -3105,6 +3325,7 @@ function InternalAPI.forwarddiff_init(
     end
     unbounded = !hasproperty(ad_prob, :lb) || (ad_prob.lb === nothing && ad_prob.ub === nothing)
     has_custom_linsolve = _has_custom_linsolve(alg_in)
+    has_custom_ad_tag = _has_custom_ad_tag(alg_in)
     has_primal_jac_prototype = hasfield(typeof(ad_prob.f), :jac_prototype) &&
         ad_prob.f.jac_prototype !== nothing &&
         !SciMLBase.isdualtype(eltype(ad_prob.f.jac_prototype))
@@ -3112,8 +3333,8 @@ function InternalAPI.forwarddiff_init(
         ad_prob.f.resid_prototype !== nothing &&
         !SciMLBase.isdualtype(eltype(ad_prob.f.resid_prototype))
     native = primal !== init && prob isa NonlinearProblem &&
-        unbounded && !has_custom_linsolve && !has_primal_jac_prototype &&
-        !has_primal_resid_prototype &&
+        unbounded && !has_custom_linsolve && !has_custom_ad_tag &&
+        !has_primal_jac_prototype && !has_primal_resid_prototype &&
         ad_prob.p isa Union{NamedTuple, Tuple} &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
