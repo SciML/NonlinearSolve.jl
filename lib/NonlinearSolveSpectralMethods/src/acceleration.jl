@@ -3,9 +3,10 @@ function init_acceleration(p::Int, u, fu, prob)
     T = promote_type(eltype(u), eltype(fu))
     S = u isa Number ? Matrix{T}(undef, 1, p) : similar(u, T, length(u), p)
     Y = similar(S)
+    work = Y isa Matrix{<:Union{Float32, Float64}} ? similar(Y) : nothing
     @bb candidate = similar(u)
     residual = SciMLBase.isinplace(prob) ? similar(fu) : nothing
-    return (; S, Y, candidate, residual)
+    return (; S, Y, work, candidate, residual)
 end
 
 function store_pair!(history, i, cache)
@@ -54,6 +55,16 @@ function accelerate!(cache, history)
     return
 end
 
+# Keep the minimum-norm solve for square, rank-deficient histories too.
+secant_step!(::Nothing, S, Y, rhs) = S * (svd(Y) \ rhs)
+function secant_step!(work, S, Y, rhs)
+    # Factor only the active columns, preserving the accepted pairs. After the
+    # solve the factorization's input can double as the step buffer.
+    A = view(work, :, axes(Y, 2))
+    weights = svd!(copyto!(A, Y)) \ rhs
+    return mul!(view(work, :, 1), S, weights)
+end
+
 function try_secant_step!(cache, history, cols)
     S = view(history.S, :, cols)
     Y = view(history.Y, :, cols)
@@ -61,9 +72,8 @@ function try_secant_step!(cache, history, cols)
     iszero(trial_norm) && return false
     all(isfinite, Y) && all(isfinite, S) && !iszero(Y) || return false
 
-    # Use the minimum-norm solve even for square, rank-deficient histories.
     rhs = cache.fu_cache isa Number ? [cache.fu_cache] : vec(cache.fu_cache)
-    step = S * (svd(Y) \ rhs)
+    step = secant_step!(history.work, S, Y, rhs)
     δ = cache.u isa Number ? only(step) : reshape(step, size(cache.u))
     u = history.candidate
     @bb @. u = cache.u_cache - δ

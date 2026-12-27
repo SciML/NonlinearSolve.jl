@@ -21,9 +21,13 @@ equations [la2006spectral](@citet). By default, no secant history is stored.
     independent of the line-search memory `M`. The accelerated point must improve
     on the trial's residual 2-norm. If both the point and the norm are numerically
     unchanged from the previous iterate, the solver keeps the trial instead.
-    For a system of size `n` and history length `p`,
-    acceleration stores two `n × p` matrices and uses a thin SVD. It can cost one
-    extra residual evaluation per step. A `postcondition` acts on the winner and
+    A short history can slow convergence even when most proposals beat the trial.
+    For small systems, try increasing the history up to the system size and compare
+    residual evaluations with plain `DFSane()`.
+    For a system of size `n` and history length `p`, acceleration stores two `n × p`
+    matrices and uses a thin SVD. Dense `Float32` and `Float64` histories also cache
+    an `n × p` work matrix. Acceleration can cost one extra residual evaluation per
+    step. A `postcondition` acts on the winner and
     requires additional evaluations. Use real floating-point inputs with SVD support.
 
 For other keyword arguments, see RobustNonMonotoneLineSearch in LineSearch.jl.

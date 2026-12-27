@@ -3,6 +3,31 @@ using NonlinearSolveSpectralMethods, SciMLBase, Test
 @test_throws ArgumentError DFSane(; acceleration_history = 0)
 @test_throws ArgumentError DFSane(; acceleration_history = -1)
 
+@testset "Exponential Function 2 (in-place = $iip)" for iip in (false, true)
+    # Birgin et al., section 3. The equations give the zero root by induction.
+    n = 10
+    calls = Ref(0)
+    f! = function (r, x, p)
+        calls[] += 1
+        r[1] = expm1(x[1])
+        for i in 2:length(x)
+            r[i] = (i / 10) * (expm1(x[i]) + x[i - 1])
+        end
+        return r
+    end
+    f = (x, p) -> f!(similar(x), x, p)
+    prob = NonlinearProblem{iip}(iip ? f! : f, fill(1 / n^2, n))
+    # Exercise a full history and its rollover. Do not pin LAPACK-dependent counts.
+    alg = DFSane(; acceleration_history = n)
+    cache = init(prob, alg; abstol = 1.0e-10, reltol = 0.0)
+    before = calls[]
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test calls[] - before == sol.stats.nf
+    @test maximum(abs, sol.u) < 1.0e-8
+    @test maximum(abs, f(sol.u, nothing)) < 1.0e-10
+end
+
 @testset "Sequential secants ($T, in-place = $iip)" for T in (Float32, Float64),
         iip in (false, true)
     calls = Ref(0)

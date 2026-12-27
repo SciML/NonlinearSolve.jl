@@ -24,7 +24,7 @@ using PrecompileTools: @compile_workload, @setup_workload
 
 using CommonSolve: CommonSolve
 using LineSearch: RobustNonMonotoneLineSearch
-using LinearAlgebra: norm, svd
+using LinearAlgebra: mul!, norm, svd, svd!
 using MaybeInplace: @bb
 using NonlinearSolveBase: NonlinearSolveBase, AbstractNonlinearSolveAlgorithm,
     AbstractNonlinearSolveCache, Utils, InternalAPI, get_timer_output,
