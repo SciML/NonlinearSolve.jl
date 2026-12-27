@@ -749,3 +749,26 @@ end
         @test partials(partials(partials(u, 1), 1), 1) ≈ 3 / 256 atol = 1.0e-10
     end
 end
+
+
+@testset "Interval time derivative wraps unorderable t with N zero partials" begin
+    x = Dual{:outer}(2.0, Partials((1.0,)))
+    r = ForwardDiff.derivative(x) do a
+        prob = IntervalNonlinearProblem{false}(
+            (t, _) -> begin
+                val = t^2 - a
+                if t isa Dual
+                    buf = Ref(t)
+                    buf[] = val
+                    return buf[]
+                end
+                return val
+            end,
+            (0.0, 10.0),
+        )
+        solve(prob, Brent()).u
+    end
+    @test r isa Dual{:outer, Float64, 1}
+    @test ForwardDiff.value(r) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+    @test partials(r, 1) ≈ -1 / (4 * 2.0^(3 / 2)) atol = 1.0e-10
+end

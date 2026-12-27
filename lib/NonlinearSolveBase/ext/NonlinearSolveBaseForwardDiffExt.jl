@@ -330,7 +330,7 @@ end
     return p
 end
 
-function _intern_struct_key!(intern::Dict{Any, Int}, flat)
+function _intern_struct_key!(intern::Base.IdDict{Any, Int}, flat)
     id = get(intern, flat, 0)
     if id == 0
         id = length(intern) + 1
@@ -341,7 +341,7 @@ end
 
 function _field_val_key!(
         slot::R, @nospecialize(fv), @nospecialize(F), depth::Int,
-        intern::Dict{Any, Int}, budget::B,
+        intern::Base.IdDict{Any, Int}, budget::B,
     ) where {R, B <: Ref{Int}}
     budget[] -= 1
     budget[] < 0 && return _NO_IMM_KEY
@@ -359,7 +359,7 @@ end
 
 function _struct_field_key!(
         slot::R, @nospecialize(u), depth::Int,
-        intern::Dict{Any, Int}, budget::B,
+        intern::Base.IdDict{Any, Int}, budget::B,
     ) where {R, B <: Ref{Int}}
     budget[] -= 1
     budget[] < 0 && return _NO_IMM_KEY
@@ -471,12 +471,12 @@ function _struct_field_key!(
                 ks[i] = ki
             end
         end
-        return _intern_struct_key!(intern, (TU, ks))
+        return _intern_struct_key!(intern, (TU, Tuple(ks)))
     end
 end
 
 @inline function _imm_key!(
-        slot::R, @nospecialize(v), intern::Dict{Any, Int} = Dict{Any, Int}(),
+        slot::R, @nospecialize(v), intern::Base.IdDict{Any, Int} = Base.IdDict{Any, Int}(),
     ) where {R}
     T = typeof(v)
     # `StaticArray` wraps a single `data::Tuple` field and reboxes the wrapper when passed
@@ -503,7 +503,7 @@ end
     D === _UnorderableDual && return _UnorderableDual()
     D !== Any && return zero(D)
     return GC.@preserve x _dual_zero_runtime(
-        x, Base.IdSet{Any}(), Dict{Any, Any}(), Ref{Any}(nothing), Dict{Any, Int}()
+        x, Base.IdSet{Any}(), Base.IdDict{Any, Any}(), Ref{Any}(nothing), Base.IdDict{Any, Int}()
     )
 end
 
@@ -562,17 +562,18 @@ end
 mutable struct _MapState{R}
     memo::Base.IdDict{Any, Any}
     active::Base.IdSet{Any}
-    imm_memo::Dict{Any, Tuple{Any, Bool}}
-    imm_active::Set{Any}
+    imm_memo::Base.IdDict{Any, Tuple{Any, Bool}}
+    imm_active::Base.IdSet{Any}
     imm_roots::Vector{Any}
-    intern::Dict{Any, Int}
+    intern::Base.IdDict{Any, Int}
     slot::R
     changes::Int
 end
 function _MapState()
     return _MapState(
         Base.IdDict{Any, Any}(), Base.IdSet{Any}(),
-        Dict{Any, Tuple{Any, Bool}}(), Set{Any}(), Any[], Dict{Any, Int}(), Ref{Any}(nothing), 0,
+        Base.IdDict{Any, Tuple{Any, Bool}}(), Base.IdSet{Any}(), Any[],
+        Base.IdDict{Any, Int}(), Ref{Any}(nothing), 0,
     )
 end
 
@@ -1546,6 +1547,7 @@ function _replace_u0_p(prob, u0, p)
 end
 
 struct _SafeTag{S} end
+struct _SafeTagAfter{S, W} end
 
 _is_nonstandard_tag(T) = !(T isa DataType && T <: ForwardDiff.Tag)
 
@@ -1556,24 +1558,155 @@ _has_symbol_tag(::Type) = false
 _tag_skeleton(::Type{Dual{T, V, N}}) where {T, V, N} = Dual{T, _tag_skeleton(V), 1}
 _tag_skeleton(::Type) = Float64
 
-struct _SanitizeSymbolTags end
+struct _SanitizeSymbolTags{M}
+    tag_map::M
+end
+_SanitizeSymbolTags() = _SanitizeSymbolTags(nothing)
+
+_sanitized_tag(::_SanitizeSymbolTags{Nothing}, T, ::Type{V}) where {V} =
+    typeof(ForwardDiff.Tag(_SafeTag{T}(), _tag_skeleton(V)))
+function _sanitized_tag(s::_SanitizeSymbolTags{Base.IdDict{Any, Any}}, T, ::Type{V}) where {V}
+    return get(s.tag_map, T) do
+        typeof(ForwardDiff.Tag(_SafeTag{T}(), _tag_skeleton(V)))
+    end
+end
+
 function (s::_SanitizeSymbolTags)(x::Dual{T, V, N}) where {T, V, N}
     v = s(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(s, Tuple(ForwardDiff.partials(x))))
-    T_new = _is_nonstandard_tag(T) ?
-        typeof(ForwardDiff.Tag(_SafeTag{T}(), _tag_skeleton(typeof(v)))) : T
+    T_new = _is_nonstandard_tag(T) ? _sanitized_tag(s, T, typeof(v)) : T
     return Dual{T_new}(v, ps)
 end
 (::_SanitizeSymbolTags)(x) = x
 
-struct _SanitizeAndRetag{T, D} end
-function (::_SanitizeAndRetag{T, D})(x::Dual) where {T, D}
-    d = _SanitizeSymbolTags()(convert(D, x))
+function _collect_dual_types!(x, out::Base.IdSet{Any}, seen::Base.IdSet{Any})
+    x === nothing && return nothing
+    D = _static_dual_type(x)
+    D === Nothing && return nothing
+    if D !== Any && D !== _UnorderableDual
+        push!(out, D)
+        return nothing
+    end
+    if ismutable(x)
+        x in seen && return nothing
+        push!(seen, x)
+    elseif isbitstype(typeof(x))
+        return nothing
+    end
+    if x isa AbstractArray
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            _collect_dual_types!(x[i], out, seen)
+        end
+    elseif x isa AbstractDict
+        for v in values(x)
+            _collect_dual_types!(v, out, seen)
+        end
+    elseif x isa Core.SimpleVector
+        for i in 1:length(x)
+            isassigned(x, i) || continue
+            _collect_dual_types!(x[i], out, seen)
+        end
+    else
+        for i in 1:fieldcount(typeof(x))
+            isdefined(x, i) || continue
+            _collect_dual_types!(getfield(x, i), out, seen)
+        end
+    end
+    return nothing
+end
+
+function _add_inner_tags!(::Type{Dual{T, V, N}}, ds::Base.IdSet{Any}) where {T, V, N}
+    push!(ds, T)
+    return _add_inner_tags!(V, ds)
+end
+_add_inner_tags!(::Type, ::Base.IdSet{Any}) = nothing
+
+function _record_dual_tag_deps!(
+        ::Type{Dual{T, V, N}}, deps::Base.IdDict{Any, Base.IdSet{Any}}
+    ) where {T, V, N}
+    if _is_nonstandard_tag(T)
+        ds = get!(() -> Base.IdSet{Any}(), deps, T)
+        _add_inner_tags!(V, ds)
+    end
+    return _record_dual_tag_deps!(V, deps)
+end
+_record_dual_tag_deps!(::Type, ::Base.IdDict{Any, Base.IdSet{Any}}) = nothing
+
+function _tag_precedes(T_in, T_out)
+    T_in === T_out && return false
+    if T_in isa DataType && T_in <: ForwardDiff.Tag &&
+            T_out isa DataType && T_out <: ForwardDiff.Tag
+        D_prom = _safe_promote_dual(Dual{T_in, Float64, 1}, Dual{T_out, Float64, 1})
+        return D_prom !== _UnorderableDual && D_prom <: Dual{T_out}
+    end
+    return true
+end
+
+function _resolve_safe_tag!(
+        T, deps::Base.IdDict{Any, Base.IdSet{Any}},
+        resolved::Base.IdDict{Any, Any}, visiting::Base.IdSet{Any},
+    )
+    haskey(resolved, T) && return resolved[T]
+    T in visiting && return typeof(ForwardDiff.Tag(_SafeTag{T}(), Float64))
+    push!(visiting, T)
+    inner_resolved = Any[]
+    W = Float64
+    for dep in deps[T]
+        dep === T && continue
+        dep_tag = (_is_nonstandard_tag(dep) && haskey(deps, dep)) ?
+            _resolve_safe_tag!(dep, deps, resolved, visiting) : dep
+        push!(inner_resolved, dep_tag)
+        W = Dual{dep_tag, W, 1}
+    end
+    delete!(visiting, T)
+    T_cand = typeof(ForwardDiff.Tag(_SafeTag{T}(), W))
+    ok = true
+    for dep_tag in inner_resolved
+        ok &= _tag_precedes(dep_tag, T_cand)
+    end
+    T_final = ok ? T_cand : typeof(ForwardDiff.Tag(_SafeTagAfter{T, W}(), W))
+    resolved[T] = T_final
+    return T_final
+end
+
+function _build_sanitizer(objs...)
+    dtypes = Base.IdSet{Any}()
+    seen = Base.IdSet{Any}()
+    for obj in objs
+        _collect_dual_types!(obj, dtypes, seen)
+    end
+    deps = Base.IdDict{Any, Base.IdSet{Any}}()
+    for D in dtypes
+        _record_dual_tag_deps!(D, deps)
+    end
+    resolved = Base.IdDict{Any, Any}()
+    visiting = Base.IdSet{Any}()
+    for T in keys(deps)
+        _resolve_safe_tag!(T, deps, resolved, visiting)
+    end
+    return _SanitizeSymbolTags(resolved)
+end
+
+struct _SanitizeAndRetag{T, D, S <: _SanitizeSymbolTags}
+    san::S
+end
+_SanitizeAndRetag{T, D}(san::S) where {T, D, S <: _SanitizeSymbolTags} =
+    _SanitizeAndRetag{T, D, S}(san)
+function (r::_SanitizeAndRetag{T, D})(x::Dual) where {T, D}
+    d = r.san(convert(D, x))
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
 
 struct _RestoreSymbolTags end
 function (r::_RestoreSymbolTags)(x::Dual{ForwardDiff.Tag{_SafeTag{S}, W}, V, N}) where {S, W, V, N}
+    v = r(ForwardDiff.value(x))
+    ps = _make_partials(typeof(v), map(r, Tuple(ForwardDiff.partials(x))))
+    return Dual{S}(v, ps)
+end
+function (r::_RestoreSymbolTags)(
+        x::Dual{ForwardDiff.Tag{_SafeTagAfter{S, W0}, W}, V, N}
+    ) where {S, W0, W, V, N}
     v = r(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(r, Tuple(ForwardDiff.partials(x))))
     return Dual{S}(v, ps)
@@ -1590,11 +1723,11 @@ function _with_bounds(prob, lb, ub)
     return ub === newprob.ub ? newprob : (@set newprob.ub = ub)
 end
 
-function _strip_bound_for_tag(b, d_outer, need_san::Bool)
+function _strip_bound_for_tag(b, d_outer, san)
     d_b = _dual_zero(b)
     b_u = (d_b isa Dual && (!(d_outer isa Dual) || _same_tag(d_outer, d_b))) ?
         _strip_duals(b) : b
-    return need_san ? (GC.@preserve b_u _map_duals(_SanitizeSymbolTags(), b_u)) : b_u
+    return san === nothing ? b_u : (GC.@preserve b_u _map_duals(san, b_u))
 end
 
 # Retains `d_cur` when `d_cur` and `d_other` have unorderable tags so the caller's outer tag wins.
@@ -1786,14 +1919,55 @@ function _dual_leaf_norm(A)
     return sqrt(sum(_dual_abs2, A))
 end
 
+function _nullspace_projection(Jᵤ, Jᵤ_U0, U0ₚ)
+    return U0ₚ - NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jᵤ_U0)
+end
+
+# Compute `(I - J⁺ J) U0ₚ` via a primal-SVD row-space basis and the saddle-point
+# system `[I Jᵣ'; Jᵣ 0] [w; λ] = [U0ₚ; 0]`, which stays exact to all nested Dual
+# orders for constant-rank `Jᵤ` (even with varying column space) because an
+# invertible left factor cancels in the row-space orthogonal projector.
+function _nullspace_projection(Jᵤ::AbstractMatrix{<:Dual}, Jᵤ_U0, U0ₚ)
+    m, n = size(Jᵤ)
+    J0 = float.(_strip_all_duals.(Array(Jᵤ)))
+    all(isfinite, J0) ||
+        return U0ₚ - NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jᵤ_U0)
+    F = LinearAlgebra.svd(J0)
+    isempty(F.S) && return U0ₚ
+    smax = F.S[1]
+    iszero(smax) && return U0ₚ
+    tol = max(m, n) * eps(typeof(smax)) * smax
+    r = count(>(tol), F.S)
+    r == 0 && return U0ₚ
+    r == n && return nothing
+    scale = inv(smax)
+    Jr = if r == m
+        scale .* Array(Jᵤ)
+    else
+        Ur = @view F.U[:, 1:r]
+        (scale .* Ur') * Array(Jᵤ)
+    end
+    T = promote_type(eltype(Jr), eltype(U0ₚ))
+    K = zeros(T, n + r, n + r)
+    for i in 1:n
+        K[i, i] = one(T)
+    end
+    K[1:n, (n + 1):(n + r)] .= Jr'
+    K[(n + 1):(n + r), 1:n] .= Jr
+    rhs = zeros(T, n + r, size(U0ₚ, 2))
+    rhs[1:n, :] .= U0ₚ
+    sol = K \ rhs
+    return sol[1:n, :]
+end
+
 function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N}
     (N == 0 || !_has_tag_duals(d, u0)) && return z
     U0ₚ = hcat(ntuple(j -> vec(map(x -> _partial_for_tag(d, x, j), u0)), Val(N))...)
     nU0 = _dual_leaf_norm(U0ₚ)
     iszero(nU0) && return z
     Jᵤ_U0 = Jᵤ * U0ₚ
-    corr = iszero(Jᵤ_U0) ? U0ₚ :
-        U0ₚ - NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jᵤ_U0)
+    corr = iszero(Jᵤ_U0) ? U0ₚ : _nullspace_projection(Jᵤ, Jᵤ_U0, U0ₚ)
+    corr === nothing && return z
     tol = sqrt(eps(float(real(_strip_all_duals(zero(eltype(corr)))))))
     if _dual_leaf_norm(corr) > tol * nU0
         return z - corr
@@ -1854,6 +2028,19 @@ end
 
 _dual_tag(::Dual{T}) where {T} = T
 _dual_npartials(::Dual{T, V, N}) where {T, V, N} = N
+_dual_npartials_val(::Dual{T, V, N}) where {T, V, N} = Val(N)
+
+@inline function _retag_value_type(::Type{V_work}, ::Type{U_el}, d_vp, san) where {V_work, U_el}
+    V0 = U_el <: Dual ? (V_work <: Dual ? promote_type(V_work, U_el) : U_el) : V_work
+    d_vp isa Dual || return V0
+    d_vp_work = san === nothing ? d_vp : san(d_vp)
+    return V0 <: Dual ? promote_type(V0, typeof(d_vp_work)) : typeof(d_vp_work)
+end
+
+@inline function _zero_retag_dual(::Type{T_retag}, ::Type{V_tag}, ::Val{N}) where {T_retag, V_tag, N}
+    z = zero(V_tag)
+    return Dual{T_retag}(z, _make_partials(V_tag, ntuple(_ -> z, Val(N))))
+end
 
 function _dual_zero_bounds(prob)
     hasfield(typeof(prob), :lb) || return false
@@ -1873,8 +2060,25 @@ function _root_partials(
         _merge_outer_dual(d_p, _dual_zero_bounds(ad_prob))
     _dual_npartials(d) == 0 && return _zero_partials(u, d)
     V = typeof(ForwardDiff.value(d))
-    need_san = _has_symbol_tag(V) || _has_symbol_tag(eltype(u))
-    san = _SanitizeSymbolTags()
+    has_bounds = hasfield(typeof(ad_prob), :lb) &&
+        (ad_prob.lb !== nothing || ad_prob.ub !== nothing)
+    d_vp = _dual_zero(values_p)
+    d_lb = has_bounds ? _dual_zero(ad_prob.lb) : false
+    d_ub = has_bounds ? _dual_zero(ad_prob.ub) : false
+    u0 = ad_prob isa IntervalNonlinearProblem ? nothing :
+        (u0_ad === nothing ? ad_prob.u0 : u0_ad)
+    need_san = _has_symbol_tag(V) || _has_symbol_tag(eltype(u)) ||
+        (d_vp isa Dual && _has_symbol_tag(typeof(d_vp))) ||
+        (d_lb isa Dual && _has_symbol_tag(typeof(d_lb))) ||
+        (d_ub isa Dual && _has_symbol_tag(typeof(d_ub)))
+    san = need_san ? _build_sanitizer(
+            d, u, p, values_p,
+            has_bounds ? ad_prob.lb : nothing,
+            has_bounds ? ad_prob.ub : nothing,
+            u0,
+            post_cache === nothing ? nothing : NonlinearSolveBase.get_u(post_cache),
+            post_cache === nothing ? nothing : NonlinearSolveBase.get_fu(post_cache),
+        ) : nothing
     if need_san
         d_work = san(d)
         V_work = typeof(ForwardDiff.value(d_work))
@@ -1886,24 +2090,19 @@ function _root_partials(
         u_work = u
         values_p_work = values_p
     end
-    V_tag = eltype(u_work) <: Dual ?
-        (V_work <: Dual ? promote_type(V_work, eltype(u_work)) : eltype(u_work)) : V_work
-    has_bounds = hasfield(typeof(ad_prob), :lb) &&
-        (ad_prob.lb !== nothing || ad_prob.ub !== nothing)
-    has_dual_bounds = has_bounds && (_has_duals(ad_prob.lb) || _has_duals(ad_prob.ub))
+    V_tag = _retag_value_type(V_work, eltype(u_work), d_vp, san)
+    has_dual_bounds = has_bounds && (d_lb isa Dual || d_ub isa Dual)
     use_projected_vjp = ad_prob isa NonlinearLeastSquaresProblem || has_bounds
     if use_projected_vjp
-        lb_u = _strip_bound_for_tag(ad_prob.lb, d, need_san)
-        ub_u = _strip_bound_for_tag(ad_prob.ub, d, need_san)
+        lb_u = _strip_bound_for_tag(ad_prob.lb, d, san)
+        ub_u = _strip_bound_for_tag(ad_prob.ub, d, san)
         vjp_prob_u = ad_prob isa NonlinearLeastSquaresProblem ?
             _with_bounds(ad_prob, lb_u, ub_u) :
             NonlinearLeastSquaresProblem(ad_prob.f, ad_prob.u0, ad_prob.p; lb = lb_u, ub = ub_u)
         fn_u = NonlinearSolveBase.nlls_generate_vjp_function(vjp_prob_u, sol, u_work)
         T_retag = _safe_retag_type(fn_u, V_tag)
-        retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}() : RetagDual{T_retag, typeof(d)}()
+        retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}(san) : RetagDual{T_retag, typeof(d)}()
         if has_dual_bounds
-            d_lb = _dual_zero(ad_prob.lb)
-            d_ub = _dual_zero(ad_prob.ub)
             lb_raw = ad_prob.lb
             ub_raw = ad_prob.ub
             lb_p = d_lb isa Dual && _same_tag(d, d_lb) ?
@@ -1925,13 +2124,10 @@ function _root_partials(
         fn_u = ad_prob.f
         fn_p = ad_prob.f
         T_retag = _safe_retag_type(fn_u, V_tag)
-        retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}() : RetagDual{T_retag, typeof(d)}()
+        retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}(san) : RetagDual{T_retag, typeof(d)}()
     end
     dual = V_tag === V_work ? retag(d) :
-        Dual{T_retag}(
-            zero(V_tag),
-            _make_partials(V_tag, ntuple(_ -> zero(V_tag), Val(_dual_npartials(d)))),
-        )
+        _zero_retag_dual(T_retag, V_tag, _dual_npartials_val(d))
     dual_p = _has_tag_in_container(d, p) ? (GC.@preserve p _map_duals(retag, p)) : values_p_work
     resid = if SciMLBase.isinplace(ad_prob)
         du = Utils.safe_similar(u_work, promote_type(eltype(u_work), typeof(dual)))
@@ -1941,8 +2137,6 @@ function _root_partials(
         fn_p(u_work, dual_p)
     end
     Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn_u, u_work, values_p_work)
-    u0 = ad_prob isa IntervalNonlinearProblem ? nothing :
-        (u0_ad === nothing ? ad_prob.u0 : u0_ad)
     if need_san
         rest = _RestoreSymbolTags()
         u0_work = u0 === nothing ? nothing : (GC.@preserve u0 _map_duals(san, u0))
@@ -2101,23 +2295,35 @@ function _u0_only_partials(
     ad_prob = _unwrap_f(prob)
     u0_val = u0_ad === nothing ? ad_prob.u0 : u0_ad
     d_vp = _dual_zero(values_p)
-    need_san = _has_symbol_tag(eltype(u)) || (d_vp isa Dual && _has_symbol_tag(typeof(d_vp)))
-    san = _SanitizeSymbolTags()
-    u_work = need_san ? (GC.@preserve u _map_duals(san, u)) : u
-    values_p_work = need_san ? (GC.@preserve values_p _map_duals(san, values_p)) : values_p
     has_bounds = hasfield(typeof(ad_prob), :lb) &&
         (ad_prob.lb !== nothing || ad_prob.ub !== nothing)
+    d_lb = has_bounds ? _dual_zero(ad_prob.lb) : false
+    d_ub = has_bounds ? _dual_zero(ad_prob.ub) : false
+    need_san = _has_symbol_tag(typeof(d)) || _has_symbol_tag(eltype(u)) ||
+        (d_vp isa Dual && _has_symbol_tag(typeof(d_vp))) ||
+        (d_lb isa Dual && _has_symbol_tag(typeof(d_lb))) ||
+        (d_ub isa Dual && _has_symbol_tag(typeof(d_ub)))
+    san = need_san ? _build_sanitizer(
+            d, u, values_p,
+            has_bounds ? ad_prob.lb : nothing,
+            has_bounds ? ad_prob.ub : nothing,
+            u0_val,
+            post_cache === nothing ? nothing : NonlinearSolveBase.get_u(post_cache),
+            post_cache === nothing ? nothing : NonlinearSolveBase.get_fu(post_cache),
+        ) : nothing
+    u_work = need_san ? (GC.@preserve u _map_duals(san, u)) : u
+    values_p_work = need_san ? (GC.@preserve values_p _map_duals(san, values_p)) : values_p
     prob_u = if ad_prob isa NonlinearLeastSquaresProblem
         _with_bounds(
             ad_prob,
-            _strip_bound_for_tag(ad_prob.lb, d, need_san),
-            _strip_bound_for_tag(ad_prob.ub, d, need_san),
+            _strip_bound_for_tag(ad_prob.lb, d, san),
+            _strip_bound_for_tag(ad_prob.ub, d, san),
         )
     elseif has_bounds
         NonlinearLeastSquaresProblem(
             ad_prob.f, ad_prob.u0, ad_prob.p;
-            lb = _strip_bound_for_tag(ad_prob.lb, d, need_san),
-            ub = _strip_bound_for_tag(ad_prob.ub, d, need_san),
+            lb = _strip_bound_for_tag(ad_prob.lb, d, san),
+            ub = _strip_bound_for_tag(ad_prob.ub, d, san),
         )
     else
         ad_prob
@@ -2125,77 +2331,55 @@ function _u0_only_partials(
     fn = prob_u isa NonlinearLeastSquaresProblem ?
         NonlinearSolveBase.nlls_generate_vjp_function(prob_u, sol, u_work) : prob_u.f
     Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn, u_work, values_p_work)
-    if need_san && postcondition !== nothing
-        rest = _RestoreSymbolTags()
-        d_work = san(d)
-        u0_work = GC.@preserve u0_val _map_duals(san, u0_val)
-        post_cache_work = _sanitize_post_cache(san, post_cache)
+    d_work = need_san ? san(d) : d
+    u0_work = need_san ? (GC.@preserve u0_val _map_duals(san, u0_val)) : u0_val
+    post_cache_work = (need_san && postcondition !== nothing) ?
+        _sanitize_post_cache(san, post_cache) : post_cache
+    dual_post = if postcondition !== nothing
         V_work = typeof(ForwardDiff.value(d_work))
-        V_tag = eltype(u_work) <: Dual ?
-            (V_work <: Dual ? promote_type(V_work, eltype(u_work)) : eltype(u_work)) : V_work
-        if d_vp isa Dual
-            d_vp_work = san(d_vp)
-            V_tag = V_tag <: Dual ? promote_type(V_tag, typeof(d_vp_work)) : typeof(d_vp_work)
+        need_post_retag = need_san || V_work <: Dual || eltype(u_work) <: Dual || d_vp isa Dual
+        if need_post_retag
+            V_tag = _retag_value_type(V_work, eltype(u_work), d_vp, san)
+            T_retag = _safe_retag_type(postcondition, V_tag)
+            _zero_retag_dual(T_retag, V_tag, Val(N))
+        else
+            d_work
         end
-        T_retag = _safe_retag_type(postcondition, V_tag)
-        dual_post = Dual{T_retag}(
-            zero(V_tag),
-            _make_partials(V_tag, ntuple(_ -> zero(V_tag), Val(N))),
-        )
-        if u isa Number
-            u_p = iszero(Jᵤ) ?
-                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, u0_work, j), Val(N))) :
-                zero(ForwardDiff.Partials(ntuple(_ -> zero(u_work), Val(N))))
+    else
+        d_work
+    end
+    ps_work = if u isa Number
+        u_p = iszero(Jᵤ) ?
+            ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, u0_work, j), Val(N))) :
+            zero(ForwardDiff.Partials(ntuple(_ -> zero(u_work), Val(N))))
+        if postcondition !== nothing
             u_post = _apply_postcondition_dual(
                 postcondition, ad_prob, alg, u_work, u_p, dual_post, values_p_work, post_cache_work
             )
-            ps_work = u_post !== nothing ?
-                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, u_post, j), Val(N))) : u_p
-            return _restore_partials(rest, ps_work)
+            u_post !== nothing ?
+                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, u_post, j), Val(N))) :
+                u_p
+        else
+            u_p
         end
+    else
         z0 = zeros(eltype(u_work), length(u_work), N)
         z = _apply_u0_kernel_partials(Jᵤ, z0, d_work, u0_work)
         u_partials = _partials_from_matrix(z, Val(N))
-        u_post = _apply_postcondition_dual(
-            postcondition, ad_prob, alg, u_work, u_partials, dual_post, values_p_work, post_cache_work
-        )
-        ps_work = u_post !== nothing ?
-            map(
-                x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, x, j), Val(N))),
-                vec(u_post),
-            ) : u_partials
-        return _restore_partials(rest, ps_work)
-    end
-    need_san && (Jᵤ = GC.@preserve Jᵤ _map_duals(_RestoreSymbolTags(), Jᵤ))
-    if u isa Number
-        u_p = iszero(Jᵤ) ?
-            ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0_val, j), Val(N))) :
-            zero(ForwardDiff.Partials(ntuple(_ -> zero(u), Val(N))))
         if postcondition !== nothing
             u_post = _apply_postcondition_dual(
-                postcondition, ad_prob, alg, u, u_p, d, values_p, post_cache
+                postcondition, ad_prob, alg, u_work, u_partials, dual_post, values_p_work, post_cache_work
             )
-            if u_post !== nothing
-                return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u_post, j), Val(N)))
-            end
-        end
-        return u_p
-    end
-    z0 = zeros(eltype(u), length(u), N)
-    z = _apply_u0_kernel_partials(Jᵤ, z0, d, u0_val)
-    if postcondition !== nothing
-        u_partials = _partials_from_matrix(z, Val(N))
-        u_post = _apply_postcondition_dual(
-            postcondition, ad_prob, alg, u, u_partials, d, values_p, post_cache
-        )
-        if u_post !== nothing
-            return map(
-                x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, x, j), Val(N))),
-                vec(u_post),
-            )
+            u_post !== nothing ?
+                map(
+                    x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, x, j), Val(N))),
+                    vec(u_post),
+                ) : u_partials
+        else
+            u_partials
         end
     end
-    return _partials_from_matrix(z, Val(N))
+    return need_san ? _restore_partials(_RestoreSymbolTags(), ps_work) : ps_work
 end
 
 function _build_dual_solution(
@@ -2462,7 +2646,9 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
             sz = size(p, k)
             k += 1
             push!(parent_dims, sz)
-            new_inds[i] = if idx isa UnitRange
+            new_inds[i] = if idx isa Base.OneTo
+                convert(typeof(idx), Base.OneTo(sz))
+            elseif idx isa UnitRange
                 convert(typeof(idx), 1:sz)
             elseif idx isa StepRange
                 convert(typeof(idx), 1:1:sz)
@@ -3020,6 +3206,9 @@ end
 # consecutive slopes agree or relative disagreement starts growing from cancellation. Time
 # arguments stay free of the active AD tag so interpolants keep their floating-point buffers
 # while nested outer Dual tags still propagate through `u`.
+@inline _wrap_interval_t(::Dual{T, V, N}, t) where {T, V, N} =
+    Dual{T}(t, _zero_partials_val(t, Val(N)))
+
 function _interval_time_derivative(f_orig, p, u, f_at_root, t_lo, t_hi)
     u_val = float(_strip_all_duals(u))
     U = typeof(u_val)
@@ -3030,7 +3219,8 @@ function _interval_time_derivative(f_orig, p, u, f_at_root, t_lo, t_hi)
     tol = sqrt(eps(U))
     wrap_t = u isa Dual && _safe_promote_dual(typeof(f_at_root), typeof(u)) === _UnorderableDual
     eval_f(t) = _strip_tag(
-        f_at_root, f_orig(wrap_t ? Dual{_dual_tag(f_at_root)}(t) : t, p)
+        f_at_root,
+        f_orig(wrap_t ? _wrap_interval_t(f_at_root, t) : t, p),
     )
 
     # Unbracketed solvers (e.g. `Muller`) can converge outside `[lo_val, hi_val]`.

@@ -2831,10 +2831,10 @@ end
 
     p12 = build_tup_dag(12)
     slot = Ref{Any}(nothing)
-    intern = Dict{Any, Int}()
+    intern = Base.IdDict{Any, Int}()
     fd_ext._imm_key!(slot, p12, intern)
     function alloc_imm_key(s, x)
-        return @allocated fd_ext._imm_key!(s, x, Dict{Any, Int}())
+        return @allocated fd_ext._imm_key!(s, x, Base.IdDict{Any, Int}())
     end
     # `sizeof(p12) == 32_768`, so boxing across `@nospecialize` takes ~65-102 KiB (vs ~1.36 MiB without interning).
     alloc_imm_key(slot, p12)
@@ -3991,4 +3991,162 @@ end
     @test SciMLBase.successful_retcode(sol_tr)
     @test ForwardDiff.value.(sol_tr.u) ≈ [2.0, 3.0] atol = 1.0e-10
     @test ForwardDiff.partials.(sol_tr.u, 1) ≈ [0.0, 0.0] atol = 1.0e-10
+end
+
+
+struct _IdParamEq{D}
+    id::Int
+    val::D
+end
+Base.isequal(a::_IdParamEq, b::_IdParamEq) = isequal(a.id, b.id)
+Base.hash(a::_IdParamEq, h::UInt) = hash(a.id, h)
+SciMLStructures.isscimlstructure(::_IdParamEq) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_IdParamEq) =
+    ([p.val], v -> _IdParamEq(p.id, v[1]), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::_IdParamEq, v) = _IdParamEq(p.id, v[1])
+
+struct _IdParam5{D}
+    id::Int
+    a::Int
+    b::Int
+    c::Int
+    val::D
+end
+Base.isequal(x::_IdParam5, y::_IdParam5) = isequal(x.id, y.id)
+Base.hash(x::_IdParam5, h::UInt) = hash(x.id, h)
+SciMLStructures.isscimlstructure(::_IdParam5) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_IdParam5) =
+    ([p.val], v -> _IdParam5(p.id, p.a, p.b, p.c, v[1]), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::_IdParam5, v) =
+    _IdParam5(p.id, p.a, p.b, p.c, v[1])
+
+struct _U0PostTagA end
+struct _U0PostTagB end
+
+@testset "Unified non-standard tag sanitization across nesting depths" begin
+    d_y = ForwardDiff.Dual{ForwardDiff.Tag{:y, Float64}}(3.0, 1.0)
+    a = ForwardDiff.Dual{:sym}(d_y, one(d_y))
+    b = ForwardDiff.Dual{:sym}(2.0, 1.0)
+    T_u = typeof(ForwardDiff.Tag(:u_outer, typeof(a)))
+    u0 = [ForwardDiff.Dual{T_u}(zero(a), zero(a)), ForwardDiff.Dual{T_u}(a, one(a))]
+    prob = NonlinearProblem{false}(
+        (u, p) -> [(p.a + p.b) * u[1] + u[2] - 1.0, zero(u[2])], u0, (; a, b)
+    )
+    sol = solve(prob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test typeof(sol.u[2]) === ForwardDiff.Dual{T_u, typeof(a), 1}
+    c = a + b
+    expected_p2 = c^2 / (c^2 + 1)
+    got_p2 = ForwardDiff.partials(sol.u[2], 1)
+    @test typeof(got_p2) === typeof(expected_p2)
+    @test ForwardDiff.value(ForwardDiff.value(got_p2)) ≈
+        ForwardDiff.value(ForwardDiff.value(expected_p2)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(got_p2), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(expected_p2), 1) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(got_p2, 1)) ≈
+        ForwardDiff.value(ForwardDiff.partials(expected_p2, 1)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(got_p2, 1), 1) ≈
+        ForwardDiff.partials(ForwardDiff.partials(expected_p2, 1), 1) atol = 1.0e-10
+
+    # _root_partials variant with depth-1 non-standard tag in lb alongside depth-2 p
+    T_z = ForwardDiff.Tag{:z_depth, typeof(a)}
+    a_z = ForwardDiff.Dual{T_z}(a, one(a))
+    lb_d1 = ForwardDiff.Dual{T_z}(b, zero(b))
+    sol_b = solve(
+        NonlinearProblem{false}((u, p) -> u .^ 2 .- p.a, [1.5], (; a = a_z); lb = [lb_d1], ub = [10.0]),
+        NewtonRaphson(),
+    )
+    @test sol_b.retcode == SciMLBase.ReturnCode.Stalled
+    @test typeof(sol_b.u[1]) === ForwardDiff.Dual{T_z, typeof(a), 1}
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.value(sol_b.u[1]))) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(ForwardDiff.value(sol_b.u[1])), 1) ≈ 0.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(ForwardDiff.value(sol_b.u[1]), 1)) ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "Nullspace u0-only partials postcondition tag ordering" begin
+    # Case 2a: non-standard outer tag in u0 wrapping standard inner tag in p
+    T_a = ForwardDiff.Tag{:u0_post_inner, Float64}
+    d_a = ForwardDiff.Dual{T_a}(2.0, 1.0)
+    u0_v = [ForwardDiff.Dual{:u_tag}(d_a, one(d_a))]
+    sol_v = solve(
+        NonlinearProblem{false}((u, p) -> u .- p.a, u0_v, (; a = [d_a])),
+        NewtonRaphson();
+        postcondition = (u, u_prev, p, c) -> clamp.(u, zero(eltype(u)), p.a),
+    )
+    @test sol_v.u[1] isa ForwardDiff.Dual{:u_tag, ForwardDiff.Dual{T_a, Float64, 1}, 1}
+    @test ForwardDiff.value(ForwardDiff.value(sol_v.u[1])) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(sol_v.u[1]), 1) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(sol_v.u[1], 1)) ≈ 0.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(sol_v.u[1], 1), 1) ≈ 0.0 atol = 1.0e-10
+
+    # OOP scalar variant
+    sol_s = solve(
+        NonlinearProblem{false}((u, p) -> u - p.a, ForwardDiff.Dual{:u_tag}(d_a, one(d_a)), (; a = d_a)),
+        NewtonRaphson();
+        postcondition = (u, u_prev, p, c) -> clamp(u, zero(u), p.a),
+    )
+    @test sol_s.u isa ForwardDiff.Dual{:u_tag, ForwardDiff.Dual{T_a, Float64, 1}, 1}
+
+    # IIP vector variant
+    sol_iip = solve(
+        NonlinearProblem{true}((du, u, p) -> (du .= u .- p.a; nothing), u0_v, (; a = [d_a])),
+        NewtonRaphson();
+        postcondition = (u, u_prev, p, c) -> (u .= clamp.(u, zero(eltype(u)), p.a); nothing),
+    )
+    @test sol_iip.u[1] isa ForwardDiff.Dual{:u_tag, ForwardDiff.Dual{T_a, Float64, 1}, 1}
+
+    # Case 2b: reverse-ordered standard tags TA ≺ TB + postcondition
+    TA = typeof(ForwardDiff.Tag(_U0PostTagA(), Float64))
+    TB = typeof(ForwardDiff.Tag(_U0PostTagB(), Float64))
+    _ = ForwardDiff.Dual{TA}(1.0, 1.0) + ForwardDiff.Dual{TB}(1.0, 1.0)
+    db = ForwardDiff.Dual{TB}(2.0, 1.0)
+    u0_r = [ForwardDiff.Dual{TA}(db, one(db))]
+    sol_r = solve(
+        NonlinearProblem{false}((u, p) -> [zero(u[1])], u0_r, (; a = [db])),
+        NewtonRaphson();
+        postcondition = (u, u_prev, p, c) -> u .+ p.a,
+    )
+    @test typeof(sol_r.u[1]) === ForwardDiff.Dual{TA, ForwardDiff.Dual{TB, Float64, 1}, 1}
+    @test ForwardDiff.value(ForwardDiff.value(sol_r.u[1])) ≈ 6.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(sol_r.u[1]), 1) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(sol_r.u[1], 1)) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(sol_r.u[1], 1), 1) ≈ 0.0 atol = 1.0e-10
+end
+
+@testset "Immutable DAG memoization ignores custom isequal and hash" begin
+    shared = [1.0]
+    T = NamedTuple{(:v, :c), Tuple{Vector{Float64}, Any}}
+    f_jac(x) = solve(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - p[1].c.val, u[2] - 2 * p[2].c.val],
+            [1.0, 1.0],
+            (T((shared, _IdParamEq(1, x[1]))), T((shared, _IdParamEq(1, x[2])))),
+        ),
+        NewtonRaphson(),
+    ).u
+    @test f_jac([2.0, 5.0]) ≈ [2.0, 10.0] atol = 1.0e-10
+    @test ForwardDiff.jacobian(f_jac, [2.0, 5.0]) ≈ [1.0 0.0; 0.0 2.0] atol = 1.0e-10
+
+    f_jac5(x) = solve(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - p[1].c.val, u[2] - 2 * p[2].c.val],
+            [1.0, 1.0],
+            (T((shared, _IdParam5(1, 0, 0, 0, x[1]))), T((shared, _IdParam5(1, 0, 0, 0, x[2])))),
+        ),
+        NewtonRaphson(),
+    ).u
+    @test ForwardDiff.jacobian(f_jac5, [2.0, 5.0]) ≈ [1.0 0.0; 0.0 2.0] atol = 1.0e-10
+end
+
+@testset "SubArray with Base.OneTo indices during reinit" begin
+    d = ForwardDiff.Dual{:t}(2.0, 1.0)
+    prob = NonlinearProblem{false}((u, p) -> u .- sum(p), [1.0], view([d, d], Base.OneTo(2)))
+    cache = init(prob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(solve!(cache))
+    reinit!(cache; p = [3.0, 4.0])
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u[1] isa ForwardDiff.Dual{:t, Float64, 1}
+    @test ForwardDiff.value(sol.u[1]) ≈ 7.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol.u[1], 1) ≈ 0.0 atol = 1.0e-10
 end
