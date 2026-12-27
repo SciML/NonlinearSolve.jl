@@ -1,5 +1,7 @@
 [deps]
+AllocCheck = "9b6a8646-10ed-4001-bbdc-1d2f46dfbb1a"
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
+JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
 NonlinearSolveBase = "be0214bd-f91f-a760-ac4e-3421ce2b2da0"
 NonlinearSolveQuasiNewton = "9a2c21bd-3a47-402d-9113-8faf9a0ee114"
 Pkg = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"
@@ -11,7 +13,9 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 NonlinearSolveBase = {path = "../../../NonlinearSolveBase"}
 
 [compat]
+AllocCheck = "0.2"
 Aqua = "0.8"
+JET = "0.9, 0.10, 0.11, 0.12, 0.13"
 NonlinearSolveBase = "2.20"
 NonlinearSolveQuasiNewton = "1.12"
 Pkg = "1.10"

@@ -152,8 +152,7 @@ end
     BroydenLowRankInitialization(alpha, threshold::Val)
 
 An initialization for `LimitedMemoryBroyden` that uses a low rank approximation of the
-Jacobian. The low rank updates to the Jacobian matrix corresponds to what SciPy calls
-["simple"](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.broyden2.html#scipy-optimize-broyden2).
+inverse Jacobian. The update rule determines how to reduce the rank at capacity.
 """
 @concrete struct BroydenLowRankInitialization <: AbstractJacobianInitialization
     alpha

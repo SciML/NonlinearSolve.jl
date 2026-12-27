@@ -16,6 +16,9 @@ algs = (
         init_jacobian = Val(:true_jacobian_diagonal)
     ),
     "LimitedMemoryBroyden" => LimitedMemoryBroyden(),
+    "LimitedMemoryBroyden (SVD)" => LimitedMemoryBroyden(;
+        threshold = 2, reduction_method = Val(:svd), to_retain = 1
+    ),
 )
 
 problems = (
