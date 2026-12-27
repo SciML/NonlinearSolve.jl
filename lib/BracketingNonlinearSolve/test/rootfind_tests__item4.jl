@@ -698,3 +698,54 @@ end
         @test sol_b.u ≈ sqrt(2.0) atol = 1.0e-10
     end
 end
+
+
+@testset "Constant interval residual with nested non-standard inner tag" begin
+    d = Dual{:sym}(2.0, Partials((1.0,)))
+    r = ForwardDiff.derivative(
+        x -> solve(IntervalNonlinearProblem{false}((t, p) -> t - 1.0, (0.0, 3.0), (; a = x)), ModAB()).u,
+        d,
+    )
+    @test r isa Dual{:sym, Float64, 1}
+    @test ForwardDiff.value(r) ≈ 0.0 atol = 1.0e-10
+    @test ForwardDiff.partials(r, 1) ≈ 0.0 atol = 1.0e-10
+end
+
+@testset "Three-level nested interval Dual with non-standard middle tag" begin
+    for T1 in (Tag{:iv1, Float64}, :iv1_sym)
+        T2 = Tag{:iv2, Float64}
+        D2 = Dual{T2, Float64, 1}
+        Dm = Dual{:ivmid, D2, 1}
+        D1 = Dual{T1, Dm, 1}
+        d3 = D1(
+            Dm(
+                D2(4.0, Partials((1.0,))),
+                Partials((D2(1.0, Partials((0.0,))),)),
+            ),
+            Partials(
+                (
+                    Dm(
+                        D2(1.0, Partials((0.0,))),
+                        Partials((D2(0.0, Partials((0.0,))),)),
+                    ),
+                )
+            ),
+        )
+        sol = solve(
+            IntervalNonlinearProblem{false}((t, _) -> t^2 - d3, (0.0, 5.0)),
+            ModAB();
+            abstol = 1.0e-13,
+        )
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u isa D1
+        u = sol.u
+        @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.value(u))) ≈ 2.0 atol = 1.0e-10
+        @test partials(ForwardDiff.value(ForwardDiff.value(u)), 1) ≈ 0.25 atol = 1.0e-10
+        @test ForwardDiff.value(partials(ForwardDiff.value(u), 1)) ≈ 0.25 atol = 1.0e-10
+        @test ForwardDiff.value(ForwardDiff.value(partials(u, 1))) ≈ 0.25 atol = 1.0e-10
+        @test partials(partials(ForwardDiff.value(u), 1), 1) ≈ -1 / 32 atol = 1.0e-10
+        @test partials(ForwardDiff.value(partials(u, 1)), 1) ≈ -1 / 32 atol = 1.0e-10
+        @test ForwardDiff.value(partials(partials(u, 1), 1)) ≈ -1 / 32 atol = 1.0e-10
+        @test partials(partials(partials(u, 1), 1), 1) ≈ 3 / 256 atol = 1.0e-10
+    end
+end

@@ -50,7 +50,7 @@ run_qa(
         #     jacobian, partials, pickchunksize, value
         #   DiffResults: DiffResult
         #   ForwardDiff.Chunk is documented and computes the configured default batch width.
-        #   Base: add_sum;  Core(.Compiler): Compiler, return_type;  LinearAlgebra: inv!
+        #   Base: ReshapedArray, add_sum;  Core(.Compiler): Compiler, return_type;  LinearAlgebra: inv!
         #   FunctionWrappers: FunctionWrapper
         #   NonlinearSolveBase(.Utils/.InternalAPI): additional_incompatible_backend_check,
         #     condition_number, get_raw_f, get_u, linsolve_workspace,
@@ -66,7 +66,7 @@ run_qa(
                 :set_mooncakeoriginator_if_mooncake, :specialization,
                 :AbstractConfig, :Chunk, :DiffResult, :Dual, :Partials, :Tag, :can_dual,
                 :derivative, :gradient, :jacobian,
-                :partials, :pickchunksize, :value, :add_sum, :Compiler, :SimpleVector, :return_type, :inv!,
+                :partials, :pickchunksize, :value, :ReshapedArray, :add_sum, :Compiler, :SimpleVector, :return_type, :inv!,
                 :FunctionWrapper, :additional_incompatible_backend_check, :condition_number,
                 :get_raw_f, :get_u, :linsolve_workspace, :is_extension_loaded,
                 :make_sparse, :init_similar_array!!,

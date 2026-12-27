@@ -3893,3 +3893,102 @@ end
     end
     @test r ≈ expected_d1 atol = 1.0e-10
 end
+
+
+@testset "Mixed-precision Duals sharing one non-standard inner tag" begin
+    D32 = ForwardDiff.Dual{:s, Float32, 1}
+    D64 = ForwardDiff.Dual{:s, Float64, 1}
+    Tout = ForwardDiff.Tag{:out, Float64}
+    a = ForwardDiff.Dual{Tout}(
+        D64(1.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((D64(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    lb = ForwardDiff.Dual{Tout}(
+        D32(2.0f0, ForwardDiff.Partials((1.0f0,))),
+        ForwardDiff.Partials((D32(1.0f0, ForwardDiff.Partials((0.0f0,))),)),
+    )
+    sol_b = solve(
+        NonlinearProblem{false}((u, p) -> u .^ 2 .- p.a, [2.5], (; a); lb = [lb], ub = [10.0]),
+        NewtonRaphson(),
+    )
+    @test sol_b.retcode == SciMLBase.ReturnCode.Stalled
+    @test sol_b.u isa Vector{ForwardDiff.Dual{Tout, ForwardDiff.Dual{:s, Float64, 1}, 1}}
+    u_b = sol_b.u[1]
+    @test ForwardDiff.value(ForwardDiff.value(u_b)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u_b), 1) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u_b, 1)) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_b, 1), 1) ≈ 0.0 atol = 1.0e-10
+
+    D32_2 = ForwardDiff.Dual{:s2, Float32, 1}
+    D64_2 = ForwardDiff.Dual{:s2, Float64, 1}
+    Tout_2 = ForwardDiff.Tag{:out2, Float64}
+    a2 = ForwardDiff.Dual{Tout_2}(
+        D64_2(2.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((D64_2(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    u0_2 = ForwardDiff.Dual{Tout_2}(
+        D32_2(1.0f0, ForwardDiff.Partials((1.0f0,))),
+        ForwardDiff.Partials((D32_2(1.0f0, ForwardDiff.Partials((0.0f0,))),)),
+    )
+    sol_s = solve(
+        NonlinearProblem{false}((u, p) -> [zero(u[1] + p.a)], [u0_2], (; a = a2)),
+        Broyden();
+        postcondition = (u, up, p, c) -> u,
+    )
+    @test SciMLBase.successful_retcode(sol_s)
+    @test sol_s.u isa Vector{ForwardDiff.Dual{Tout_2, ForwardDiff.Dual{:s2, Float64, 1}, 1}}
+    u_s = sol_s.u[1]
+    @test ForwardDiff.value(ForwardDiff.value(u_s)) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u_s), 1) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u_s, 1)) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_s, 1), 1) ≈ 0.0 atol = 1.0e-10
+end
+
+@testset "Constant residuals with nested non-standard inner tags" begin
+    d = ForwardDiff.Dual{:sym}(2.0, 1.0)
+    r_vec = ForwardDiff.derivative(
+        x -> only(solve(NonlinearProblem{false}((u, p) -> u .- 1.0, [1.0], (; a = x)), NewtonRaphson()).u),
+        d,
+    )
+    @test r_vec isa ForwardDiff.Dual{:sym, Float64, 1}
+    @test ForwardDiff.value(r_vec) ≈ 0.0 atol = 1.0e-10
+    @test ForwardDiff.partials(r_vec, 1) ≈ 0.0 atol = 1.0e-10
+
+    r_sc = ForwardDiff.derivative(
+        x -> solve(NonlinearProblem{false}((u, p) -> u - 1.0, 1.0, (; a = x)), SimpleNewtonRaphson()).u,
+        d,
+    )
+    @test r_sc isa ForwardDiff.Dual{:sym, Float64, 1}
+    @test ForwardDiff.value(r_sc) ≈ 0.0 atol = 1.0e-10
+    @test ForwardDiff.partials(r_sc, 1) ≈ 0.0 atol = 1.0e-10
+end
+
+@testset "ReshapedArray parameters during reinit" begin
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:ra, Float64}, Float64, 1}
+    p_view = (; a = reshape(view([D(2.0, ForwardDiff.Partials((1.0,))), D(3.0, ForwardDiff.Partials((0.0,)))], 1:2), 2, 1))
+    prob = NonlinearProblem{false}((u, p) -> u .^ 2 .- vec(p.a), [1.0, 1.0], p_view)
+    cache = init(prob, Broyden())
+    @test SciMLBase.successful_retcode(solve!(cache))
+    reinit!(cache; p = (; a = reshape(view([4.0, 9.0], 1:2), 2, 1)))
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value.(sol.u) ≈ [2.0, 3.0] atol = 1.0e-10
+    @test ForwardDiff.partials.(sol.u, 1) ≈ [0.0, 0.0] atol = 1.0e-10
+
+    # Plain Matrix reinit into ReshapedArray template
+    reinit!(cache; p = (; a = reshape([16.0, 25.0], 2, 1)))
+    sol_mat = solve!(cache)
+    @test SciMLBase.successful_retcode(sol_mat)
+    @test ForwardDiff.value.(sol_mat.u) ≈ [4.0, 5.0] atol = 1.0e-10
+    @test ForwardDiff.partials.(sol_mat.u, 1) ≈ [0.0, 0.0] atol = 1.0e-10
+
+    # reshape(transpose(...), 2, 1) variant
+    p_tr = (; a = reshape(transpose([D(2.0, ForwardDiff.Partials((1.0,))) D(3.0, ForwardDiff.Partials((0.0,)))]), 2, 1))
+    cache_tr = init(NonlinearProblem{false}((u, p) -> u .^ 2 .- vec(p.a), [1.0, 1.0], p_tr), Broyden())
+    @test SciMLBase.successful_retcode(solve!(cache_tr))
+    reinit!(cache_tr; p = (; a = reshape(transpose([4.0 9.0]), 2, 1)))
+    sol_tr = solve!(cache_tr)
+    @test SciMLBase.successful_retcode(sol_tr)
+    @test ForwardDiff.value.(sol_tr.u) ≈ [2.0, 3.0] atol = 1.0e-10
+    @test ForwardDiff.partials.(sol_tr.u, 1) ≈ [0.0, 0.0] atol = 1.0e-10
+end

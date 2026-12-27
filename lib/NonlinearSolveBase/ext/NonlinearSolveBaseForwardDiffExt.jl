@@ -199,11 +199,12 @@ Utils.value(x::AbstractArray{<:Dual}) = Utils.value.(x)
 
 struct _UnorderableDual end
 
-struct _StrippedIntervalF{T, F, P}
+struct _StrippedIntervalF{T, N, F, P}
     f::F
     p::P
 end
-_StrippedIntervalF{T}(f::F, p::P) where {T, F, P} = _StrippedIntervalF{T, F, P}(f, p)
+_StrippedIntervalF{T, N}(f::F, p::P) where {T, N, F, P} =
+    _StrippedIntervalF{T, N, F, P}(f, p)
 
 @inline _make_partials(::Type{V}, ::Tuple{}) where {V} = ForwardDiff.Partials{0, V}(())
 @inline _make_partials(::Type, t::Tuple) = ForwardDiff.Partials(t)
@@ -218,8 +219,6 @@ function _strip_tag_type(v::Val{T}, x::Dual{S}) where {T, S}
 end
 _strip_tag_type(::Val{T}, x) where {T} = x
 
-(s::_StrippedIntervalF{T})(t, _) where {T} = _strip_tag_type(Val(T), s.f(t, s.p))
-
 function _safe_promote_dual(::Type{D1}, ::Type{D2}) where {D1 <: Dual, D2 <: Dual}
     D1 === D2 && return D1
     try
@@ -227,6 +226,23 @@ function _safe_promote_dual(::Type{D1}, ::Type{D2}) where {D1 <: Dual, D2 <: Dua
     catch
         return _UnorderableDual
     end
+end
+
+@inline function _zero_partials_val(x, ::Val{N}) where {N}
+    z = zero(x)
+    return _make_partials(typeof(x), ntuple(_ -> z, Val(N)))
+end
+
+@inline _wrap_unorderable_t(::Val, ::Val, t) = t
+@inline _wrap_unorderable_t(::Val{T}, ::Val, t::Dual{T}) where {T} = t
+@inline function _wrap_unorderable_t(::Val{T}, ::Val{N}, t::Dual) where {T, N}
+    return _safe_promote_dual(Dual{T, Float64, 1}, typeof(t)) === _UnorderableDual ?
+        Dual{T}(t, _zero_partials_val(t, Val(N))) : t
+end
+
+function (s::_StrippedIntervalF{T, N})(t, _) where {T, N}
+    t_eval = _wrap_unorderable_t(Val(T), Val(N), t)
+    return _strip_tag_type(Val(T), s.f(t_eval, s.p))
 end
 
 # Whether values of type `T` carry ForwardDiff Duals:
@@ -1537,11 +1553,15 @@ _has_symbol_tag(::Type{Dual{T, V, N}}) where {T, V, N} =
     _is_nonstandard_tag(T) || _has_symbol_tag(V)
 _has_symbol_tag(::Type) = false
 
+_tag_skeleton(::Type{Dual{T, V, N}}) where {T, V, N} = Dual{T, _tag_skeleton(V), 1}
+_tag_skeleton(::Type) = Float64
+
 struct _SanitizeSymbolTags end
 function (s::_SanitizeSymbolTags)(x::Dual{T, V, N}) where {T, V, N}
     v = s(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(s, Tuple(ForwardDiff.partials(x))))
-    T_new = _is_nonstandard_tag(T) ? typeof(ForwardDiff.Tag(_SafeTag{T}(), typeof(v))) : T
+    T_new = _is_nonstandard_tag(T) ?
+        typeof(ForwardDiff.Tag(_SafeTag{T}(), _tag_skeleton(typeof(v)))) : T
     return Dual{T_new}(v, ps)
 end
 (::_SanitizeSymbolTags)(x) = x
@@ -1925,17 +1945,13 @@ function _root_partials(
         (u0_ad === nothing ? ad_prob.u0 : u0_ad)
     if need_san
         rest = _RestoreSymbolTags()
-        if postcondition !== nothing
-            u0_work = u0 === nothing ? nothing : (GC.@preserve u0 _map_duals(san, u0))
-            post_cache_work = _sanitize_post_cache(san, post_cache)
-            ps_work = _implicit_partials(
-                Jᵤ, resid, u_work, d_work, u0_work, dual, dual_p,
-                ad_prob, alg, postcondition, post_cache_work
-            )
-            return _restore_partials(rest, ps_work)
-        end
-        resid = GC.@preserve resid _map_duals(rest, resid)
-        Jᵤ = GC.@preserve Jᵤ _map_duals(rest, Jᵤ)
+        u0_work = u0 === nothing ? nothing : (GC.@preserve u0 _map_duals(san, u0))
+        post_cache_work = postcondition === nothing ? nothing : _sanitize_post_cache(san, post_cache)
+        ps_work = _implicit_partials(
+            Jᵤ, resid, u_work, d_work, u0_work, dual, dual_p,
+            ad_prob, alg, postcondition, post_cache_work
+        )
+        return _restore_partials(rest, ps_work)
     end
     return _implicit_partials(
         Jᵤ, resid, u, d, u0, dual, dual_p, ad_prob, alg, postcondition, post_cache
@@ -2475,6 +2491,20 @@ function _lift_permuted_dims(template::PermutedDimsArray, p::AbstractArray, st::
     )
 end
 
+function _lift_reshaped_array(template::Base.ReshapedArray, p::AbstractArray, st::_LiftState)
+    if p isa Base.ReshapedArray
+        return reshape(_lift_to_dual_p(parent(template), parent(p), st), size(p))
+    end
+    p_parent = if ndims(parent(template)) == 1
+        vec(collect(p))
+    elseif length(p) == length(parent(template))
+        reshape(collect(p), size(parent(template)))
+    else
+        collect(p)
+    end
+    return reshape(_lift_to_dual_p(parent(template), p_parent, st), size(p))
+end
+
 function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
     haskey(template, k) && return _lift_to_dual_p(template[k], v, st)
     if v isa V && !(v isa Number && _dual_type(V) !== Nothing)
@@ -2527,6 +2557,8 @@ function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T
         return _lift_subarray(template, p, st)
     elseif template isa PermutedDimsArray && p isa AbstractArray
         return _lift_permuted_dims(template, p, st)
+    elseif template isa Base.ReshapedArray && p isa AbstractArray
+        return _lift_reshaped_array(template, p, st)
     elseif template isa AbstractArray
         if eltype(T) <: Number
             return convert(T, p)
@@ -3083,17 +3115,17 @@ end
 end
 
 function _interval_secant_solve(
-        primal::F, prob::IntervalNonlinearProblem, d::Dual{T, V}, t1, t2, input_d, args...;
+        primal::F, prob::IntervalNonlinearProblem, d::Dual{T, V, N}, t1, t2, input_d, args...;
         kwargs...
-    ) where {F, T, V}
+    ) where {F, T, V, N}
     f_orig = prob.f
     # Unwrap `IntervalNonlinearFunction` so `newprob` avoids nested function wrappers,
     # keeping Julia 1.10 inference and zero-allocation fast paths intact.
     raw_f = f_orig isa SciMLBase.AbstractSciMLFunction ? f_orig.f : f_orig
     # `p` may hold Duals, so it is captured instead of passed as a parameter.
-    f_stripped = _StrippedIntervalF{T}(raw_f, prob.p)
+    f_stripped = _StrippedIntervalF{T, N}(raw_f, prob.p)
     jac_stripped = SciMLBase.has_jac(f_orig) ?
-        _StrippedIntervalF{T}(f_orig.jac, prob.p) : nothing
+        _StrippedIntervalF{T, N}(f_orig.jac, prob.p) : nothing
     st1, st2 = _strip_tag(d, t1), _strip_tag(d, t2)
     t_lo, t_hi = minmax(st1, st2)
     newprob = IntervalNonlinearProblem{false}(
@@ -3132,7 +3164,7 @@ function _interval_secant_solve(
         u_stripped = _strip_tspan_only_duals(u, d_src_p, d_src_f)
         u_eval = u_stripped isa Dual &&
             _safe_promote_dual(typeof(d), typeof(u_stripped)) === _UnorderableDual ?
-            Dual{_dual_tag(d)}(u_stripped) : u_stripped
+            Dual{T}(u_stripped, _zero_partials_val(u_stripped, Val(N))) : u_stripped
     end
     f_at_root = if !has_T_in_src && u_eval isa Dual
         f_probe = f_orig(_strip_all_duals(u_stripped), prob.p)
@@ -3326,15 +3358,16 @@ function InternalAPI.forwarddiff_init(
     unbounded = !hasproperty(ad_prob, :lb) || (ad_prob.lb === nothing && ad_prob.ub === nothing)
     has_custom_linsolve = _has_custom_linsolve(alg_in)
     has_custom_ad_tag = _has_custom_ad_tag(alg_in)
-    has_primal_jac_prototype = hasfield(typeof(ad_prob.f), :jac_prototype) &&
+    target_dual = promote_type(eltype(newprob.u0), typeof(d))
+    has_incompatible_jac_prototype = hasfield(typeof(ad_prob.f), :jac_prototype) &&
         ad_prob.f.jac_prototype !== nothing &&
-        !SciMLBase.isdualtype(eltype(ad_prob.f.jac_prototype))
-    has_primal_resid_prototype = hasfield(typeof(ad_prob.f), :resid_prototype) &&
+        eltype(ad_prob.f.jac_prototype) !== target_dual
+    has_incompatible_resid_prototype = hasfield(typeof(ad_prob.f), :resid_prototype) &&
         ad_prob.f.resid_prototype !== nothing &&
-        !SciMLBase.isdualtype(eltype(ad_prob.f.resid_prototype))
+        eltype(ad_prob.f.resid_prototype) !== target_dual
     native = primal !== init && prob isa NonlinearProblem &&
         unbounded && !has_custom_linsolve && !has_custom_ad_tag &&
-        !has_primal_jac_prototype && !has_primal_resid_prototype &&
+        !has_incompatible_jac_prototype && !has_incompatible_resid_prototype &&
         ad_prob.p isa Union{NamedTuple, Tuple} &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
