@@ -1881,3 +1881,202 @@ end
     @test res_mc.vals[1] === 4.0
     @test res_mc.vals[2] === res_mc
 end
+
+mutable struct MutNodeR6
+    val::Any
+    next::Any
+end
+SciMLStructures.isscimlstructure(::MutNodeR6) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, n::MutNodeR6) =
+    (n.val, v -> MutNodeR6(v, n.next), true)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, n::MutNodeR6) =
+    (n.next, v -> MutNodeR6(n.val, v), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, n::MutNodeR6, v) = MutNodeR6(v, n.next)
+SciMLStructures.replace(::SciMLStructures.Constants, n::MutNodeR6, v) = MutNodeR6(n.val, v)
+
+mutable struct MutCyclicSciML2R6
+    a::Vector{Any}
+    b::Vector{Any}
+end
+SciMLStructures.isscimlstructure(::MutCyclicSciML2R6) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::MutCyclicSciML2R6) =
+    (s.a, v -> MutCyclicSciML2R6(v, s.b), true)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, s::MutCyclicSciML2R6) =
+    (s.b, v -> MutCyclicSciML2R6(s.a, v), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::MutCyclicSciML2R6, v) =
+    MutCyclicSciML2R6(v, s.b)
+SciMLStructures.replace(::SciMLStructures.Constants, s::MutCyclicSciML2R6, v) =
+    MutCyclicSciML2R6(s.a, v)
+
+@testset "Unsized pointer fields alongside Any containers" begin
+    sol_sym = solve(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.data[1]], [1.0], (; mode = :fast, data = Any[4.0]),
+        ),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(sol_sym)
+    @test only(sol_sym.u) ≈ 2.0 atol = 1.0e-10
+
+    sol_str = solve(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.data[:a]], [1.0],
+            (; label = "abc", data = Dict{Symbol, Any}(:a => 4.0)),
+        ),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(sol_str)
+    @test only(sol_str.u) ≈ 2.0 atol = 1.0e-10
+
+    sol_sc = solve(
+        NonlinearProblem{false}(
+            (u, p) -> u^2 - p.vals[1], 1.0, (; mode = :fast, vals = Any[4.0]),
+        ),
+        SimpleNewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(sol_sc)
+    @test sol_sc.u ≈ 2.0 atol = 1.0e-10
+
+    mem = Memory{Float64}(undef, 1)
+    mem[1] = 4.0
+    for extra_field in (:fast, "abc", Core.svec(1, 2), Base, mem)
+        p_mix = (; tag = extra_field, data = Any[4.0])
+        sol_m = solve(NonlinearProblem((u, p) -> [u[1]^2 - p.data[1]], [1.0], p_mix), NewtonRaphson())
+        @test SciMLBase.successful_retcode(sol_m)
+        @test only(sol_m.u) ≈ 2.0 atol = 1.0e-10
+    end
+
+    d_unsized = ForwardDiff.Dual{:unsized}(4.0, 1.0)
+    sol_d = solve(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.x[1]], [1.0], (; mode = :fast, x = [d_unsized], extra = Any[1.0]),
+        ),
+        Broyden(),
+    )
+    @test SciMLBase.successful_retcode(sol_d)
+    @test ForwardDiff.value(only(sol_d.u)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_d.u), 1) ≈ 0.25 atol = 1.0e-10
+end
+
+@testset "Nested AD tag ordering with outer u0 or lb/ub" begin
+    d_flat = ForwardDiff.derivative(4.0) do a
+        ForwardDiff.derivative(2.0) do b
+            prob = NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [one(b)], [a])
+            only(solve(prob, NewtonRaphson()).u) * b
+        end
+    end
+    @test d_flat isa Float64
+    @test d_flat ≈ 0.25 atol = 1.0e-10
+
+    d_scalar = ForwardDiff.derivative(4.0) do a
+        ForwardDiff.derivative(2.0) do b
+            prob = NonlinearProblem{false}((u, p) -> u^2 - p.a, one(b), (; a))
+            solve(prob, SimpleNewtonRaphson()).u * b
+        end
+    end
+    @test d_scalar isa Float64
+    @test d_scalar ≈ 0.25 atol = 1.0e-10
+
+    d_nlls_lb = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            prob = NonlinearLeastSquaresProblem(
+                (u, p) -> [u[1] - p.a, u[2] - 0.5], [1.0, 4.0], (; a);
+                lb = [0.0, b], ub = [10.0, 10.0],
+            )
+            sol = solve(prob, GaussNewton())
+            sol.u[1] * sol.u[2]
+        end
+    end
+    @test d_nlls_lb isa Float64
+    @test d_nlls_lb ≈ 1.0 atol = 1.0e-8
+
+    d_rankdef = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a]
+            jac(u, p) = [1.0 0.0; 2.0 0.0]
+            prob = NonlinearLeastSquaresProblem(
+                NonlinearFunction(residual; jac), [1.0 + zero(b), b], (; a),
+            )
+            sol = solve(prob, GaussNewton())
+            sol.u[1] * sol.u[2]
+        end
+    end
+    @test d_rankdef isa Float64
+    @test d_rankdef ≈ 1.0 atol = 1.0e-8
+end
+
+@testset "Full-rank postcondition tangents on vector and scalar NonlinearProblem" begin
+    d_oop = ForwardDiff.derivative(2.0) do a
+        f(u, p) = [u[1] - p.a, u[2] - 1.0]
+        post(u, prev, p, cache) = [u[1], 3 * p.a]
+        solve(NonlinearProblem(f, [1.0, 0.0], (; a)), NewtonRaphson(); postcondition = post).u[2]
+    end
+    @test d_oop ≈ 3.0 atol = 1.0e-10
+
+    d_iip = ForwardDiff.derivative(2.0) do a
+        f!(du, u, p) = (du[1] = u[1] - p.a; du[2] = u[2] - 1.0; nothing)
+        post!(u, prev, p, cache) = (u[2] = 3 * p.a; nothing)
+        solve(NonlinearProblem(f!, [1.0, 0.0], (; a)), NewtonRaphson(); postcondition = post!).u[2]
+    end
+    @test d_iip ≈ 3.0 atol = 1.0e-10
+
+    d_init = ForwardDiff.derivative(2.0) do a
+        f(u, p) = [u[1] - p.a, u[2] - 1.0]
+        post(u, prev, p, cache) = [u[1], 3 * p.a]
+        solve!(
+            init(NonlinearProblem(f, [1.0, 0.0], (; a)), NewtonRaphson(); postcondition = post),
+        ).u[2]
+    end
+    @test d_init ≈ 3.0 atol = 1.0e-10
+
+    d_sc = ForwardDiff.derivative(2.0) do a
+        post(u, prev, p, cache) = 3 * p.a
+        solve(
+            NonlinearProblem{false}((u, p) -> u - p.a, 1.0, (; a)),
+            NewtonRaphson(); postcondition = post,
+        ).u
+    end
+    @test d_sc ≈ 3.0 atol = 1.0e-10
+end
+
+@testset "Bounded NonlinearProblem with active Dual bounds" begin
+    d_no_p = ForwardDiff.derivative(2.0) do x
+        prob = NonlinearProblem(
+            (u, p) -> [u[1] - 0.5], [3.0 + zero(x)]; lb = [x], ub = [10.0 * one(x)],
+        )
+        only(solve(prob, TrustRegion()).u)
+    end
+    @test d_no_p ≈ 1.0 atol = 1.0e-8
+
+    d_with_p = ForwardDiff.derivative(2.0) do x
+        prob = NonlinearProblem(
+            (u, p) -> [u[1] - 0.5], [3.0 + zero(x)], (; a = x); lb = [x], ub = [10.0 * one(x)],
+        )
+        only(solve(prob, TrustRegion()).u)
+    end
+    @test d_with_p ≈ 1.0 atol = 1.0e-8
+end
+
+@testset "Mutable cyclic SciMLStructures direct and multi-portion cycles" begin
+    d = ForwardDiff.Dual{:cyc_r6}(4.0, 1.0)
+    n1 = MutNodeR6(d, nothing)
+    n2 = MutNodeR6(1.0, n1)
+    n1.next = n2
+    res_n = NonlinearSolveBase.nodual_value(n1)
+    @test res_n.val === 4.0
+    @test res_n.next.val === 1.0
+    @test res_n.next.next === res_n
+
+    s2 = MutCyclicSciML2R6(Any[d], Any[1.0])
+    push!(s2.a, s2)
+    push!(s2.b, s2)
+    ss = NonlinearSolveBase.nodual_value(s2)
+    @test ss.a[1] === 4.0
+    @test ss.b[1] === 1.0
+    @test ss.a[2] === ss
+    @test ss.b[2] === ss
+
+    @test NonlinearSolveBase._primal_real_value(
+        Complex(ForwardDiff.Dual{:cplx_val_r6}(1.0e-8, 1.0), ForwardDiff.Dual{:cplx_val_r6}(0.0, 0.0)),
+    ) === 1.0e-8
+end

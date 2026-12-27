@@ -68,8 +68,9 @@ function _primal_real_type(::Type{T}) where {T}
 end
 
 function _primal_real_value(x::Number)
-    v = Utils.value(x)
-    return v === x ? x : _primal_real_value(v)
+    r = real(x)
+    v = Utils.value(r)
+    return v === r ? r : _primal_real_value(v)
 end
 _primal_real_value(x) = x
 

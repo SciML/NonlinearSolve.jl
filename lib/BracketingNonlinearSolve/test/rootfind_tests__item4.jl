@@ -441,3 +441,27 @@ end
         @test (@allocated solve(prob_mix, alg)) == 0
     end
 end
+
+@testset "IntervalNonlinearProblem with Symbol fields and nested Symbol-tagged closure" begin
+    sol_sym = solve(
+        IntervalNonlinearProblem{false}(
+            (t, p) -> t^2 - p.vals[1], (0.0, 5.0), (; mode = :fast, vals = Any[4.0]),
+        ),
+        ModAB(),
+    )
+    @test SciMLBase.successful_retcode(sol_sym)
+    @test sol_sym.u ≈ 2.0 atol = 1.0e-10
+
+    D2 = ForwardDiff.Dual{:ivc2, Float64, 1}
+    D1 = ForwardDiff.Dual{:ivc1, D2, 1}
+    d = D1(
+        D2(4.0, Partials((1.0,))),
+        Partials((D2(1.0, Partials((0.0,))),)),
+    )
+    prob = IntervalNonlinearProblem{false}((t, _) -> t^2 - d, (0.0, 5.0))
+    u = solve(prob, ModAB(); abstol = 1.0e-13).u
+    @test ForwardDiff.value(ForwardDiff.value(u)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u), 1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u, 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u, 1), 1) ≈ -1 / 32 atol = 1.0e-10
+end

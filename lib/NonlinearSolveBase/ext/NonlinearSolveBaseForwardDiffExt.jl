@@ -311,10 +311,18 @@ _combine_dual(_, b) = b
 @inline function _is_ptr_words(@nospecialize(TU::DataType))
     isconcretetype(TU) && isstructtype(TU) && !ismutabletype(TU) || return false
     nf = fieldcount(TU)
-    (nf > 0 && sizeof(TU) == nf * sizeof(UInt)) || return false
+    w = sizeof(UInt)
+    (nf > 0 && sizeof(TU) == nf * w) || return false
     for i in 1:nf
+        fieldoffset(TU, i) == (i - 1) * w || return false
         F = fieldtype(TU, i)
-        (F === Any || (isconcretetype(F) && sizeof(F) == sizeof(UInt))) || return false
+        if isbitstype(F)
+            sizeof(F) == w || return false
+        elseif F isa Union
+            return false
+        elseif isconcretetype(F) && isstructtype(F) && !ismutabletype(F)
+            sizeof(F) == w || return false
+        end
     end
     return true
 end
@@ -964,26 +972,69 @@ const FD_PORTIONS = (
     SciMLStructures.Constants(), SciMLStructures.Caches(), SciMLStructures.Input(),
 )
 
+function _alloc_cyclic_sciml(x)
+    for portion in FD_PORTIONS
+        hasmethod(SciMLStructures.canonicalize, Tuple{typeof(portion), typeof(x)}) || continue
+        buf, repack, _ = SciMLStructures.canonicalize(portion, x)
+        shell = repack(buf)
+        shell !== x && typeof(shell) === typeof(x) && return shell
+        if hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(x), typeof(buf)})
+            shell2 = SciMLStructures.replace(portion, x, buf)
+            shell2 !== x && typeof(shell2) === typeof(x) && return shell2
+        end
+    end
+    return x
+end
+
+function _finish_mutable_sciml!(x, out, st::_MapState)
+    if haskey(st.memo, x)
+        shell = st.memo[x]
+        if typeof(shell) === typeof(out) && ismutable(shell) && shell !== out
+            for i in 1:fieldcount(typeof(out))
+                isdefined(out, i) || continue
+                v = getfield(out, i)
+                if !isdefined(shell, i) || getfield(shell, i) !== v
+                    setfield!(shell, i, v)
+                end
+            end
+            return shell::typeof(out)
+        end
+    end
+    st.memo[x] = out
+    return out
+end
+
 function _map_duals(g::G, x, state = nothing) where {G}
     SciMLStructures.isscimlstructure(x) && _has_duals(x) || return x
     # Keep `isbits` `SciMLStructures` (e.g. scalar/SVector structs) allocation-free.
     isbitstype(typeof(x)) && return _map_portions(g, x, FD_PORTIONS, state)
-    # Bypass memo lookup for a top-level call so return type inference stays concrete
-    # while still sharing a `_MapState` across portions (e.g. `SP2(v, v)`).
+    # Bypass memo lookup for a top-level immutable call so return type inference stays
+    # concrete while still sharing a `_MapState` across portions (e.g. `SP2(v, v)`).
     if state === nothing
         st = _MapState()
-        out = _map_portions(g, x, FD_PORTIONS, st)
-        if ismutabletype(typeof(x)) && haskey(st.memo, x)
-            cyc = st.memo[x]
-            typeof(cyc) === typeof(out) && return cyc::typeof(out)
+        ismutabletype(typeof(x)) || return _map_portions(g, x, FD_PORTIONS, st)
+        push!(st.active, x)
+        out = try
+            _map_portions(g, x, FD_PORTIONS, st)
+        finally
+            delete!(st.active, x)
         end
-        return out
+        return _finish_mutable_sciml!(x, out, st)
     end
     if ismutable(x)
         haskey(state.memo, x) && return state.memo[x]
-        out_mut = _map_portions(g, x, FD_PORTIONS, state)
-        state.memo[x] = out_mut
-        return out_mut
+        if x in state.active
+            shell = _alloc_cyclic_sciml(x)
+            state.memo[x] = shell
+            return shell
+        end
+        push!(state.active, x)
+        out_mut = try
+            _map_portions(g, x, FD_PORTIONS, state)
+        finally
+            delete!(state.active, x)
+        end
+        return _finish_mutable_sciml!(x, out_mut, state)
     end
     return _imm_memo_call(state, x) do s
         c0 = state.changes
@@ -1104,6 +1155,26 @@ function _strip_bound_for_tag(b, d_outer, need_san::Bool)
     return need_san ? (GC.@preserve b_u _map_duals(_SanitizeSymbolTags(), b_u)) : b_u
 end
 
+function _merge_outer_dual(d_cur, d_other)
+    d_other isa Dual || return d_cur
+    d_cur isa Dual || return d_other
+    _same_tag(d_cur, d_other) && return d_cur
+    d_comb = _combine_dual(d_cur, d_other)
+    return d_comb isa Dual ? d_comb : d_cur
+end
+
+function _problem_outer_dual(prob)
+    d = _dual_zero(prob.p)
+    d = _merge_outer_dual(d, _dual_zero(prob.u0))
+    hasfield(typeof(prob), :lb) && (d = _merge_outer_dual(d, _dual_zero_bounds(prob)))
+    return d
+end
+
+@inline function _has_tag_in_container(d::Dual, x)
+    dx = _dual_zero(x)
+    return dx isa Dual && _same_tag(d, dx)
+end
+
 function _primal_problem(prob)
     d_p = _dual_zero(prob.p)
     d_u = _dual_zero(prob.u0)
@@ -1112,18 +1183,14 @@ function _primal_problem(prob)
     d_lb = has_bounds ? _dual_zero(prob.lb) : false
     d_ub = has_bounds ? _dual_zero(prob.ub) : false
     (d_lb isa _UnorderableDual || d_ub isa _UnorderableDual) && return nothing
-    d_outer = d_p isa Dual ? d_p : d_u
+    d_outer = _merge_outer_dual(d_p, d_u)
     if has_bounds
         d_b = _combine_dual(d_lb, d_ub)
         d_b isa _UnorderableDual && return nothing
-        if d_outer isa Dual && d_b isa Dual
-            d_outer = _combine_dual(d_outer, d_b)
-        elseif !(d_outer isa Dual)
-            d_outer = d_b
-        end
+        d_outer = _merge_outer_dual(d_outer, d_b)
     end
     d_outer isa _UnorderableDual && return nothing
-    if d_p isa Dual
+    if d_p isa Dual && (!(d_outer isa Dual) || _same_tag(d_outer, d_p))
         p = _strip_duals(prob.p)
         _is_stripped(prob.p, p) || return nothing
     else
@@ -1206,22 +1273,18 @@ function _dual_zero_bounds(prob)
     return _combine_dual(_dual_zero(prob.lb), _dual_zero(prob.ub))
 end
 
-# Partials of the root `sol.u` with respect to the Duals in `p` (or NLLS bounds), whose
+# Partials of the root `sol.u` with respect to the Duals in `p` (or bounds), whose
 # primal is `values_p`.
 function _root_partials(
         prob, sol, p, values_p, u = sol.u, postcondition = nothing, d_hint = nothing
     )
     # ForwardDiff tags created here do not match the wrapper signatures.
     ad_prob = _unwrap_f(prob)
-    d = _dual_zero(p)
-    d_b_outer = d_hint isa Dual ? d_hint : _dual_zero_bounds(ad_prob)
-    if !(d isa Dual)
-        d = d_b_outer
-    elseif d_b_outer isa Dual && _safe_promote_dual(typeof(d), typeof(d_b_outer)) === typeof(d_b_outer)
-        d = d_b_outer
-    end
+    d_p = _dual_zero(p)
+    d = d_hint isa Dual ? _merge_outer_dual(d_hint, d_p) :
+        _merge_outer_dual(d_p, _dual_zero_bounds(ad_prob))
     V = typeof(ForwardDiff.value(d))
-    need_san = _has_symbol_tag(V)
+    need_san = _has_symbol_tag(V) || _has_symbol_tag(eltype(u))
     san = _SanitizeSymbolTags()
     if need_san
         d_work = san(d)
@@ -1234,15 +1297,21 @@ function _root_partials(
         u_work = u
         values_p_work = values_p
     end
-    if ad_prob isa NonlinearLeastSquaresProblem
+    V_tag = eltype(u_work) <: Dual ?
+        (V_work <: Dual ? promote_type(V_work, eltype(u_work)) : eltype(u_work)) : V_work
+    has_dual_bounds = hasfield(typeof(ad_prob), :lb) &&
+        (_has_duals(ad_prob.lb) || _has_duals(ad_prob.ub))
+    use_projected_vjp = ad_prob isa NonlinearLeastSquaresProblem || has_dual_bounds
+    if use_projected_vjp
         lb_u = _strip_bound_for_tag(ad_prob.lb, d, need_san)
         ub_u = _strip_bound_for_tag(ad_prob.ub, d, need_san)
-        prob_u = _with_bounds(ad_prob, lb_u, ub_u)
-        fn_u = NonlinearSolveBase.nlls_generate_vjp_function(prob_u, sol, u_work)
-        T_retag = typeof(ForwardDiff.Tag(fn_u, V_work))
+        vjp_prob_u = ad_prob isa NonlinearLeastSquaresProblem ?
+            _with_bounds(ad_prob, lb_u, ub_u) :
+            NonlinearLeastSquaresProblem(ad_prob.f, ad_prob.u0, ad_prob.p; lb = lb_u, ub = ub_u)
+        fn_u = NonlinearSolveBase.nlls_generate_vjp_function(vjp_prob_u, sol, u_work)
+        T_retag = typeof(ForwardDiff.Tag(fn_u, V_tag))
         retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}() : RetagDual{T_retag, typeof(d)}()
-        if (ad_prob.lb !== nothing && _has_duals(ad_prob.lb)) ||
-                (ad_prob.ub !== nothing && _has_duals(ad_prob.ub))
+        if has_dual_bounds
             d_lb = _dual_zero(ad_prob.lb)
             d_ub = _dual_zero(ad_prob.ub)
             lb_raw = ad_prob.lb
@@ -1253,20 +1322,27 @@ function _root_partials(
             ub_p = d_ub isa Dual && _same_tag(d, d_ub) ?
                 (GC.@preserve ub_raw _map_duals(retag, ub_raw)) :
                 (need_san ? (GC.@preserve ub_raw _map_duals(san, ub_raw)) : ub_raw)
-            prob_p = _with_bounds(ad_prob, lb_p, ub_p)
-            fn_p = NonlinearSolveBase.nlls_generate_vjp_function(prob_p, sol, u_work)
+            vjp_prob_p = ad_prob isa NonlinearLeastSquaresProblem ?
+                _with_bounds(ad_prob, lb_p, ub_p) :
+                NonlinearLeastSquaresProblem(ad_prob.f, ad_prob.u0, ad_prob.p; lb = lb_p, ub = ub_p)
+            fn_p = NonlinearSolveBase.nlls_generate_vjp_function(vjp_prob_p, sol, u_work)
         else
             fn_p = fn_u
         end
+        prob_u = vjp_prob_u
     else
         prob_u = ad_prob
         fn_u = ad_prob.f
         fn_p = ad_prob.f
-        T_retag = typeof(ForwardDiff.Tag(fn_u, V_work))
+        T_retag = typeof(ForwardDiff.Tag(fn_u, V_tag))
         retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}() : RetagDual{T_retag, typeof(d)}()
     end
-    dual = retag(d)
-    dual_p = GC.@preserve p _map_duals(retag, p)
+    dual = V_tag === V_work ? retag(d) :
+        Dual{T_retag}(
+            zero(V_tag),
+            ForwardDiff.Partials(ntuple(_ -> zero(V_tag), Val(_dual_npartials(d)))),
+        )
+    dual_p = _has_tag_in_container(d, p) ? (GC.@preserve p _map_duals(retag, p)) : values_p_work
     resid = if SciMLBase.isinplace(ad_prob)
         du = Utils.safe_similar(u_work, promote_type(eltype(u_work), typeof(dual)))
         fn_p(du, u_work, dual_p)
@@ -1291,21 +1367,20 @@ end
 function _implicit_partials(
         Jᵤ, resid, u::Number, d::Dual{T, V, N}, u0, dual, dual_p, prob, postcondition
     ) where {T, V, N}
-    if iszero(Jᵤ)
-        if postcondition !== nothing
-            u0_partials = _has_tag_duals(d, u0) ?
-                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0, j), Val(N))) :
-                zero(ForwardDiff.partials(d))
-            u_post = _apply_postcondition_dual(postcondition, prob, u, u0_partials, dual, dual_p)
-            if u_post !== nothing && _has_tag_duals(dual, u_post)
-                return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual, u_post, j), Val(N)))
-            end
-        end
-        if _has_tag_duals(d, u0)
-            return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0, j), Val(N)))
+    u_partials = if iszero(Jᵤ)
+        _has_tag_duals(d, u0) ?
+            ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0, j), Val(N))) :
+            zero(ForwardDiff.partials(d))
+    else
+        ForwardDiff.Partials(ntuple(j -> -(Jᵤ \ _partial_for_tag(dual, resid, j)), Val(N)))
+    end
+    if postcondition !== nothing
+        u_post = _apply_postcondition_dual(postcondition, prob, u, u_partials, dual, dual_p)
+        if u_post !== nothing
+            return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual, u_post, j), Val(N)))
         end
     end
-    return ForwardDiff.Partials(ntuple(j -> -(Jᵤ \ ForwardDiff.partials(resid, j)), Val(N)))
+    return u_partials
 end
 
 function _partials_from_matrix(z, ::Val{N}) where {N}
@@ -1316,15 +1391,16 @@ end
 function _implicit_partials(
         Jᵤ, resid, u, d::Dual{T, V, N}, u0, dual, dual_p, prob, postcondition
     ) where {T, V, N}
-    Jₚ = hcat(ntuple(j -> vec(map(r -> ForwardDiff.partials(r, j), resid)), Val(N))...)
+    Jₚ = hcat(ntuple(j -> vec(map(r -> _partial_for_tag(dual, r, j), resid)), Val(N))...)
     z0 = NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jₚ)
     z = _apply_u0_kernel_partials(Jᵤ, z0, d, u0)
     if postcondition !== nothing
         u_partials = _partials_from_matrix(z, Val(N))
         u_post = _apply_postcondition_dual(postcondition, prob, u, u_partials, dual, dual_p)
         if u_post !== nothing
-            return _partials_from_matrix(
-                _apply_u0_kernel_partials(Jᵤ, z0, dual, u_post), Val(N)
+            return map(
+                x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual, x, j), Val(N))),
+                vec(u_post),
             )
         end
     end
@@ -1436,17 +1512,16 @@ function _u0_only_partials(
     Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn, u_work, values_p_work)
     need_san && (Jᵤ = GC.@preserve Jᵤ _map_duals(_RestoreSymbolTags(), Jᵤ))
     if u isa Number
-        if iszero(Jᵤ)
-            u0_p = ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, ad_prob.u0, j), Val(N)))
-            if postcondition !== nothing
-                u_post = _apply_postcondition_dual(postcondition, ad_prob, u, u0_p, d, values_p)
-                if u_post !== nothing && _has_tag_duals(d, u_post)
-                    return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u_post, j), Val(N)))
-                end
+        u_p = iszero(Jᵤ) ?
+            ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, ad_prob.u0, j), Val(N))) :
+            zero(ForwardDiff.Partials(ntuple(_ -> zero(u), Val(N))))
+        if postcondition !== nothing
+            u_post = _apply_postcondition_dual(postcondition, ad_prob, u, u_p, d, values_p)
+            if u_post !== nothing
+                return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u_post, j), Val(N)))
             end
-            return u0_p
         end
-        return zero(ForwardDiff.partials(d))
+        return u_p
     end
     z0 = zeros(eltype(u), length(u), N)
     z = _apply_u0_kernel_partials(Jᵤ, z0, d, ad_prob.u0)
@@ -1467,11 +1542,13 @@ function _build_dual_solution(
         prob, alg, sol, p, values_p, d, u = sol.u;
         alias_u0::Bool = false, postcondition = nothing
     )
+    has_p_tag = _has_tag_in_container(d, p)
+    has_bound_tag = hasfield(typeof(prob), :lb) && (
+        _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
+    )
     partials = if sol.retcode == SciMLBase.ReturnCode.InitialFailure
         _zero_partials(u, d)
-    elseif _has_duals(p) || (
-            prob isa NonlinearLeastSquaresProblem && (_has_duals(prob.lb) || _has_duals(prob.ub))
-        )
+    elseif has_p_tag || has_bound_tag
         _root_partials(prob, sol, p, values_p, u, postcondition, d)
     elseif !(prob isa IntervalNonlinearProblem) && _has_tag_duals(d, prob.u0)
         _u0_only_partials(prob, sol, values_p, d, u, postcondition)
@@ -1714,15 +1791,8 @@ struct _FallbackInitialized{P}
 end
 
 function _refresh_dual(d, ad_prob)
-    d_post = _dual_zero(ad_prob.p)
-    d_u0 = _dual_zero(ad_prob.u0)
-    d_b = _dual_zero_bounds(ad_prob)
-    d_out = d_post isa Dual ? d_post : (d_u0 isa Dual ? d_u0 : (d_b isa Dual ? d_b : d))
-    if d_out isa Dual && d_b isa Dual &&
-            _safe_promote_dual(typeof(d_out), typeof(d_b)) === typeof(d_b)
-        return d_b
-    end
-    return d_out
+    d_out = _problem_outer_dual(ad_prob)
+    return d_out isa Dual ? d_out : d
 end
 
 function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
@@ -1882,7 +1952,10 @@ function _interval_time_derivative(f_orig, p, u, f_at_root, t_lo, t_hi)
     hi_val = U(_strip_all_duals(t_hi))
     scale = max(abs(u_val), one(U))
     tol = sqrt(eps(U))
-    eval_f(t) = _strip_tag(f_at_root, f_orig(t, p))
+    wrap_t = u isa Dual && _safe_promote_dual(typeof(f_at_root), typeof(u)) === _UnorderableDual
+    eval_f(t) = _strip_tag(
+        f_at_root, f_orig(wrap_t ? Dual{_dual_tag(f_at_root)}(t) : t, p)
+    )
 
     # Unbracketed solvers (e.g. `Muller`) can converge outside `[lo_val, hi_val]`.
     if u_val < lo_val || u_val > hi_val
@@ -1984,11 +2057,13 @@ function _interval_secant_solve(
         _run_primal(primal, solve, newprob, args...; kwargs...)
     end
     u = sol.u
-    f_at_root = f_orig(u, prob.p)
+    u_eval = u isa Dual && _safe_promote_dual(typeof(d), typeof(u)) === _UnorderableDual ?
+        Dual{_dual_tag(d)}(u) : u
+    f_at_root = f_orig(u_eval, prob.p)
     alg = alg_in === nothing ? sol.alg : alg_in
     if _same_tag(d, f_at_root)
         dfdt = (is_newton_bracket && jac_stripped !== nothing) ?
-            _strip_tag(f_at_root, f_orig.jac(u, prob.p)) :
+            _strip_tag(f_at_root, f_orig.jac(u_eval, prob.p)) :
             _interval_time_derivative(f_orig, prob.p, u, f_at_root, t_lo, t_hi)
         partials = (!iszero(dfdt) && isfinite(dfdt)) ?
             -ForwardDiff.partials(f_at_root) / dfdt : zero(ForwardDiff.partials(f_at_root))

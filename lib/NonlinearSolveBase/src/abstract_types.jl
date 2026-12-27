@@ -70,7 +70,7 @@ module InternalAPI
     field of a user-defined struct, takes the standard path. This path also preserves
     differentiation through the solver when only `u0` carries Duals or when the residual
     captures Duals. Capture detection inspects the callable's stored fields without
-    evaluating it. Bounds are treated as fixed when computing implicit sensitivities.
+    evaluating it. Dual bounds are differentiated through the projected stationarity equation.
     """
     forwarddiff_solve(args...; kwargs...) = nothing
 
