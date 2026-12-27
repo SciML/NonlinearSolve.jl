@@ -1097,14 +1097,19 @@ end
     @test iszero(ForwardDiff.partials(only(sol_cached.u), 1))
 end
 
-@testset "Complex u0 + flat Dual p throws ArgumentError" begin
+@testset "Complex u0 + flat Dual p falls back cleanly" begin
     f_c(u, p) = [u[1] - p[1]]
     jac_c(u, p) = reshape([one(u[1])], 1, 1)
     for alg in (NewtonRaphson(), Broyden(), nothing)
         prob = NonlinearProblem(
             NonlinearFunction(f_c; jac = jac_c), [1.0 + 1.0im], [ForwardDiff.Dual{:c}(2.0, 1.0)]
         )
-        @test_throws ArgumentError solve(prob, alg)
+        sol = solve(prob, alg)
+        @test SciMLBase.successful_retcode(sol)
+        @test ForwardDiff.value(real(only(sol.u))) ≈ 2.0 atol = 1.0e-10
+        @test ForwardDiff.partials(real(only(sol.u)), 1) ≈ 1.0 atol = 1.0e-10
+        @test ForwardDiff.value(imag(only(sol.u))) ≈ 0.0 atol = 1.0e-10
+        @test ForwardDiff.partials(imag(only(sol.u)), 1) ≈ 0.0 atol = 1.0e-10
     end
 end
 
@@ -2912,4 +2917,179 @@ end
     @test ForwardDiff.value(lifted_cyc[:a]) === 4.0
     @test ForwardDiff.partials(lifted_cyc[:a], 1) === 0.0
     @test lifted_cyc[:self] === lifted_cyc
+end
+
+@testset "Flat Dual parameters fall back cleanly without legacy hijack" begin
+    # Repro A: captured Dual with flat p = [x]
+    for run in (
+            p -> only(solve(p).u),
+            p -> only(solve!(init(p)).u),
+            p -> only(solve(p, FastShortcutNonlinearPolyalg()).u),
+            p -> only(solve(p, NewtonRaphson()).u),
+            p -> only(solve!(init(p, NewtonRaphson())).u),
+            p -> only(solve(p, Broyden()).u),
+            p -> only(solve(p, DFSane()).u),
+            p -> only(solve(p, SimpleNewtonRaphson()).u),
+        )
+        d = ForwardDiff.derivative(2.0) do x
+            f(u, p) = u .^ 2 .- p .- x
+            prob = NonlinearProblem{false}(f, [1.0 + zero(x)], [x])
+            return run(prob)
+        end
+        @test d ≈ 0.5 atol = 1.0e-10
+    end
+
+    # Repro B: complex state with analytic Jacobian and flat p = [x]
+    f_c(u, p) = [u[1] - p[1]]
+    jac_c(u, p) = reshape([one(u[1])], 1, 1)
+    for run in (
+            p -> real(only(solve(p).u)),
+            p -> real(only(solve!(init(p)).u)),
+            p -> real(only(solve(p, NewtonRaphson()).u)),
+            p -> real(only(solve!(init(p, NewtonRaphson())).u)),
+        )
+        d = ForwardDiff.derivative(2.0) do x
+            prob = NonlinearProblem(NonlinearFunction(f_c; jac = jac_c), [1.0 + 1.0im], [x])
+            return run(prob)
+        end
+        @test d ≈ 1.0 atol = 1.0e-10
+    end
+
+    # Repro C: postcondition capturing Dual with flat p = [x]
+    d_post = ForwardDiff.derivative(2.0) do x
+        f(u, p) = u .- p
+        post(u_new, u_old, p, cache) = u_new .+ x
+        prob = NonlinearProblem{false}(f, [1.0], [x]; postcondition = post)
+        return only(solve(prob).u)
+    end
+    @test d_post isa Float64
+    @test d_post ≈ 2.0 atol = 1.0e-10
+end
+
+@testset "Postcondition sensitivities honor cache, Transformed bounds, and support" begin
+    # Case 3a: cache === nothing (initial guess) vs cache !== nothing (iterate commit)
+    f(u, p) = u .- p.a
+    post_clamp(u_new, u_old, p, cache) =
+        cache === nothing ? clamp.(u_new, 0.0, 1.0) : clamp.(u_new, 0.0, 10.0)
+    for alg in (NewtonRaphson(), Broyden())
+        for run in (
+                prob -> only(solve(prob, alg; postcondition = post_clamp).u),
+                prob -> only(solve!(init(prob, alg; postcondition = post_clamp)).u),
+            )
+            d = ForwardDiff.derivative(3.0) do x
+                return run(NonlinearProblem{false}(f, [5.0], (; a = [x])))
+            end
+            @test d ≈ 1.0 atol = 1.0e-10
+        end
+    end
+
+    # Verify documented cache accessors work on the postcondition sensitivity cache
+    saw_cache = Ref(false)
+    function post_access(u_new, u_old, p, cache)
+        if cache !== nothing
+            @test NonlinearSolveBase.get_u(cache) !== nothing
+            @test NonlinearSolveBase.get_fu(cache) !== nothing
+            @test NonlinearSolveBase.get_nsteps(cache) >= 0
+            @test NonlinearSolveBase.get_abstol(cache) !== nothing
+            @test NonlinearSolveBase.get_reltol(cache) !== nothing
+            saw_cache[] = true
+        end
+        return u_new
+    end
+    d_acc = ForwardDiff.derivative(3.0) do x
+        return only(
+            solve(
+                NonlinearProblem{false}(f, [1.0], (; a = [x])),
+                NewtonRaphson(); postcondition = post_access,
+            ).u
+        )
+    end
+    @test saw_cache[]
+    @test d_acc ≈ 1.0 atol = 1.0e-10
+
+    # Case 3b: PostconditionSpace.Transformed with native-bounded BoundedTrustRegion()
+    f_rd(u, p) = [u[1] - p.a, 0.0]
+    jac_rd(u, p) = [1.0 0.0; 0.0 0.0]
+    post_tr = NonlinearSolveBase.PostconditionSpecifier(
+        (u_new, u_old, p, cache) -> [u_new[1], 2 * p.a];
+        space = NonlinearSolveBase.PostconditionSpace.Transformed,
+    )
+    d_btr = ForwardDiff.derivative(3.0) do x
+        prob = NonlinearProblem(
+            NonlinearFunction(f_rd; jac = jac_rd), [1.0, 1.0], (; a = x);
+            lb = [0.0, 0.0], ub = [10.0, 10.0],
+        )
+        return solve(prob, BoundedTrustRegion(); postcondition = post_tr).u[2]
+    end
+    @test d_btr ≈ 2.0 atol = 1.0e-10
+
+    # Case 3c: Unsupported postcondition with Silent verbosity leaves sensitivity untouched
+    post_shift(u_new, u_old, p, cache) = [u_new[1] + 5 * p.a]
+    v_silent = NonlinearVerbosity(
+        unsupported_postcondition = NonlinearSolveBase.SciMLLogging.Silent()
+    )
+    d_s = ForwardDiff.derivative(3.0) do x
+        return only(
+            solve(
+                NonlinearProblem{false}((u, p) -> [u[1] - p.a], [1.0], (; a = x)),
+                SimpleNewtonRaphson(); postcondition = post_shift, verbose = v_silent,
+            ).u
+        )
+    end
+    @test d_s ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "reinit! lifts plain arrays into SubArray and PermutedDimsArray templates" begin
+    d = ForwardDiff.Dual{:lift_view}(3.0, 1.0)
+    for (a_tmpl, p_plain, f_view) in (
+            (view([d], 1:1), (; a = [4.0]), (u, p) -> u .- p.a),
+            (view([d, d], :), (; a = [4.0, 5.0]), (u, p) -> u .- p.a),
+            (view([d d; d d], 1, :), (; a = [4.0, 5.0]), (u, p) -> u .- p.a),
+            (PermutedDimsArray([d d], (2, 1)), (; a = reshape([4.0, 5.0], 2, 1)), (u, p) -> u .- vec(p.a)),
+        )
+        u0 = fill(1.0, length(a_tmpl))
+        prob = NonlinearProblem{false}(f_view, u0, (; a = a_tmpl))
+        cache = init(prob, Broyden())
+        solve!(cache)
+        reinit!(cache; p = p_plain)
+        sol = solve!(cache)
+        @test SciMLBase.successful_retcode(sol)
+        @test ForwardDiff.value.(sol.u) ≈ vec(p_plain.a) atol = 1.0e-10
+        @test all(iszero, ForwardDiff.partials.(sol.u, 1))
+        @test typeof(cache.p.a) === typeof(a_tmpl)
+
+        reinit!(cache; p = cache.values_p)
+        sol2 = solve!(cache)
+        @test SciMLBase.successful_retcode(sol2)
+        @test typeof(cache.p.a) === typeof(a_tmpl)
+    end
+end
+
+@testset "BigFloat SVector Dual parameters preserve StaticArray type" begin
+    deriv = ForwardDiff.derivative(big(2.0)) do x
+        p = SVector{2}(x, 2x)
+        function f_sv(u, p)
+            p isa SVector || error("expected SVector, got $(typeof(p))")
+            return u .- p
+        end
+        return solve(
+            NonlinearProblem{false}(f_sv, SVector{2}(big(1.0), big(1.0)), p),
+            SimpleNewtonRaphson(),
+        ).u
+    end
+    @test deriv isa SVector{2, BigFloat}
+    @test deriv ≈ SVector{2, BigFloat}(big(1.0), big(2.0)) atol = big(1.0e-30)
+end
+
+@testset "Dual u0 with untyped Symbol-tagged Dual container in p" begin
+    D_u = ForwardDiff.Dual{ForwardDiff.Tag{:u0_untyped, Float64}, Float64, 1}
+    d_sym = ForwardDiff.Dual{:sym_untyped}(2.0, 1.0)
+    p = Any[d_sym]
+    prob = NonlinearProblem{false}((u, p) -> [u[1] - p[1]], [D_u(1.0, ForwardDiff.Partials((1.0,)))], p)
+    sol = solve(prob, NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol)
+    @test ForwardDiff.value(ForwardDiff.value(sol.u[1])) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(sol.u[1], 1)) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(sol.u[1]), 1) ≈ 0.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(sol.u[1], 1), 1) ≈ 0.0 atol = 1.0e-10
 end

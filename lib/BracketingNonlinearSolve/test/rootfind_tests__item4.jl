@@ -401,13 +401,14 @@ end
 
 @testset "Dual tspan zero-alloc inference, unorderable tags, and forward zero-width" begin
     D_iv = ForwardDiff.Dual{ForwardDiff.Tag{:p3, Float64}, Float64, 1}
+    alloc_solve(prob, alg) = @allocated solve(prob, alg)
     for alg in (ModAB(), Bisection())
         prob_iv = IntervalNonlinearProblem{false}(
             (u, p) -> u^2 - p, (D_iv(0.0, Partials((1.0,))), D_iv(2.0, Partials((1.0,)))), 2.0
         )
         sol_iv = @inferred solve(prob_iv, alg)
         @test SciMLBase.successful_retcode(sol_iv)
-        @test (@allocated solve(prob_iv, alg)) == 0
+        @test alloc_solve(prob_iv, alg) == 0
     end
 
     prob_unord = IntervalNonlinearProblem(
@@ -435,10 +436,11 @@ end
         (u, _) -> u^2 - p_d,
         (D_iv(0.0, Partials((0.0,))), D_iv(2.0, Partials((0.0,)))),
     )
+    alloc_solve(prob, alg) = @allocated solve(prob, alg)
     for alg in (ModAB(), Bisection(), NewtonBracket(ModAB()))
         sol_m = @inferred solve(prob_mix, alg)
         @test SciMLBase.successful_retcode(sol_m)
-        @test (@allocated solve(prob_mix, alg)) == 0
+        @test alloc_solve(prob_mix, alg) == 0
     end
 end
 

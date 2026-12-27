@@ -42,7 +42,7 @@ using NonlinearSolveBase: NonlinearSolveBase, AbstractNonlinearSolveAlgorithm,
     NewtonDescent, DampedNewtonDescent, GeodesicAcceleration,
     Dogleg, MoreTrustRegionDescent, AbstractDescentDirection, TrustRegionSubproblem,
     RobustTrustRegionLinsolve,
-    NonlinearSolveForwardDiffCache, NonlinearVerbosity, reused_jacobian,
+    NonlinearVerbosity, reused_jacobian,
     jacobian_computed_at_construction
 using SciMLOperators: SciMLOperators
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, NLStats, ReturnCode,
@@ -52,7 +52,7 @@ using SciMLLogging: @SciMLMessage, None, AbstractVerbosityPreset
 using SciMLJacobianOperators: VecJacOperator, JacVecOperator, StatefulJacobianOperator
 
 using FiniteDiff: FiniteDiff    # Default Finite Difference Method
-using ForwardDiff: ForwardDiff, Dual  # Default Forward Mode AD
+using ForwardDiff: ForwardDiff  # Default Forward Mode AD
 using Sobol: Sobol
 
 # `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
@@ -76,7 +76,6 @@ include("bounded_gauss_newton.jl")
 include("pseudo_transient.jl")
 include("poly_algs.jl")
 include("multistart.jl")
-include("forward_diff.jl")
 if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
     include("alg_specs.jl")
 end
