@@ -205,11 +205,15 @@ struct _StrippedIntervalF{T, F, P}
 end
 _StrippedIntervalF{T}(f::F, p::P) where {T, F, P} = _StrippedIntervalF{T, F, P}(f, p)
 
+@inline _make_partials(::Type{V}, ::Tuple{}) where {V} = ForwardDiff.Partials{0, V}(())
+@inline _make_partials(::Type, t::Tuple) = ForwardDiff.Partials(t)
+
 _strip_tag_type(::Val{T}, x::Dual{T}) where {T} = ForwardDiff.value(x)
 function _strip_tag_type(v::Val{T}, x::Dual{S}) where {T, S}
+    v_new = _strip_tag_type(v, ForwardDiff.value(x))
     return Dual{S}(
-        _strip_tag_type(v, ForwardDiff.value(x)),
-        ForwardDiff.Partials(map(p -> _strip_tag_type(v, p), Tuple(ForwardDiff.partials(x))))
+        v_new,
+        _make_partials(typeof(v_new), map(p -> _strip_tag_type(v, p), Tuple(ForwardDiff.partials(x))))
     )
 end
 _strip_tag_type(::Val{T}, x) where {T} = x
@@ -1511,7 +1515,7 @@ function _set_p(prob::ImmutableNonlinearProblem, p)
 end
 
 function _replace_u0_p(prob, u0, p)
-    if p isa AbstractDict
+    if p isa AbstractDict && prob.p isa AbstractDict
         newprob = u0 === prob.u0 ? prob : remake(prob; u0)
         return _set_p(newprob, p)
     end
@@ -1527,7 +1531,7 @@ _has_symbol_tag(::Type) = false
 struct _SanitizeSymbolTags end
 function (s::_SanitizeSymbolTags)(x::Dual{T, V, N}) where {T, V, N}
     v = s(ForwardDiff.value(x))
-    ps = ForwardDiff.Partials(map(s, Tuple(ForwardDiff.partials(x))))
+    ps = _make_partials(typeof(v), map(s, Tuple(ForwardDiff.partials(x))))
     T_new = T isa Symbol ? typeof(ForwardDiff.Tag(_SafeTag{T}(), typeof(v))) : T
     return Dual{T_new}(v, ps)
 end
@@ -1542,12 +1546,12 @@ end
 struct _RestoreSymbolTags end
 function (r::_RestoreSymbolTags)(x::Dual{ForwardDiff.Tag{_SafeTag{S}, W}, V, N}) where {S, W, V, N}
     v = r(ForwardDiff.value(x))
-    ps = ForwardDiff.Partials(map(r, Tuple(ForwardDiff.partials(x))))
+    ps = _make_partials(typeof(v), map(r, Tuple(ForwardDiff.partials(x))))
     return Dual{S}(v, ps)
 end
 function (r::_RestoreSymbolTags)(x::Dual{T, V, N}) where {T, V, N}
     v = r(ForwardDiff.value(x))
-    ps = ForwardDiff.Partials(map(r, Tuple(ForwardDiff.partials(x))))
+    ps = _make_partials(typeof(v), map(r, Tuple(ForwardDiff.partials(x))))
     return Dual{T}(v, ps)
 end
 (::_RestoreSymbolTags)(x) = x
@@ -1676,10 +1680,12 @@ _has_dual_tag(_, ::Type) = false
 
 _extract_tag_partial(::Type{T}, x::Dual{T}, j::Int) where {T} = ForwardDiff.partials(x, j)
 function _extract_tag_partial(::Type{T}, x::Dual{S, W, M}, j::Int) where {T, S, W, M}
+    v_out = _extract_tag_partial(T, ForwardDiff.value(x), j)
     return Dual{S}(
-        _extract_tag_partial(T, ForwardDiff.value(x), j),
-        ForwardDiff.Partials(
-            ntuple(k -> _extract_tag_partial(T, ForwardDiff.partials(x, k), j), Val(M))
+        v_out,
+        _make_partials(
+            typeof(v_out),
+            ntuple(k -> _extract_tag_partial(T, ForwardDiff.partials(x, k), j), Val(M)),
         ),
     )
 end
@@ -1704,7 +1710,7 @@ function _dual_leaf_norm(A)
 end
 
 function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N}
-    _has_tag_duals(d, u0) || return z
+    (N == 0 || !_has_tag_duals(d, u0)) && return z
     U0ₚ = hcat(ntuple(j -> vec(map(x -> _partial_for_tag(d, x, j), u0)), Val(N))...)
     nU0 = _dual_leaf_norm(U0ₚ)
     iszero(nU0) && return z
@@ -1744,8 +1750,10 @@ function _sanitize_post_cache(san, c)
     )
 end
 
-_restore_partials(rest, p::ForwardDiff.Partials) =
-    ForwardDiff.Partials(map(x -> GC.@preserve(x, _map_duals(rest, x)), Tuple(p)))
+function _restore_partials(rest, p::ForwardDiff.Partials{N, V}) where {N, V}
+    N == 0 && return ForwardDiff.Partials{0, typeof(_map_duals(rest, zero(V)))}(())
+    return ForwardDiff.Partials(map(x -> GC.@preserve(x, _map_duals(rest, x)), Tuple(p)))
+end
 _restore_partials(rest, ps::AbstractArray) = map(p -> _restore_partials(rest, p), ps)
 
 function _apply_postcondition_dual(
@@ -1786,6 +1794,7 @@ function _root_partials(
     d_p = _dual_zero(p)
     d = d_hint isa Dual ? _merge_outer_dual(d_hint, d_p) :
         _merge_outer_dual(d_p, _dual_zero_bounds(ad_prob))
+    _dual_npartials(d) == 0 && return _zero_partials(u, d)
     V = typeof(ForwardDiff.value(d))
     need_san = _has_symbol_tag(V) || _has_symbol_tag(eltype(u))
     san = _SanitizeSymbolTags()
@@ -1844,7 +1853,7 @@ function _root_partials(
     dual = V_tag === V_work ? retag(d) :
         Dual{T_retag}(
             zero(V_tag),
-            ForwardDiff.Partials(ntuple(_ -> zero(V_tag), Val(_dual_npartials(d)))),
+            _make_partials(V_tag, ntuple(_ -> zero(V_tag), Val(_dual_npartials(d)))),
         )
     dual_p = _has_tag_in_container(d, p) ? (GC.@preserve p _map_duals(retag, p)) : values_p_work
     resid = if SciMLBase.isinplace(ad_prob)
@@ -1880,6 +1889,7 @@ function _implicit_partials(
         Jᵤ, resid, u::Number, d::Dual{T, V, N}, u0, dual, dual_p, prob, alg,
         postcondition, post_cache
     ) where {T, V, N}
+    N == 0 && return _zero_partials(u, d)
     u_partials = if iszero(Jᵤ)
         _has_tag_duals(d, u0) ?
             ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0, j), Val(N))) :
@@ -1898,6 +1908,7 @@ function _implicit_partials(
     return u_partials
 end
 
+_partials_from_matrix(z, ::Val{0}) = fill(ForwardDiff.Partials{0, eltype(z)}(()), size(z, 1))
 function _partials_from_matrix(z, ::Val{N}) where {N}
     col(j) = ArrayInterface.can_setindex(z) ? view(z, :, j) : z[:, j]
     return map((zs...) -> -ForwardDiff.Partials(zs), ntuple(col, Val(N))...)
@@ -1907,6 +1918,7 @@ function _implicit_partials(
         Jᵤ, resid, u, d::Dual{T, V, N}, u0, dual, dual_p, prob, alg,
         postcondition, post_cache
     ) where {T, V, N}
+    N == 0 && return _zero_partials(u, d)
     Jₚ = hcat(ntuple(j -> vec(map(r -> _partial_for_tag(dual, r, j), resid)), Val(N))...)
     z0 = NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jₚ)
     z = _apply_u0_kernel_partials(Jᵤ, z0, d, u0)
@@ -2012,6 +2024,7 @@ function _u0_only_partials(
         prob, sol, values_p, d::Dual{T, V, N}, u, postcondition,
         alg = sol.alg, post_cache = nothing, u0_ad = nothing
     ) where {T, V, N}
+    N == 0 && return _zero_partials(u, d)
     ad_prob = _unwrap_f(prob)
     u0_val = u0_ad === nothing ? ad_prob.u0 : u0_ad
     d_vp = _dual_zero(values_p)
@@ -2891,12 +2904,16 @@ function _interval_secant_solve(
     end
     alg = alg_in === nothing ? sol.alg : alg_in
     if _same_tag(d, f_at_root)
-        # Non-NewtonBracket bracketing methods ignore `jac` by contract.
-        dfdt = (is_newton_bracket && jac_stripped !== nothing) ?
-            _strip_tag(f_at_root, f_orig.jac(u_eval, prob.p)) :
-            _interval_time_derivative(f_orig, prob.p, u_stripped, f_at_root, t_lo, t_hi)
-        partials = (!iszero(dfdt) && isfinite(dfdt)) ?
-            -ForwardDiff.partials(f_at_root) / dfdt : zero(ForwardDiff.partials(f_at_root))
+        partials = if _dual_npartials(f_at_root) == 0
+            zero(ForwardDiff.partials(f_at_root))
+        else
+            # Non-NewtonBracket bracketing methods ignore `jac` by contract.
+            dfdt = (is_newton_bracket && jac_stripped !== nothing) ?
+                _strip_tag(f_at_root, f_orig.jac(u_eval, prob.p)) :
+                _interval_time_derivative(f_orig, prob.p, u_stripped, f_at_root, t_lo, t_hi)
+            (!iszero(dfdt) && isfinite(dfdt)) ?
+                -ForwardDiff.partials(f_at_root) / dfdt : zero(ForwardDiff.partials(f_at_root))
+        end
         return SciMLBase.build_solution(
             prob, alg, _dual_or_nothing(u, partials, f_at_root), sol.resid;
             sol.retcode, sol.stats, sol.original, sol.trace,
@@ -2929,22 +2946,36 @@ function InternalAPI.forwarddiff_solve(
     d_f = _dual_zero(_unwrap_f(prob).f.f)
     input_d = _combine_dual(d_p, d_t)
     d = _combine_dual(input_d, d_f)
-    if d isa _UnorderableDual && d_t isa Dual && !(d_p isa Dual)
+    if d isa _UnorderableDual && d_t isa Dual && !(d_p isa _UnorderableDual)
         st1, st2 = _strip_all_duals(t1), _strip_all_duals(t2)
-        if d_f isa Dual
-            sol_f = _interval_secant_solve(
-                primal, prob, d_f, st1, st2, false, args...; kwargs...
+        d_pf = _combine_dual(d_p, d_f)
+        d_pf isa _UnorderableDual && return nothing
+        if d_pf isa Dual
+            if !(d_f isa Dual) && d_p isa Dual && _same_tag(d_pf, d_p)
+                prob_st = IntervalNonlinearProblem(prob.f, (st1, st2), prob.p; prob.kwargs...)
+                newprob = _primal_problem(prob_st)
+                if newprob !== nothing
+                    sol = _run_primal(primal, solve, newprob, args...; kwargs...)
+                    alg_in = extract_alg(
+                        args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs
+                    )
+                    alg = alg_in === nothing ? sol.alg : alg_in
+                    return _build_dual_solution(prob, alg, sol, prob.p, newprob.p, d_pf)
+                end
+            end
+            sol_pf = _interval_secant_solve(
+                primal, prob, d_pf, st1, st2, d_p, args...; kwargs...
             )
-            if !(sol_f.u isa Dual)
+            if !(sol_pf.u isa Dual)
                 partials = zero(ForwardDiff.partials(d_t))
                 return SciMLBase.build_solution(
-                    prob, sol_f.alg, _dual_or_nothing(sol_f.u, partials, d_t), sol_f.resid;
-                    sol_f.retcode, sol_f.stats, sol_f.original, sol_f.trace,
-                    left = _dual_or_nothing(sol_f.left, partials, d_t),
-                    right = _dual_or_nothing(sol_f.right, partials, d_t)
+                    prob, sol_pf.alg, _dual_or_nothing(sol_pf.u, partials, d_t), sol_pf.resid;
+                    sol_pf.retcode, sol_pf.stats, sol_pf.original, sol_pf.trace,
+                    left = _dual_or_nothing(sol_pf.left, partials, d_t),
+                    right = _dual_or_nothing(sol_pf.right, partials, d_t)
                 )
             end
-            return sol_f
+            return sol_pf
         end
         return _interval_secant_solve(primal, prob, d_t, t1, t2, d_t, args...; kwargs...)
     end

@@ -3422,3 +3422,74 @@ end
     @test d_imm ≈ 0.25 atol = 1.0e-10
     @test d_nl ≈ 0.25 atol = 1.0e-10
 end
+
+import SymbolicIndexingInterface
+@testset "Symbolic Dict parameter override with Dual values" begin
+    sc = SymbolicIndexingInterface.SymbolCache([:u], [:a, :b])
+    fn = NonlinearFunction((u, p) -> [u[1]^2 - p[1] - p[2]]; sys = sc)
+    prob = NonlinearProblem(fn, [1.0], [1.0, 2.0])
+    expected = 1 / (2 * sqrt(5.0))
+
+    for run in (
+            p -> only(solve(prob, NewtonRaphson(); p).u),
+            p -> only(solve!(init(prob, NewtonRaphson(); p)).u),
+            p -> only(solve(prob, SimpleNewtonRaphson(); p).u),
+            p -> only(solve(prob, Broyden(); p).u),
+        )
+        g = ForwardDiff.derivative(a -> run(Dict(:a => a)), 3.0)
+        @test g ≈ expected atol = 1.0e-10
+    end
+
+    g_u0 = ForwardDiff.derivative(3.0) do a
+        only(solve(prob, NewtonRaphson(); u0 = [2.0], p = Dict(:a => a)).u)
+    end
+    @test g_u0 ≈ expected atol = 1.0e-10
+
+    # Non-symbolic Dict prob.p continues to replace by key
+    prob_d = NonlinearProblem((u, p) -> [u[1]^2 - p[:a]], [1.0], Dict(:a => 2.0))
+    g_d = ForwardDiff.derivative(4.0) do a
+        only(solve(prob_d, NewtonRaphson(); p = Dict(:a => a)).u)
+    end
+    @test g_d ≈ 0.25 atol = 1.0e-10
+end
+
+@testset "Zero-partial Dual parameters and states" begin
+    d0 = ForwardDiff.Dual{:z}(2.0)
+    expected = sqrt(2.0)
+
+    sol_sc_p = solve(NonlinearProblem((u, p) -> [u[1]^2 - p], [1.0], d0), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_sc_p)
+    @test sol_sc_p.u[1] isa ForwardDiff.Dual{:z, Float64, 0}
+    @test ForwardDiff.value(sol_sc_p.u[1]) ≈ expected atol = 1.0e-10
+
+    sol_vec_p = solve(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], [d0]), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_vec_p)
+    @test sol_vec_p.u[1] isa ForwardDiff.Dual{:z, Float64, 0}
+    @test ForwardDiff.value(sol_vec_p.u[1]) ≈ expected atol = 1.0e-10
+
+    sol_nt_p = solve(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.0], (; a = d0)), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_nt_p)
+    @test sol_nt_p.u[1] isa ForwardDiff.Dual{:z, Float64, 0}
+    @test ForwardDiff.value(sol_nt_p.u[1]) ≈ expected atol = 1.0e-10
+
+    c_z = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.0], (; a = d0)), NewtonRaphson())
+    sol_init_z = solve!(c_z)
+    @test SciMLBase.successful_retcode(sol_init_z)
+    @test sol_init_z.u[1] isa ForwardDiff.Dual{:z, Float64, 0}
+    @test ForwardDiff.value(sol_init_z.u[1]) ≈ expected atol = 1.0e-10
+
+    sol_simple = solve(NonlinearProblem((u, p) -> u^2 - p, 1.0, d0), SimpleNewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_simple)
+    @test sol_simple.u isa ForwardDiff.Dual{:z, Float64, 0}
+    @test ForwardDiff.value(sol_simple.u) ≈ expected atol = 1.0e-10
+
+    sol_u0_only = solve(NonlinearProblem((u, p) -> [u[1]^2 - p], [d0], 2.0), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_u0_only)
+    @test sol_u0_only.u[1] isa ForwardDiff.Dual{:z, Float64, 0}
+    @test ForwardDiff.value(sol_u0_only.u[1]) ≈ expected atol = 1.0e-10
+
+    g_empty = ForwardDiff.gradient(Float64[]) do θ
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - 2.0], [1.0], θ), NewtonRaphson()).u)
+    end
+    @test g_empty == Float64[]
+end

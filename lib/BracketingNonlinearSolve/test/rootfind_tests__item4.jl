@@ -416,7 +416,10 @@ end
         (ForwardDiff.Dual{:t}(0.0, 1.0), ForwardDiff.Dual{:t}(5.0, 1.0)),
         ForwardDiff.Dual{:p}(2.0, 1.0),
     )
-    @test_throws ForwardDiff.DualMismatchError solve(prob_unord, Bisection())
+    sol_unord = solve(prob_unord, Bisection())
+    @test sol_unord.u isa ForwardDiff.Dual{:p, Float64, 1}
+    @test ForwardDiff.value(sol_unord.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_unord.u, 1) ≈ 1.0 atol = 1.0e-10
 
     d_zw_fwd = ForwardDiff.derivative(0.5) do p
         function f(t, _)
@@ -631,4 +634,42 @@ end
         solve(prob, ModAB()).u
     end
     @test g ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+end
+
+@testset "Zero-partial Dual in IntervalNonlinearProblem" begin
+    d0 = Dual{:z}(2.0)
+    sol_p = solve(IntervalNonlinearProblem((u, p) -> u^2 - p, (0.0, 3.0), d0), ModAB())
+    @test SciMLBase.successful_retcode(sol_p)
+    @test sol_p.u isa Dual{:z, Float64, 0}
+    @test ForwardDiff.value(sol_p.u) ≈ sqrt(2.0) atol = 1.0e-10
+
+    sol_cap = solve(
+        IntervalNonlinearProblem((u, _) -> u^2 - d0, (0.0, 3.0)), ModAB()
+    )
+    @test SciMLBase.successful_retcode(sol_cap)
+    @test sol_cap.u isa Dual{:z, Float64, 0}
+    @test ForwardDiff.value(sol_cap.u) ≈ sqrt(2.0) atol = 1.0e-10
+end
+
+@testset "Unorderable Dual in p and tspan for IntervalNonlinearProblem" begin
+    d_a = Dual{:a}(2.0, Partials((1.0,)))
+    d_b = Dual{:b}(0.0, Partials((1.0,)))
+    expected = 1 / (2 * sqrt(2.0))
+
+    for alg in (ModAB(), Brent(), NewtonBracket(ModAB()))
+        sol_sc = solve(
+            IntervalNonlinearProblem((u, p) -> u^2 - p, (d_b, 5.0 + d_b), d_a), alg
+        )
+        @test sol_sc.u isa Dual{:a, Float64, 1}
+        @test ForwardDiff.value(sol_sc.u) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.partials(sol_sc.u, 1) ≈ expected atol = 1.0e-10
+
+        sol_nt = solve(
+            IntervalNonlinearProblem((u, p) -> u^2 - p.a, (d_b, 5.0 + d_b), (; a = d_a)),
+            alg,
+        )
+        @test sol_nt.u isa Dual{:a, Float64, 1}
+        @test ForwardDiff.value(sol_nt.u) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.partials(sol_nt.u, 1) ≈ expected atol = 1.0e-10
+    end
 end
