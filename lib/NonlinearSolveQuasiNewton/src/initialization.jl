@@ -113,6 +113,7 @@ function inverse_jacobian_workspace(initialization::InitializedApproximateJacobi
             initialization.structure isa FullStructure &&
             J isa AbstractMatrix{<:Union{AbstractFloat, Complex{<:AbstractFloat}}} &&
             size(J, 1) == size(J, 2) &&
+            !ArrayInterface.has_sparsestruct(J) &&
             (J isa SMatrix || ArrayInterface.can_setindex(J))
         return DirectIdentityInverse(), J
     end
@@ -121,18 +122,16 @@ end
 
 invert_initialized_jacobian!(workspace, J) = Utils.linsolve_identity!!(workspace, J)
 
-inverse_identity_entry(x) = iszero(x) ? zero(x) : inv(x)
-
 function invert_initialized_jacobian!(::DirectIdentityInverse, J)
     isempty(J) && return J
     # IdentityInitialization rewrites the whole seed before a reset.
     if ArrayInterface.fast_scalar_indexing(J)
         α = J[firstindex(J, 1), firstindex(J, 2)]
         isfinite(α) || return Utils.linsolve_identity!!(nothing, J)
-        return Utils.make_identity!!(J, inverse_identity_entry(α))
+        return Utils.make_identity!!(J, Utils.safe_inv(α))
     end
     all(isfinite, J) || return Utils.linsolve_identity!!(nothing, J)
-    return J .= inverse_identity_entry.(J)
+    return J .= Utils.safe_inv.(J)
 end
 
 """

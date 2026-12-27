@@ -1,5 +1,6 @@
 using NonlinearSolveQuasiNewton, LinearSolve, SciMLBase, StaticArrays, Test
 using LinearAlgebra: Diagonal
+using SparseArrays: SparseMatrixCSC, sparsevec
 
 f(u, p) = u .* u .- p
 
@@ -30,6 +31,22 @@ f(u, p) = u .* u .- p
         @test SciMLBase.successful_retcode(sol)
         @test sol.u ≈ fill(sqrt(3.0f0), 2)
     end
+end
+
+@testset "Sparse state uses a dense inverse" begin
+    u0 = sparsevec([1.0, 1.0])
+    p = sparsevec([2.0, 3.0])
+    cache = init(NonlinearProblem(f, u0, p), Broyden(; alpha = 2.0))
+    SciMLBase.step!(cache)
+    @test !(cache.J isa SparseMatrixCSC)
+    @test cache.u ≈ u0 .- f(u0, p) ./ 2
+    old_u = copy(cache.u)
+    SciMLBase.step!(cache; recompute_jacobian = true)
+    @test !(cache.J isa SparseMatrixCSC)
+    @test cache.u ≈ old_u .- f(old_u, p) ./ 2
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ sqrt.(p)
 end
 
 @testset "Default alpha, zero alpha, and explicit inverse solver" begin
