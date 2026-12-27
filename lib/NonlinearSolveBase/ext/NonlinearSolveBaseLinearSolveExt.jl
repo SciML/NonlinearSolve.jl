@@ -17,7 +17,7 @@ Utils.is_extension_loaded(::Val{:LinearSolve}) = true
 const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
     nothing
 
-function (cache::LinearSolveJLCache)(;
+@inline function (cache::LinearSolveJLCache)(;
         A = nothing, b = nothing, linu = nothing,
         reuse_A_if_factorization = false, kwargs...
     )
@@ -72,7 +72,7 @@ function NonlinearSolveBase.needs_concrete_A(linsolve::SciMLLinearSolveAlgorithm
 end
 
 update_A!(cache::LinearSolveJLCache, ::Nothing, reuse) = cache
-function update_A!(cache::LinearSolveJLCache, A, reuse)
+@inline function update_A!(cache::LinearSolveJLCache, A, reuse)
     # Dispatch on the *resolved* algorithm stored in the LinearSolve cache.
     # `cache.linsolve` is the user-passed object (e.g. `KLUFactorization()`), which has
     # no `alg` field, so the old `safe_getproperty(cache.linsolve, Val(:alg))` returned
@@ -94,11 +94,10 @@ function update_A!(cache::LinearSolveJLCache, ::LinearSolve.AbstractFactorizatio
     cache.stats.nfactors += 1
     return cache
 end
-function update_A!(
+@inline function update_A!(
         cache::LinearSolveJLCache, alg::LinearSolve.DefaultLinearSolver, A, reuse
     )
-    if alg ==
-            LinearSolve.DefaultLinearSolver(LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES)
+    if alg.alg === LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES
         # Force a reset of the cache. This is not properly handled in LinearSolve.jl
         set_lincache_A!(cache.lincache, A)
         return cache
@@ -140,7 +139,8 @@ function InternalAPI.reinit!(cache::LinearSolveJLCache, args...; u = missing, p 
         cur.u
     end
     p_new = p === missing ? cur.p : p
-    return SciMLBase.reinit!(cache.lincache; p = LinearSolveParameters(u_fixed, p_new))
+    cache.lincache.p = LinearSolveParameters(u_fixed, p_new)
+    return nothing
 end
 
 end
