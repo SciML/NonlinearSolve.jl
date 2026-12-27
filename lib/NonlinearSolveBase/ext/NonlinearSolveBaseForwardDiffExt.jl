@@ -315,6 +315,9 @@ const _NO_IMM_KEY = _NoImmKey()
 struct _PtrKey
     addr::UInt
 end
+struct _StructId
+    id::Int
+end
 
 @inline function _obj_ptr!(slot::R, @nospecialize(v)) where {R}
     slot[] = v
@@ -323,7 +326,21 @@ end
     return p
 end
 
-function _field_val_key!(slot::R, @nospecialize(fv), @nospecialize(F), depth::Int) where {R}
+function _intern_struct_key!(intern::Dict{Any, Int}, flat)
+    id = get(intern, flat, 0)
+    if id == 0
+        id = length(intern) + 1
+        intern[flat] = id
+    end
+    return _StructId(id)
+end
+
+function _field_val_key!(
+        slot::R, @nospecialize(fv), @nospecialize(F), depth::Int,
+        intern::Dict{Any, Int}, budget::B,
+    ) where {R, B <: Ref{Int}}
+    budget[] -= 1
+    budget[] < 0 && return _NO_IMM_KEY
     TF = typeof(fv)
     if isbitstype(TF)
         return isbitstype(F) ? fv : (TF, fv)
@@ -331,65 +348,132 @@ function _field_val_key!(slot::R, @nospecialize(fv), @nospecialize(F), depth::In
     if isconcretetype(F) && isstructtype(F) && !ismutabletype(F) &&
             fieldcount(F) > 0 && !(F <: Base.ImmutableDict)
         depth < 32 || return _NO_IMM_KEY
-        return _struct_field_key!(slot, fv, depth + 1)
+        return _struct_field_key!(slot, fv, depth + 1, intern, budget)
     end
     return _PtrKey(_obj_ptr!(slot, fv))
 end
 
-function _struct_field_key!(slot::R, @nospecialize(u), depth::Int) where {R}
+function _struct_field_key!(
+        slot::R, @nospecialize(u), depth::Int,
+        intern::Dict{Any, Int}, budget::B,
+    ) where {R, B <: Ref{Int}}
+    budget[] -= 1
+    budget[] < 0 && return _NO_IMM_KEY
     TU = typeof(u)
     nf = fieldcount(TU)
     if nf == 1
         k1 = isdefined(u, 1) ?
-            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth, intern, budget) :
+            _UndefField()
         k1 === _NO_IMM_KEY && return _NO_IMM_KEY
-        return (TU, k1)
+        return _intern_struct_key!(intern, (TU, k1))
     elseif nf == 2
-        k1 = isdefined(u, 1) ?
-            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        d1 = isdefined(u, 1)
+        f1 = d1 ? getfield(u, 1) : nothing
+        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget) : _UndefField()
         k1 === _NO_IMM_KEY && return _NO_IMM_KEY
-        k2 = isdefined(u, 2) ?
-            _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        d2 = isdefined(u, 2)
+        f2 = d2 ? getfield(u, 2) : nothing
+        k2 = if !d2
+            _UndefField()
+        elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 2) && f2 === f1
+            k1
+        else
+            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget)
+        end
         k2 === _NO_IMM_KEY && return _NO_IMM_KEY
-        return (TU, k1, k2)
+        return _intern_struct_key!(intern, (TU, k1, k2))
     elseif nf == 3
-        k1 = isdefined(u, 1) ?
-            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        d1 = isdefined(u, 1)
+        f1 = d1 ? getfield(u, 1) : nothing
+        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget) : _UndefField()
         k1 === _NO_IMM_KEY && return _NO_IMM_KEY
-        k2 = isdefined(u, 2) ?
-            _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        d2 = isdefined(u, 2)
+        f2 = d2 ? getfield(u, 2) : nothing
+        k2 = if !d2
+            _UndefField()
+        elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 2) && f2 === f1
+            k1
+        else
+            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget)
+        end
         k2 === _NO_IMM_KEY && return _NO_IMM_KEY
-        k3 = isdefined(u, 3) ?
-            _field_val_key!(slot, getfield(u, 3), fieldtype(TU, 3), depth) : _UndefField()
+        d3 = isdefined(u, 3)
+        f3 = d3 ? getfield(u, 3) : nothing
+        k3 = if !d3
+            _UndefField()
+        elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 3) && f3 === f1
+            k1
+        elseif d2 && fieldtype(TU, 2) === fieldtype(TU, 3) && f3 === f2
+            k2
+        else
+            _field_val_key!(slot, f3, fieldtype(TU, 3), depth, intern, budget)
+        end
         k3 === _NO_IMM_KEY && return _NO_IMM_KEY
-        return (TU, k1, k2, k3)
+        return _intern_struct_key!(intern, (TU, k1, k2, k3))
     elseif nf == 4
-        k1 = isdefined(u, 1) ?
-            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        d1 = isdefined(u, 1)
+        f1 = d1 ? getfield(u, 1) : nothing
+        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget) : _UndefField()
         k1 === _NO_IMM_KEY && return _NO_IMM_KEY
-        k2 = isdefined(u, 2) ?
-            _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        d2 = isdefined(u, 2)
+        f2 = d2 ? getfield(u, 2) : nothing
+        k2 = if !d2
+            _UndefField()
+        elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 2) && f2 === f1
+            k1
+        else
+            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget)
+        end
         k2 === _NO_IMM_KEY && return _NO_IMM_KEY
-        k3 = isdefined(u, 3) ?
-            _field_val_key!(slot, getfield(u, 3), fieldtype(TU, 3), depth) : _UndefField()
+        d3 = isdefined(u, 3)
+        f3 = d3 ? getfield(u, 3) : nothing
+        k3 = if !d3
+            _UndefField()
+        elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 3) && f3 === f1
+            k1
+        elseif d2 && fieldtype(TU, 2) === fieldtype(TU, 3) && f3 === f2
+            k2
+        else
+            _field_val_key!(slot, f3, fieldtype(TU, 3), depth, intern, budget)
+        end
         k3 === _NO_IMM_KEY && return _NO_IMM_KEY
-        k4 = isdefined(u, 4) ?
-            _field_val_key!(slot, getfield(u, 4), fieldtype(TU, 4), depth) : _UndefField()
+        d4 = isdefined(u, 4)
+        f4 = d4 ? getfield(u, 4) : nothing
+        k4 = if !d4
+            _UndefField()
+        elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 4) && f4 === f1
+            k1
+        elseif d2 && fieldtype(TU, 2) === fieldtype(TU, 4) && f4 === f2
+            k2
+        elseif d3 && fieldtype(TU, 3) === fieldtype(TU, 4) && f4 === f3
+            k3
+        else
+            _field_val_key!(slot, f4, fieldtype(TU, 4), depth, intern, budget)
+        end
         k4 === _NO_IMM_KEY && return _NO_IMM_KEY
-        return (TU, k1, k2, k3, k4)
+        return _intern_struct_key!(intern, (TU, k1, k2, k3, k4))
     else
         ks = Vector{Any}(undef, nf)
         for i in 1:nf
-            ki = isdefined(u, i) ?
-                _field_val_key!(slot, getfield(u, i), fieldtype(TU, i), depth) : _UndefField()
-            ki === _NO_IMM_KEY && return _NO_IMM_KEY
-            ks[i] = ki
+            if !isdefined(u, i)
+                ks[i] = _UndefField()
+            elseif i > 1 && isdefined(u, i - 1) && fieldtype(TU, i) === fieldtype(TU, i - 1) &&
+                    getfield(u, i) === getfield(u, i - 1)
+                ks[i] = ks[i - 1]
+            else
+                ki = _field_val_key!(slot, getfield(u, i), fieldtype(TU, i), depth, intern, budget)
+                ki === _NO_IMM_KEY && return _NO_IMM_KEY
+                ks[i] = ki
+            end
         end
-        return (TU, ks)
+        return _intern_struct_key!(intern, (TU, ks))
     end
 end
 
-@inline function _imm_key!(slot::R, @nospecialize(v)) where {R}
+@inline function _imm_key!(
+        slot::R, @nospecialize(v), intern::Dict{Any, Int} = Dict{Any, Int}(),
+    ) where {R}
     T = typeof(v)
     # `StaticArray` wraps a single `data::Tuple` field and reboxes the wrapper when passed
     # as `Any`; its underlying `Tuple` has the stable heap address when non-isbits.
@@ -399,7 +483,7 @@ end
     isbitstype(TU) && return nothing
     if isconcretetype(TU) && isstructtype(TU) && !ismutabletype(TU) &&
             fieldcount(TU) > 0 && !(u isa Base.ImmutableDict)
-        fk = _struct_field_key!(slot, u, 0)
+        fk = _struct_field_key!(slot, u, 0, intern, Ref(256))
         fk === _NO_IMM_KEY && return nothing
         slot[] = u
         return (T, fk)
@@ -415,11 +499,11 @@ end
     D === _UnorderableDual && return _UnorderableDual()
     D !== Any && return zero(D)
     return GC.@preserve x _dual_zero_runtime(
-        x, Base.IdSet{Any}(), Dict{Any, Any}(), Ref{Any}(nothing)
+        x, Base.IdSet{Any}(), Dict{Any, Any}(), Ref{Any}(nothing), Dict{Any, Int}()
     )
 end
 
-function _dual_zero_runtime(x, seen, imm_seen, slot)
+function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
     D = _static_dual_type(x)
     D === Nothing && return false
     D === _UnorderableDual && return _UnorderableDual()
@@ -428,7 +512,7 @@ function _dual_zero_runtime(x, seen, imm_seen, slot)
         x in seen && return false
         push!(seen, x)
     elseif !isbitstype(typeof(x))
-        key = _imm_key!(slot, x)
+        key = _imm_key!(slot, x, intern)
         if key !== nothing
             if haskey(imm_seen, key)
                 slot[] = nothing
@@ -442,24 +526,24 @@ function _dual_zero_runtime(x, seen, imm_seen, slot)
     if x isa AbstractArray
         for i in eachindex(x)
             isassigned(x, i) || continue
-            acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen, imm_seen, slot))
+            acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
         end
     elseif x isa AbstractDict
         for v in values(x)
-            acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot))
+            acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
         end
     elseif x isa Core.SimpleVector
         for i in 1:length(x)
             isassigned(x, i) || continue
-            acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen, imm_seen, slot))
+            acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
         end
     else
         for i in 1:fieldcount(typeof(x))
             isdefined(x, i) || continue
-            acc = _combine_dual(acc, _dual_zero_runtime(getfield(x, i), seen, imm_seen, slot))
+            acc = _combine_dual(acc, _dual_zero_runtime(getfield(x, i), seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
         end
     end
@@ -477,18 +561,19 @@ mutable struct _MapState{R}
     imm_memo::Dict{Any, Tuple{Any, Bool}}
     imm_active::Set{Any}
     imm_roots::Vector{Any}
+    intern::Dict{Any, Int}
     slot::R
     changes::Int
 end
 function _MapState()
     return _MapState(
         Base.IdDict{Any, Any}(), Base.IdSet{Any}(),
-        Dict{Any, Tuple{Any, Bool}}(), Set{Any}(), Any[], Ref{Any}(nothing), 0,
+        Dict{Any, Tuple{Any, Bool}}(), Set{Any}(), Any[], Dict{Any, Int}(), Ref{Any}(nothing), 0,
     )
 end
 
 function _imm_memo_call(f::F, st::_MapState, @nospecialize(x)) where {F}
-    key = _imm_key!(st.slot, x)
+    key = _imm_key!(st.slot, x, st.intern)
     if key === nothing
         out, _ = f(x)
         return out
@@ -769,7 +854,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     # through mutable `similar`, and `IdDict` hashes immutable values recursively.
     if !ArrayInterface.can_setindex(x)
         if !ismutable(x) && !isbitstype(typeof(x))
-            imm_key = _imm_key!(st.slot, x)
+            imm_key = _imm_key!(st.slot, x, st.intern)
             if imm_key === nothing
                 out, _ = _map_readonly_array(g, x, st)
                 return out
@@ -818,7 +903,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     if is_mut
         push!(st.active, x)
     elseif !isbitstype(typeof(x))
-        imm_key = _imm_key!(st.slot, x)
+        imm_key = _imm_key!(st.slot, x, st.intern)
         if imm_key !== nothing
             cached = get(st.imm_memo, imm_key, nothing)
             if cached !== nothing
@@ -906,7 +991,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
 end
 
 @noinline function _map_large_tuple(
-        g::G, @nospecialize(x::Tuple), state, memo = Dict{Any, Any}()
+        g::G, @nospecialize(x::Tuple), state, memo = Base.IdDict{Any, Any}()
     ) where {G}
     haskey(memo, x) && return memo[x]
     if sizeof(x) <= 256
@@ -925,10 +1010,20 @@ end
     return out
 end
 
+@inline function _map_tuple_elems(g::G, x::Tuple{T, T}, st::_MapState) where {G, T}
+    a, b = x
+    ma = _map_duals(g, a, st)
+    mb = b === a ? ma : _map_duals(g, b, st)
+    return (ma, mb)
+end
+@inline function _map_tuple_elems(g::G, x::Tuple, st::_MapState) where {G}
+    return map(v -> _map_duals(g, v, st), x)
+end
+
 function _map_nonbits_tuple(g::G, x::Tuple, st::_MapState) where {G}
     return _imm_memo_call(st, x) do t
         c0 = st.changes
-        out = map(v -> _map_duals(g, v, st), t)
+        out = _map_tuple_elems(g, t, st)
         changed = st.changes != c0 ||
             !(_static_dual_type(t) === Any && _same_elements(out, t))
         changed && st.changes == c0 && (st.changes += 1)
@@ -944,15 +1039,17 @@ function _map_duals(g::G, x::Tuple, state = nothing) where {G}
         return map(v -> _map_duals(g, v, state), x)
     end
     if state === nothing
-        if D === Any || nfields(x) > 1
+        if D === Any || sizeof(x) > 256
+            return _map_nonbits_tuple(g, x, _MapState())
+        elseif nfields(x) > 1
             return let st = _MapState()
-                map(v -> _map_duals(g, v, st), x)
+                _map_tuple_elems(g, x, st)
             end
         end
         return map(v -> _map_duals(g, v, nothing), x)
     end
-    D === Any && return _map_nonbits_tuple(g, x, state)
-    return map(v -> _map_duals(g, v, state), x)
+    (D === Any || sizeof(x) > 256) && return _map_nonbits_tuple(g, x, state)
+    return _map_tuple_elems(g, x, state)
 end
 
 function _map_nonbits_namedtuple(g::G, x::NamedTuple{names, T}, st::_MapState) where {G, names, T}
@@ -980,7 +1077,7 @@ function _map_nonbits_namedtuple(g::G, x::NamedTuple{names, T}, st::_MapState) w
             end
             return NamedTuple{names}(tv), true
         end
-        out = map(v -> _map_duals(g, v, st), nt)
+        out = NamedTuple{names}(_map_tuple_elems(g, Tuple(nt), st))
         changed = st.changes != c0 ||
             !(_static_dual_type(nt) === Any && _same_elements(out, nt))
         changed && st.changes == c0 && (st.changes += 1)
@@ -1000,15 +1097,17 @@ function _map_duals(g::G, x::NamedTuple{names, T}, state = nothing) where {G, na
         return _map_nonbits_namedtuple(g, x, st_dyn)
     end
     if state === nothing
-        if nfields(x) > 1
+        if sizeof(x) > 256
+            return _map_nonbits_namedtuple(g, x, _MapState())
+        elseif nfields(x) > 1
             return let st_top = _MapState()
-                map(v -> _map_duals(g, v, st_top), x)
+                NamedTuple{names}(_map_tuple_elems(g, Tuple(x), st_top))
             end
         end
         return map(v -> _map_duals(g, v, nothing), x)
     end
-    D === Any && return _map_nonbits_namedtuple(g, x, state)
-    return map(v -> _map_duals(g, v, state), x)
+    (D === Any || sizeof(x) > 256) && return _map_nonbits_namedtuple(g, x, state)
+    return NamedTuple{names}(_map_tuple_elems(g, Tuple(x), state))
 end
 
 function _map_immutable_dict(g::G, d::Base.ImmutableDict, st::_MapState) where {G}
@@ -1111,22 +1210,34 @@ const FD_PORTIONS = (
     SciMLStructures.Constants(), SciMLStructures.Caches(), SciMLStructures.Input(),
 )
 
-function _alloc_cyclic_sciml(g::G, x) where {G}
+function _alloc_cyclic_placeholder(g::G, buf, st::_MapState, depth::Int = 0) where {G}
+    if ismutable(buf) && haskey(st.memo, buf)
+        return st.memo[buf]
+    end
+    if buf isa Dual
+        return g(buf)
+    elseif (buf isa AbstractArray || buf isa AbstractDict) && _has_duals(buf)
+        return _alloc_cyclic_container(g, buf)
+    elseif depth < 16 && buf isa Tuple && _has_duals(buf)
+        return isbitstype(typeof(buf)) ? _map_duals(g, buf) :
+            map(v -> _alloc_cyclic_placeholder(g, v, st, depth + 1), buf)
+    elseif depth < 16 && buf isa NamedTuple && _has_duals(buf)
+        return isbitstype(typeof(buf)) ? _map_duals(g, buf) :
+            NamedTuple{keys(buf)}(
+                map(v -> _alloc_cyclic_placeholder(g, v, st, depth + 1), values(buf))
+            )
+    end
+    return buf
+end
+
+function _alloc_cyclic_sciml(g::G, x, st::_MapState) where {G}
     shell = x
     for portion in FD_PORTIONS
         hasmethod(SciMLStructures.canonicalize, Tuple{typeof(portion), typeof(shell)}) || continue
         buf, _, _ = SciMLStructures.canonicalize(portion, shell)
         buf === nothing && continue
         (buf === shell || buf === x) && continue
-        pbuf = if buf isa Dual
-            g(buf)
-        elseif (buf isa AbstractArray || buf isa AbstractDict) && _has_duals(buf)
-            _alloc_cyclic_container(g, buf)
-        elseif (buf isa Tuple || buf isa NamedTuple) && isbitstype(typeof(buf)) && _has_duals(buf)
-            _map_duals(g, buf)
-        else
-            buf
-        end
+        pbuf = _alloc_cyclic_placeholder(g, buf, st)
         if hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(pbuf)})
             cand = SciMLStructures.replace(portion, shell, pbuf)
             if cand !== shell && ismutable(cand)
@@ -1145,21 +1256,83 @@ function _alloc_cyclic_sciml(g::G, x) where {G}
     return shell
 end
 
+function _copy_const_field!(dst, src)
+    dst === src && return true
+    if dst isa AbstractArray && src isa AbstractArray &&
+            ArrayInterface.can_setindex(dst) && axes(dst) == axes(src)
+        _fill_array!(dst, src, src)
+        return true
+    elseif dst isa AbstractDict && src isa AbstractDict && ismutable(dst)
+        empty!(dst)
+        for (k, v) in src
+            dst[k] = v
+        end
+        return true
+    elseif dst isa Tuple && src isa Tuple && length(dst) == length(src)
+        return all(i -> _copy_const_field!(dst[i], src[i]), 1:length(dst))
+    elseif dst isa NamedTuple && src isa NamedTuple && keys(dst) === keys(src)
+        return _copy_const_field!(Tuple(dst), Tuple(src))
+    end
+    return false
+end
+
 function _finish_mutable_sciml!(x, out, st::_MapState)
     if haskey(st.memo, x)
         shell = st.memo[x]
         if typeof(shell) === typeof(out) && ismutable(shell) && shell !== out
+            ok = true
             for i in 1:fieldcount(typeof(out))
-                (isdefined(out, i) && !isconst(typeof(shell), i)) || continue
+                isdefined(out, i) || continue
                 v = getfield(out, i)
-                if !isdefined(shell, i) || getfield(shell, i) !== v
+                if isconst(typeof(shell), i)
+                    if !isdefined(shell, i) || !_copy_const_field!(getfield(shell, i), v)
+                        ok = false
+                        break
+                    end
+                elseif !isdefined(shell, i) || getfield(shell, i) !== v
                     setfield!(shell, i, v)
                 end
             end
-            return shell::typeof(out)
+            ok && return shell::typeof(out)
+            st.memo[x] = x
+            return x
         end
+        st.memo[x] = x
+        return x
     end
     st.memo[x] = out
+    return out
+end
+
+function _map_imm_sciml(g::G, x, st::_MapState, ::Val{top}) where {G, top}
+    imm_key = _imm_key!(st.slot, x, st.intern)
+    if imm_key !== nothing
+        if !top
+            cached = get(st.imm_memo, imm_key, nothing)
+            if cached !== nothing
+                st.slot[] = nothing
+                cached_out, cached_changed = cached
+                cached_changed && (st.changes += 1)
+                return cached_out
+            end
+            if imm_key in st.imm_active
+                st.slot[] = nothing
+                return x
+            end
+        end
+        push!(st.imm_roots, st.slot[])
+        st.slot[] = nothing
+        push!(st.imm_active, imm_key)
+    end
+    c0 = st.changes
+    out = try
+        _map_portions(g, x, FD_PORTIONS, st)
+    finally
+        imm_key !== nothing && delete!(st.imm_active, imm_key)
+    end
+    if !top && imm_key !== nothing
+        st.imm_memo[imm_key] = (out, st.changes != c0)
+    end
     return out
 end
 
@@ -1171,7 +1344,7 @@ function _map_duals(g::G, x, state = nothing) where {G}
     # concrete while still sharing a `_MapState` across portions (e.g. `SP2(v, v)`).
     if state === nothing
         st = _MapState()
-        ismutabletype(typeof(x)) || return _map_portions(g, x, FD_PORTIONS, st)
+        ismutabletype(typeof(x)) || return _map_imm_sciml(g, x, st, Val(true))
         push!(st.active, x)
         out = try
             _map_portions(g, x, FD_PORTIONS, st)
@@ -1183,7 +1356,7 @@ function _map_duals(g::G, x, state = nothing) where {G}
     if ismutable(x)
         haskey(state.memo, x) && return state.memo[x]
         if x in state.active
-            shell = _alloc_cyclic_sciml(g, x)
+            shell = _alloc_cyclic_sciml(g, x, state)
             state.memo[x] = shell
             return shell
         end
@@ -1195,11 +1368,7 @@ function _map_duals(g::G, x, state = nothing) where {G}
         end
         return _finish_mutable_sciml!(x, out_mut, state)
     end
-    return _imm_memo_call(state, x) do s
-        c0 = state.changes
-        out_imm = _map_portions(g, s, FD_PORTIONS, state)
-        return out_imm, state.changes != c0
-    end
+    return _map_imm_sciml(g, x, state, Val(false))
 end
 
 _map_portions(::G, x, ::Tuple{}, state) where {G} = x
@@ -1398,7 +1567,54 @@ end
 end
 @inline _has_tag_duals(::Dual, _) = false
 
+struct _RetagAfter{F, V} end
+
+# Check every nested ForwardDiff.Tag in `Dual` without short-circuiting so all inner
+# tags have their `tagcount` assigned before `_fresh_retag_type` creates a fallback tag.
+@inline function _inner_tags_precede(::Type{Dual{T, V, N}}, ::Type{T_out}) where {T, V, N, T_out}
+    ok_self = T !== T_out
+    ok_inner = _inner_tags_precede(V, T_out)
+    ok_order = if T isa DataType && T <: ForwardDiff.Tag &&
+            T_out isa DataType && T_out <: ForwardDiff.Tag
+        D_prom = _safe_promote_dual(Dual{T, Float64, 1}, Dual{T_out, Float64, 1})
+        D_prom !== _UnorderableDual && D_prom <: Dual{T_out}
+    else
+        true
+    end
+    return ok_self & ok_inner & ok_order
+end
+@inline _inner_tags_precede(::Type, ::Type) = true
+
+@noinline function _fresh_retag_type(fn::F, ::Type{V}) where {F, V}
+    return typeof(ForwardDiff.Tag(_RetagAfter{F, V}(), V))
+end
+
+@inline function _safe_retag_type(fn, ::Type{V}) where {V}
+    T_retag = typeof(ForwardDiff.Tag(fn, V))
+    _inner_tags_precede(V, T_retag) && return T_retag
+    return _fresh_retag_type(fn, V)
+end
+
+_has_dual_tag(::Type{T}, ::Type{Dual{T, V, N}}) where {T, V, N} = true
+_has_dual_tag(::Type{T}, ::Type{Dual{S, V, N}}) where {T, S, V, N} = _has_dual_tag(T, V)
+_has_dual_tag(::Type, ::Type) = false
+
+_extract_tag_partial(::Type{T}, x::Dual{T}, j::Int) where {T} = ForwardDiff.partials(x, j)
+function _extract_tag_partial(::Type{T}, x::Dual{S, W, M}, j::Int) where {T, S, W, M}
+    return Dual{S}(
+        _extract_tag_partial(T, ForwardDiff.value(x), j),
+        ForwardDiff.Partials(
+            ntuple(k -> _extract_tag_partial(T, ForwardDiff.partials(x, k), j), Val(M))
+        ),
+    )
+end
+_extract_tag_partial(::Type, x::Real, j::Int) = zero(x)
+
 _partial_for_tag(::Dual{T}, x::Dual{T}, j::Int) where {T} = ForwardDiff.partials(x, j)
+function _partial_for_tag(::Dual{T, V}, x::Dual{S}, j::Int) where {T, V, S}
+    _has_dual_tag(T, typeof(x)) || return zero(V)
+    return _extract_tag_partial(T, x, j)
+end
 _partial_for_tag(::Dual{T, V}, x, j::Int) where {T, V} = zero(V)
 
 function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N}
@@ -1475,7 +1691,7 @@ function _root_partials(
             _with_bounds(ad_prob, lb_u, ub_u) :
             NonlinearLeastSquaresProblem(ad_prob.f, ad_prob.u0, ad_prob.p; lb = lb_u, ub = ub_u)
         fn_u = NonlinearSolveBase.nlls_generate_vjp_function(vjp_prob_u, sol, u_work)
-        T_retag = typeof(ForwardDiff.Tag(fn_u, V_tag))
+        T_retag = _safe_retag_type(fn_u, V_tag)
         retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}() : RetagDual{T_retag, typeof(d)}()
         if has_dual_bounds
             d_lb = _dual_zero(ad_prob.lb)
@@ -1500,7 +1716,7 @@ function _root_partials(
         prob_u = ad_prob
         fn_u = ad_prob.f
         fn_p = ad_prob.f
-        T_retag = typeof(ForwardDiff.Tag(fn_u, V_tag))
+        T_retag = _safe_retag_type(fn_u, V_tag)
         retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}() : RetagDual{T_retag, typeof(d)}()
     end
     dual = V_tag === V_work ? retag(d) :
@@ -1837,68 +2053,94 @@ end
 
 _permuted_dims_perm(::PermutedDimsArray{T, N, perm}) where {T, N, perm} = perm
 
-function _lift_to_dual_p(template::T, p) where {T}
+function _lift_dict_val(template, k, v, ::Type{V}, memo) where {V}
+    haskey(template, k) && return _lift_to_dual_p(template[k], v, memo)
+    if v isa V && !(v isa Real && _dual_type(V) !== Nothing)
+        return v
+    end
+    for tv in values(template)
+        if (tv isa Dual && v isa Real) ||
+                (SciMLStructures.isscimlstructure(tv) && SciMLStructures.isscimlstructure(v)) ||
+                (tv isa AbstractDict && v isa AbstractDict) ||
+                (tv isa AbstractArray && v isa AbstractArray) ||
+                (tv isa NamedTuple && v isa NamedTuple && keys(tv) === keys(v)) ||
+                (tv isa Tuple && v isa Tuple && length(tv) == length(v))
+            return _lift_to_dual_p(tv, v, memo)
+        end
+    end
+    return convert(V, v)
+end
+
+function _lift_to_dual_p(template::T, p, memo = Base.IdDict{Any, Any}()) where {T}
     p isa T && return p
+    if ismutable(p) && haskey(memo, p)
+        return memo[p]
+    end
     if template isa Dual && p isa Real
         return convert(T, p)
     elseif template isa Base.ImmutableDict && p isa Base.ImmutableDict
         K = keytype(template)
         V = valtype(template)
-        fallback = isempty(template) ? nothing : first(values(template))
-        entries = [
-            (
-                k,
-                haskey(template, k) ? _lift_to_dual_p(template[k], v) :
-                    (fallback === nothing ? convert(V, v) : _lift_to_dual_p(fallback, v)),
-            )
-                for (k, v) in p
-        ]
+        entries = [(k, _lift_dict_val(template, k, v, V, memo)) for (k, v) in p]
         return _build_immutable_dict(K, V, entries)
     elseif template isa AbstractDict && p isa AbstractDict
         K = keytype(template)
         V = valtype(template)
-        fallback = isempty(template) ? nothing : first(values(template))
         out = empty(template, K, V)
+        ismutable(p) && (memo[p] = out)
         for (k, v) in p
-            out[k] = haskey(template, k) ? _lift_to_dual_p(template[k], v) :
-                (fallback === nothing ? convert(V, v) : _lift_to_dual_p(fallback, v))
+            out[k] = _lift_dict_val(template, k, v, V, memo)
         end
         return out
     elseif template isa NamedTuple && p isa NamedTuple && keys(template) === keys(p)
-        return NamedTuple{keys(template)}(map(_lift_to_dual_p, values(template), values(p)))
+        return NamedTuple{keys(template)}(
+            map((tv, pv) -> _lift_to_dual_p(tv, pv, memo), values(template), values(p))
+        )
     elseif template isa Tuple && p isa Tuple && length(template) == length(p)
-        return map(_lift_to_dual_p, template, p)
+        return map((tv, pv) -> _lift_to_dual_p(tv, pv, memo), template, p)
     elseif template isa SubArray && p isa SubArray
-        return view(_lift_to_dual_p(parent(template), parent(p)), p.indices...)
+        return view(_lift_to_dual_p(parent(template), parent(p), memo), p.indices...)
     elseif template isa PermutedDimsArray && p isa PermutedDimsArray
         return PermutedDimsArray(
-            _lift_to_dual_p(parent(template), parent(p)), _permuted_dims_perm(p)
+            _lift_to_dual_p(parent(template), parent(p), memo), _permuted_dims_perm(p)
         )
     elseif template isa AbstractArray
         if eltype(T) <: Number
             return convert(T, p)
         elseif p isa AbstractArray && !isempty(template)
+            if ismutable(p) && ArrayInterface.can_setindex(p)
+                out = similar(p, eltype(T))
+                memo[p] = out
+                exemplar = first(template)
+                for i in eachindex(p)
+                    isassigned(p, i) || continue
+                    ti = size(template) == size(p) && isassigned(template, i) ? template[i] :
+                        exemplar
+                    out[i] = _lift_to_dual_p(ti, p[i], memo)
+                end
+                return out
+            end
             if size(template) == size(p)
-                return map(_lift_to_dual_p, template, p)
+                return map((tv, pv) -> _lift_to_dual_p(tv, pv, memo), template, p)
             end
             exemplar = first(template)
-            return map(v -> _lift_to_dual_p(exemplar, v), p)
+            return map(v -> _lift_to_dual_p(exemplar, v, memo), p)
         end
         return convert(T, p)
     elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
-        return _lift_portions(template, p, FD_PORTIONS)
+        return _lift_portions(template, p, FD_PORTIONS, memo)
     end
     return convert(T, p)
 end
 
-_lift_portions(template, p, ::Tuple{}) = p
-function _lift_portions(template, p, portions::Tuple)
+_lift_portions(template, p, ::Tuple{}, memo) = p
+function _lift_portions(template, p, portions::Tuple, memo)
     return _lift_portions(
-        template, _lift_portion(template, p, first(portions)), Base.tail(portions)
+        template, _lift_portion(template, p, first(portions), memo), Base.tail(portions), memo
     )
 end
 
-function _lift_portion(template, p, portion::S) where {S}
+function _lift_portion(template, p, portion::S, memo) where {S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(template)}) || return p
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(p)}) || return p
     tbuf = SciMLStructures.canonicalize(portion, template)[1]
@@ -1907,7 +2149,7 @@ function _lift_portion(template, p, portion::S) where {S}
     (tbuf === template && pbuf === p) && return p
     typeof(pbuf) === typeof(tbuf) && return p
     _has_duals(tbuf) || return p
-    lifted = _lift_to_dual_p(tbuf, pbuf)
+    lifted = _lift_to_dual_p(tbuf, pbuf, memo)
     if hasmethod(SciMLStructures.replace, Tuple{S, typeof(p), typeof(lifted)})
         return SciMLStructures.replace(portion, p, lifted)
     end

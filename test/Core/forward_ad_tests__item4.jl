@@ -2656,3 +2656,260 @@ end
     @test ForwardDiff.value(only(sol4.u)) ≈ 4.0 atol = 1.0e-10
     @test ForwardDiff.partials(only(sol4.u), 1) == 0.0
 end
+
+
+struct UnprimedInnerTag end
+struct UnprimedOuterTag end
+
+mutable struct ConstTunableCyclic{T}
+    const tunable::T
+    cyc::Vector{Any}
+end
+SciMLStructures.isscimlstructure(::ConstTunableCyclic) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::ConstTunableCyclic) =
+    (p.tunable, v -> ConstTunableCyclic(v, p.cyc), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::ConstTunableCyclic, v) =
+    ConstTunableCyclic(v, p.cyc)
+SciMLStructures.canonicalize(::SciMLStructures.Discrete, p::ConstTunableCyclic) =
+    (p.cyc, v -> ConstTunableCyclic(p.tunable, v), true)
+SciMLStructures.replace(::SciMLStructures.Discrete, p::ConstTunableCyclic, v) =
+    ConstTunableCyclic(p.tunable, v)
+
+mutable struct ConstConstantsCyclic{T}
+    cyc::Vector{Any}
+    const vals::T
+end
+SciMLStructures.isscimlstructure(::ConstConstantsCyclic) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::ConstConstantsCyclic) =
+    (p.cyc, v -> ConstConstantsCyclic(v, p.vals), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::ConstConstantsCyclic, v) =
+    ConstConstantsCyclic(v, p.vals)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, p::ConstConstantsCyclic) =
+    (p.vals, v -> ConstConstantsCyclic(p.cyc, v), true)
+SciMLStructures.replace(::SciMLStructures.Constants, p::ConstConstantsCyclic, v) =
+    ConstConstantsCyclic(p.cyc, v)
+
+mutable struct MutNTCyclic{A, B}
+    nt::A
+    cyc::B
+end
+SciMLStructures.isscimlstructure(::MutNTCyclic) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::MutNTCyclic) =
+    (p.nt, v -> MutNTCyclic(v, p.cyc), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::MutNTCyclic, v) = MutNTCyclic(v, p.cyc)
+SciMLStructures.canonicalize(::SciMLStructures.Discrete, p::MutNTCyclic) =
+    (p.cyc, v -> MutNTCyclic(p.nt, v), true)
+SciMLStructures.replace(::SciMLStructures.Discrete, p::MutNTCyclic, v) = MutNTCyclic(p.nt, v)
+
+struct FreshAllocCyclic
+    v::Vector{Any}
+end
+SciMLStructures.isscimlstructure(::FreshAllocCyclic) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::FreshAllocCyclic) =
+    (copy(p.v), FreshAllocCyclic, true)
+SciMLStructures.replace(::SciMLStructures.Tunable, ::FreshAllocCyclic, v) = FreshAllocCyclic(v)
+
+@testset "Unprimed nested ForwardDiff.Tag Duals preserve outer and mixed partials" begin
+    D_in = ForwardDiff.Dual{ForwardDiff.Tag{UnprimedInnerTag, Float64}, Float64, 1}
+    D_out = ForwardDiff.Dual{ForwardDiff.Tag{UnprimedOuterTag, D_in}, D_in, 1}
+    d_in(v, t) = D_in(v, ForwardDiff.Partials((t,)))
+    d_both(v, tin, tout) = D_out(d_in(v, tin), ForwardDiff.Partials((d_in(tout, 0.0),)))
+
+    for alg in (NewtonRaphson(), Broyden())
+        prob_nt = NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.a * p.b], [1.0],
+            (; a = d_both(2.0, 0.0, 1.0), b = d_both(2.0, 1.0, 0.0)),
+        )
+        sol_nt = solve(prob_nt, alg)
+        @test SciMLBase.successful_retcode(sol_nt)
+        @test ForwardDiff.value(ForwardDiff.value(sol_nt.u[1])) ≈ 2.0 atol = 1.0e-10
+        @test ForwardDiff.partials(ForwardDiff.value(sol_nt.u[1]), 1) ≈ 0.5 atol = 1.0e-10
+        @test ForwardDiff.value(ForwardDiff.partials(sol_nt.u[1], 1)) ≈ 0.5 atol = 1.0e-10
+        @test ForwardDiff.partials(ForwardDiff.partials(sol_nt.u[1], 1), 1) ≈ 0.125 atol = 1.0e-10
+
+        prob_vec = NonlinearProblem(
+            (u, p) -> [u[1]^2 - p[1] * p[2]], [1.0],
+            [d_both(2.0, 0.0, 1.0), d_both(2.0, 1.0, 0.0)],
+        )
+        sol_vec = solve(prob_vec, alg)
+        @test SciMLBase.successful_retcode(sol_vec)
+        @test ForwardDiff.value(ForwardDiff.value(sol_vec.u[1])) ≈ 2.0 atol = 1.0e-10
+        @test ForwardDiff.partials(ForwardDiff.value(sol_vec.u[1]), 1) ≈ 0.5 atol = 1.0e-10
+        @test ForwardDiff.value(ForwardDiff.partials(sol_vec.u[1], 1)) ≈ 0.5 atol = 1.0e-10
+        @test ForwardDiff.partials(ForwardDiff.partials(sol_vec.u[1], 1), 1) ≈ 0.125 atol = 1.0e-10
+    end
+end
+
+@testset "Cyclic mutable SciMLStructures with const container fields" begin
+    d = ForwardDiff.Dual{:const_cyc}(3.5, 1.0)
+    p_tun = ConstTunableCyclic([d], Any[])
+    push!(p_tun.cyc, p_tun)
+    s_tun = NonlinearSolveBase.nodual_value(p_tun)
+    @test s_tun.tunable == [3.5]
+    @test s_tun.cyc[1] === s_tun
+
+    sol_tun = solve(
+        NonlinearProblem{false}((u, p) -> [u[1] - p.tunable[1]], [1.0], p_tun), NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_tun.u[1]) ≈ 3.5 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_tun.u[1], 1) ≈ 1.0 atol = 1.0e-10
+
+    p_cst = ConstConstantsCyclic(Any[], [d])
+    push!(p_cst.cyc, p_cst)
+    s_cst = NonlinearSolveBase.nodual_value(p_cst)
+    @test s_cst.vals == [3.5]
+    @test s_cst.cyc[1] === s_cst
+
+    sol_cst = solve(
+        NonlinearProblem{false}((u, p) -> [u[1] - p.vals[1]], [1.0], p_cst), NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_cst.u[1]) ≈ 3.5 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_cst.u[1], 1) ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "Large isbits tuple preserves Int vs Float64 sub-tuples" begin
+    t_float = ntuple(_ -> 1.0, 128)
+    t_int = ntuple(_ -> 1, 128)
+    weights = [10.0, 20.0]
+
+    stripped = NonlinearSolveBase.nodual_value((t_float, t_int, ForwardDiff.Dual{:lt}(3.0, 1.0)))
+    @test eltype(stripped[2]) === Int
+
+    deriv = ForwardDiff.derivative(3.0) do x
+        p = (t_float, t_int, x)
+        prob = NonlinearProblem{false}((u, p) -> [u[1] - weights[p[2][1]] * p[3]], [1.0], p)
+        only(solve(prob, NewtonRaphson()).u)
+    end
+    @test deriv ≈ 10.0 atol = 1.0e-10
+end
+
+@testset "Mutable cyclic SciMLStructures with non-isbits NamedTuple portion" begin
+    d = ForwardDiff.Dual{:mut_nt_cyc}(3.5, 1.0)
+    p = MutNTCyclic((; a = [d]), Any[])
+    push!(p.cyc, p)
+
+    s = NonlinearSolveBase.nodual_value(p)
+    @test s.nt == (; a = [3.5])
+    @test s.cyc[1] === s
+    @test !(s.cyc[1].nt.a[1] isa ForwardDiff.Dual)
+
+    deriv = ForwardDiff.derivative(3.5) do x
+        q = MutNTCyclic((; a = [x]), Any[])
+        push!(q.cyc, q)
+        only(solve(NonlinearProblem{false}((u, q) -> [u[1] - q.nt.a[1]], [1.0], q), Broyden()).u)
+    end
+    @test deriv ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "Concrete immutable Tuple and NamedTuple DAG scaling" begin
+    fd_ext = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    d = ForwardDiff.Dual{:dag_scale}(2.0, 1.0)
+
+    function build_tup_dag(depth)
+        x = Any[d]
+        for _ in 1:depth
+            x = (x, x)
+        end
+        return x
+    end
+    function leaf_tup(x)
+        while x isa Tuple
+            x = x[1]
+        end
+        return x[1]
+    end
+    p15 = build_tup_dag(15)
+    NonlinearSolveBase.nodual_value(p15)
+    t_tup = @elapsed s15 = NonlinearSolveBase.nodual_value(p15)
+    @test leaf_tup(s15) === 2.0
+    @test t_tup < 2.0
+
+    p12 = build_tup_dag(12)
+    slot = Ref{Any}(nothing)
+    intern = Dict{Any, Int}()
+    fd_ext._imm_key!(slot, p12, intern)
+    function alloc_imm_key(s, x)
+        return @allocated fd_ext._imm_key!(s, x, Dict{Any, Int}())
+    end
+    # `sizeof(p12) == 32_768`, so boxing across `@nospecialize` takes ~65-102 KiB (vs ~1.36 MiB without interning).
+    alloc_imm_key(slot, p12)
+    @test alloc_imm_key(slot, p12) < 150_000
+
+    function build_nt_dag(depth)
+        x = [d]
+        for _ in 1:depth
+            x = (; a = x, b = x)
+        end
+        return x
+    end
+    function leaf_nt(x)
+        while x isa NamedTuple
+            x = x.a
+        end
+        return x[1]
+    end
+    n12 = build_nt_dag(12)
+    NonlinearSolveBase.nodual_value(n12)
+    t_nt = @elapsed sn12 = NonlinearSolveBase.nodual_value(n12)
+    @test leaf_nt(sn12) === 2.0
+    @test t_nt < 2.0
+end
+
+@testset "Immutable cyclic SciMLStructures with fresh-allocating canonicalize" begin
+    d = ForwardDiff.Dual{:fresh_cyc}(3.5, 1.0)
+    v = Any[d]
+    p = FreshAllocCyclic(v)
+    push!(v, p)
+    fd_ext = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    s = NonlinearSolveBase.nodual_value(p)
+    @test s isa FreshAllocCyclic
+    @test !fd_ext._is_stripped(p, s)
+
+    deriv = ForwardDiff.derivative(3.5) do x
+        vv = Any[x]
+        q = FreshAllocCyclic(vv)
+        push!(vv, q)
+        only(
+            solve(
+                NonlinearProblem{false}((u, q) -> [u[1] - q.v[1]], [1.0], q), NewtonRaphson(),
+            ).u
+        )
+    end
+    @test deriv ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "Heterogeneous and cyclic Dict lifting during reinit!" begin
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:lift_het, Float64}, Float64, 1}
+    d = D(3.0, ForwardDiff.Partials((1.0,)))
+
+    tmpl_het = Dict{Symbol, Union{String, D}}(:a => d, :label => "hello")
+    prob_het = NonlinearProblem{false}((u, p) -> [u[1] - p[:a]], [1.0], tmpl_het)
+    cache_het = init(prob_het, Broyden())
+    solve!(cache_het)
+    reinit!(cache_het; p = Dict{Symbol, Union{String, Float64}}(:a => 4.0, :extra => "world"))
+    sol_het = solve!(cache_het)
+    @test ForwardDiff.value(sol_het.u[1]) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_het.u[1], 1) == 0.0
+
+    tmpl_sym = Dict{Symbol, Union{String, D}}(:label => "hello", :a => d)
+    prob_sym = NonlinearProblem{false}((u, p) -> [u[1] - (haskey(p, :b) ? p[:b] : p[:a])], [1.0], tmpl_sym)
+    cache_sym = init(prob_sym, Broyden())
+    solve!(cache_sym)
+    reinit!(cache_sym; p = Dict{Symbol, Union{String, Float64}}(:label => "hi", :b => 5.0))
+    sol_sym = solve!(cache_sym)
+    @test ForwardDiff.value(sol_sym.u[1]) ≈ 5.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_sym.u[1], 1) == 0.0
+
+    # `SciMLBase.anyeltypedual(::AbstractDict)` has no cycle guard upstream, so test cyclic
+    # Dict lifting directly through `_lift_to_dual_p` rather than `init`.
+    fd_ext = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    cyc_d = Dict{Symbol, Union{Float64, D, AbstractDict}}(:a => d)
+    cyc_d[:self] = cyc_d
+    cyc_p = Dict{Symbol, Union{Float64, AbstractDict}}(:a => 4.0)
+    cyc_p[:self] = cyc_p
+    lifted_cyc = fd_ext._lift_to_dual_p(cyc_d, cyc_p)
+    @test lifted_cyc isa typeof(cyc_d)
+    @test ForwardDiff.value(lifted_cyc[:a]) === 4.0
+    @test ForwardDiff.partials(lifted_cyc[:a], 1) === 0.0
+    @test lifted_cyc[:self] === lifted_cyc
+end
