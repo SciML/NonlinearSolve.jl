@@ -79,7 +79,13 @@ function _construct_mutable_shell(x::T, names, values) where {T}
         args = ntuple(i -> values[i], count)
         for build in (constructor, T)
             applicable(build, args...) || continue
-            candidate = build(args...)
+            candidate = try
+                build(args...)
+            catch err
+                # A constructor may validate concrete values using scalar indexing.
+                err isa ErrorException && startswith(err.msg, "Scalar indexing is disallowed.") || rethrow()
+                continue
+            end
             candidate isa T && candidate !== x || continue
             _matches_mutable_shell(x, candidate, names, values) && return candidate
         end

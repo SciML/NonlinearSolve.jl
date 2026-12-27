@@ -110,6 +110,16 @@ mutable struct PartialParam{A}
 end
 PartialParam(value::A) where {A} = PartialParam{A}(value)
 
+mutable struct CheckedPartialParam{A}
+    const value::A
+    scratch
+    function CheckedPartialParam{A}(value) where {A}
+        value[1] > 0 || throw(ArgumentError("value must be positive"))
+        return new{A}(value)
+    end
+end
+CheckedPartialParam(value::A) where {A} = CheckedPartialParam{A}(value)
+
 mutable struct InitializedParam{A}
     const value::A
     scratch::Float32
@@ -143,15 +153,16 @@ mutable struct MutableBox{A}
     value::A
 end
 
-@testset "Compiled Newton with an undefined parameter field" begin
+@testset "Compiled Newton with an undefined field in $Param" for Param in (PartialParam, CheckedPartialParam)
     f(u, p) = u .- p.value
     jac(u, p) = Diagonal(one.(u))
     function solve_partial(u, p)
         return solve(NonlinearProblem(NonlinearFunction(f; jac), u, p), NewtonRaphson())
     end
     u, target = Float32[1], Float32[2]
-    host_p = PartialParam(target)
-    p = PartialParam(Reactant.to_rarray(target))
+    host_p = Param(target)
+    p = Param(Reactant.to_rarray(target))
+    field = p.value
     @test !isdefined(host_p, :scratch)
     @test !isdefined(p, :scratch)
     host = solve_partial(u, host_p)
@@ -159,7 +170,9 @@ end
     @test host.retcode == compiled.retcode == ReturnCode.Success
     @test Array(compiled.u) == host.u == Float32[2]
     @test Array(compiled.resid) == host.resid == Float32[0]
+    @test !isdefined(compiled.prob.p, :scratch)
     @test !isdefined(p, :scratch)
+    @test p.value === field
     @test Array(p.value) == Float32[2]
 end
 
