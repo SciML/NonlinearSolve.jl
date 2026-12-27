@@ -928,13 +928,18 @@ end
 function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     if state !== nothing && ismutable(x)
-        haskey(state.memo, x) && return state.memo[x]
+        if haskey(state.memo, x)
+            cached = state.memo[x]
+            cached !== x && (state.changes += 1)
+            return cached
+        end
         if x in state.active
             if !_has_duals(x)
                 state.memo[x] = x
                 return x
             end
             out = _alloc_cyclic_container(g, x)
+            state.changes += 1
             state.memo[x] = out
             return out
         end
@@ -1243,13 +1248,18 @@ end
 function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     if state !== nothing
-        haskey(state.memo, x) && return state.memo[x]
+        if haskey(state.memo, x)
+            cached = state.memo[x]
+            cached !== x && (state.changes += 1)
+            return cached
+        end
         if x in state.active
             if !_has_duals(x)
                 state.memo[x] = x
                 return x
             end
             out = _alloc_cyclic_container(g, x)
+            state.changes += 1
             state.memo[x] = out
             return out
         end
@@ -1426,8 +1436,10 @@ function _map_imm_sciml(g::G, x, st::_MapState, ::Val{top}) where {G, top}
     finally
         imm_key !== nothing && delete!(st.imm_active, imm_key)
     end
+    changed = st.changes != c0 || out !== x
+    changed && st.changes == c0 && (st.changes += 1)
     if !top && imm_key !== nothing
-        st.imm_memo[imm_key] = (out, st.changes != c0)
+        st.imm_memo[imm_key] = (out, changed)
     end
     return out
 end
@@ -1450,9 +1462,14 @@ function _map_duals(g::G, x, state = nothing) where {G}
         return _finish_mutable_sciml!(x, out, st)
     end
     if ismutable(x)
-        haskey(state.memo, x) && return state.memo[x]
+        if haskey(state.memo, x)
+            cached = state.memo[x]
+            cached !== x && (state.changes += 1)
+            return cached
+        end
         if x in state.active
             shell = _alloc_cyclic_sciml(g, x, state)
+            shell !== x && (state.changes += 1)
             state.memo[x] = shell
             return shell
         end
@@ -1579,7 +1596,11 @@ function (s::_SanitizeSymbolTags)(x::Dual{T, V, N}) where {T, V, N}
 end
 (::_SanitizeSymbolTags)(x) = x
 
-function _collect_dual_types!(x, out::Base.IdSet{Any}, seen::Base.IdSet{Any})
+function _collect_dual_types!(
+        x, out::Base.IdSet{Any}, seen::Base.IdSet{Any},
+        imm_seen::Base.IdSet{Any}, imm_roots::Vector{Any},
+        slot::Ref{Any}, intern::Base.IdDict{Any, Int},
+    )
     x === nothing && return nothing
     D = _static_dual_type(x)
     D === Nothing && return nothing
@@ -1591,26 +1612,37 @@ function _collect_dual_types!(x, out::Base.IdSet{Any}, seen::Base.IdSet{Any})
         x in seen && return nothing
         push!(seen, x)
     elseif isbitstype(typeof(x))
-        return nothing
+        D === _UnorderableDual || return nothing
+    else
+        imm_key = _imm_key!(slot, x, intern)
+        if imm_key !== nothing
+            if imm_key in imm_seen
+                slot[] = nothing
+                return nothing
+            end
+            push!(imm_roots, slot[])
+            slot[] = nothing
+            push!(imm_seen, imm_key)
+        end
     end
     if x isa AbstractArray
         for i in eachindex(x)
             isassigned(x, i) || continue
-            _collect_dual_types!(x[i], out, seen)
+            _collect_dual_types!(x[i], out, seen, imm_seen, imm_roots, slot, intern)
         end
     elseif x isa AbstractDict
         for v in values(x)
-            _collect_dual_types!(v, out, seen)
+            _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
         end
     elseif x isa Core.SimpleVector
         for i in 1:length(x)
             isassigned(x, i) || continue
-            _collect_dual_types!(x[i], out, seen)
+            _collect_dual_types!(x[i], out, seen, imm_seen, imm_roots, slot, intern)
         end
     else
         for i in 1:fieldcount(typeof(x))
             isdefined(x, i) || continue
-            _collect_dual_types!(getfield(x, i), out, seen)
+            _collect_dual_types!(getfield(x, i), out, seen, imm_seen, imm_roots, slot, intern)
         end
     end
     return nothing
@@ -1673,8 +1705,14 @@ end
 function _build_sanitizer(objs...)
     dtypes = Base.IdSet{Any}()
     seen = Base.IdSet{Any}()
+    imm_seen = Base.IdSet{Any}()
+    imm_roots = Any[]
+    slot = Ref{Any}(nothing)
+    intern = Base.IdDict{Any, Int}()
     for obj in objs
-        _collect_dual_types!(obj, dtypes, seen)
+        GC.@preserve obj _collect_dual_types!(
+            obj, dtypes, seen, imm_seen, imm_roots, slot, intern
+        )
     end
     deps = Base.IdDict{Any, Base.IdSet{Any}}()
     for D in dtypes
@@ -2529,8 +2567,17 @@ _permuted_dims_perm(::PermutedDimsArray{T, N, perm}) where {T, N, perm} = perm
 struct _LiftState
     memo::Base.IdDict{Any, Any}
     active::Base.IdSet{Any}
+    imm_memo::Base.IdDict{Any, Any}
+    imm_roots::Vector{Any}
+    intern::Base.IdDict{Any, Int}
+    slot::Ref{Any}
 end
-_LiftState() = _LiftState(Base.IdDict{Any, Any}(), Base.IdSet{Any}())
+function _LiftState()
+    return _LiftState(
+        Base.IdDict{Any, Any}(), Base.IdSet{Any}(),
+        Base.IdDict{Any, Any}(), Any[], Base.IdDict{Any, Int}(), Ref{Any}(nothing),
+    )
+end
 
 function _alloc_cyclic_lift_placeholder(tbuf, pbuf, st::_LiftState, depth::Int = 0)
     depth > 4 && return pbuf
@@ -2691,30 +2738,79 @@ function _lift_reshaped_array(template::Base.ReshapedArray, p::AbstractArray, st
     return reshape(_lift_to_dual_p(parent(template), p_parent, st), size(p))
 end
 
+function _lift_compatible(tv, v)
+    return (tv isa Dual && v isa Real) ||
+        (tv isa Complex{<:Dual} && v isa Number) ||
+        (SciMLStructures.isscimlstructure(tv) && SciMLStructures.isscimlstructure(v)) ||
+        (tv isa AbstractDict && v isa AbstractDict) ||
+        (tv isa AbstractArray && v isa AbstractArray) ||
+        (tv isa NamedTuple && v isa NamedTuple && keys(tv) === keys(v)) ||
+        (tv isa Tuple && v isa Tuple && length(tv) == length(v)) ||
+        (typeof(tv) === typeof(v) && !(v isa Number))
+end
+
 function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
-    haskey(template, k) && return _lift_to_dual_p(template[k], v, st)
+    if haskey(template, k)
+        tv = template[k]
+        (v isa typeof(tv) || _lift_compatible(tv, v)) && return _lift_to_dual_p(tv, v, st)
+    end
     if v isa V && !(v isa Number && _dual_type(V) !== Nothing)
         return v
     end
     for tv in values(template)
-        if (tv isa Dual && v isa Real) ||
-                (tv isa Complex{<:Dual} && v isa Number) ||
-                (SciMLStructures.isscimlstructure(tv) && SciMLStructures.isscimlstructure(v)) ||
-                (tv isa AbstractDict && v isa AbstractDict) ||
-                (tv isa AbstractArray && v isa AbstractArray) ||
-                (tv isa NamedTuple && v isa NamedTuple && keys(tv) === keys(v)) ||
-                (tv isa Tuple && v isa Tuple && length(tv) == length(v))
-            return _lift_to_dual_p(tv, v, st)
-        end
+        _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
+    end
+    return convert(V, v)
+end
+
+function _lift_array_elem(
+        template, i, has_pos::Bool, v, ::Type{V}, st::_LiftState,
+    ) where {V}
+    if has_pos
+        tv = template[i]
+        (v isa typeof(tv) || _lift_compatible(tv, v)) && return _lift_to_dual_p(tv, v, st)
+    end
+    if v isa V && !(v isa Number && _dual_type(V) !== Nothing)
+        return v
+    end
+    for j in eachindex(template)
+        isassigned(template, j) || continue
+        tv = template[j]
+        _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
     end
     return convert(V, v)
 end
 
 function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T}
     p isa T && return p
-    if ismutable(p) && haskey(st.memo, p)
-        return st.memo[p]
+    if ismutable(p)
+        haskey(st.memo, p) && return st.memo[p]
+        return _lift_to_dual_p_body(template, p, st)
     end
+    if isbitstype(typeof(p)) ||
+            (template isa Dual && p isa Real) ||
+            (template isa Complex{<:Dual} && p isa Number)
+        return _lift_to_dual_p_body(template, p, st)
+    end
+    return GC.@preserve p begin
+        imm_key = _imm_key!(st.slot, p, st.intern)
+        if imm_key !== nothing
+            mkey = (T, imm_key)
+            if haskey(st.imm_memo, mkey)
+                st.slot[] = nothing
+                return st.imm_memo[mkey]
+            end
+            push!(st.imm_roots, st.slot[])
+            st.slot[] = nothing
+            out = _lift_to_dual_p_body(template, p, st)
+            st.imm_memo[mkey] = out
+            return out
+        end
+        _lift_to_dual_p_body(template, p, st)
+    end
+end
+
+function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
     if template isa Dual && p isa Real
         return convert(T, p)
     elseif template isa Complex{<:Dual} && p isa Number
@@ -2752,30 +2848,26 @@ function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T
             if ismutable(p) && ArrayInterface.can_setindex(p)
                 out = similar(p, eltype(T))
                 st.memo[p] = out
-                ex_idx = findfirst(i -> isassigned(template, i), eachindex(template))
-                if ex_idx === nothing
-                    for i in eachindex(p)
-                        isassigned(p, i) || continue
-                        out[i] = convert(eltype(T), p[i])
-                    end
-                    return out
-                end
-                exemplar = template[ex_idx]
+                same_size = size(template) == size(p)
                 for i in eachindex(p)
                     isassigned(p, i) || continue
-                    ti = size(template) == size(p) && isassigned(template, i) ? template[i] :
-                        exemplar
-                    out[i] = _lift_to_dual_p(ti, p[i], st)
+                    has_pos = same_size && isassigned(template, i)
+                    out[i] = _lift_array_elem(template, i, has_pos, p[i], eltype(T), st)
                 end
                 return out
             end
             if size(template) == size(p)
-                return map((tv, pv) -> _lift_to_dual_p(tv, pv, st), template, p)
+                return map(
+                    (tv, pv) -> (pv isa typeof(tv) || _lift_compatible(tv, pv)) ?
+                        _lift_to_dual_p(tv, pv, st) :
+                        _lift_array_elem(template, firstindex(template), false, pv, eltype(T), st),
+                    template, p,
+                )
             end
-            ex_idx = findfirst(i -> isassigned(template, i), eachindex(template))
-            ex_idx === nothing && return convert(T, p)
-            exemplar = template[ex_idx]
-            return map(v -> _lift_to_dual_p(exemplar, v, st), p)
+            return map(
+                v -> _lift_array_elem(template, firstindex(template), false, v, eltype(T), st),
+                p,
+            )
         end
         return convert(T, p)
     elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)

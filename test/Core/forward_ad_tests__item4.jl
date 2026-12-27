@@ -4150,3 +4150,169 @@ end
     @test ForwardDiff.value(sol.u[1]) ≈ 7.0 atol = 1.0e-10
     @test ForwardDiff.partials(sol.u[1], 1) ≈ 0.0 atol = 1.0e-10
 end
+
+struct _ImmShareSP{A}
+    a::A
+end
+SciMLStructures.isscimlstructure(::_ImmShareSP) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_ImmShareSP) = p.a, _ImmShareSP, true
+SciMLStructures.replace(::SciMLStructures.Tunable, ::_ImmShareSP, v) = _ImmShareSP(v)
+
+@testset "Shared and cyclic mutable leaves inside immutable containers" begin
+    f_imm(u, p) = u .^ 2 .- p.second[:k].a[1]
+    d_imm = ForwardDiff.derivative(4.0) do a
+        m = Any[a]
+        p = (first = m, second = Base.ImmutableDict(:k => _ImmShareSP(m)))
+        only(solve(NonlinearProblem{false}(f_imm, [2.0], p), NewtonRaphson()).u)
+    end
+    @test d_imm ≈ 0.25 atol = 1.0e-10
+
+    f_sv(u, p) = u .^ 2 .- p.second[1].a[1]
+    d_sv = ForwardDiff.derivative(4.0) do a
+        m = Any[a]
+        p = (first = m, second = SVector{1, Any}(_ImmShareSP(m)))
+        only(solve(NonlinearProblem{false}(f_sv, [2.0], p), NewtonRaphson()).u)
+    end
+    @test d_sv ≈ 0.25 atol = 1.0e-10
+
+    f_nt(u, p) = u .^ 2 .- p.second.k.a[1]
+    d_nt = ForwardDiff.derivative(4.0) do a
+        m = Any[a]
+        p = (first = m, second = NamedTuple{(:k,), Tuple{Any}}((_ImmShareSP(m),)))
+        only(solve(NonlinearProblem{false}(f_nt, [2.0], p), NewtonRaphson()).u)
+    end
+    @test d_nt ≈ 0.25 atol = 1.0e-10
+
+    f_cyc(u, p) = u .^ 2 .- p[2][:k].a[1]
+    d_cyc = ForwardDiff.derivative(4.0) do a
+        m = Any[a, nothing]
+        m[2] = Base.ImmutableDict(:k => _ImmShareSP(m))
+        only(solve(NonlinearProblem{false}(f_cyc, [2.0], m), NewtonRaphson()).u)
+    end
+    @test d_cyc ≈ 0.25 atol = 1.0e-10
+
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:imm_share_reinit, Float64}, Float64, 1}
+    d = D(4.0, ForwardDiff.Partials((1.0,)))
+    p_unshared = (first = Any[d], second = Base.ImmutableDict(:k => _ImmShareSP(Any[d])))
+    m_shared = Any[d]
+    p_shared = (first = m_shared, second = Base.ImmutableDict(:k => _ImmShareSP(m_shared)))
+    cache = init(NonlinearProblem{false}(f_imm, [1.0], p_unshared), Broyden())
+    reinit!(cache; p = p_shared)
+    sol = solve!(cache)
+    @test ForwardDiff.value(sol.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    fd_ext = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    T_new = ForwardDiff.Tag{:imm_share_retag, Float64}
+    retagged = fd_ext._map_duals(fd_ext.RetagDual{T_new, D}(), p_shared)
+    @test retagged.second[:k].a[1] isa ForwardDiff.Dual{T_new}
+end
+
+@testset "Immutable DAG scaling in sanitizer collection and reinit! lifting" begin
+    D_in = ForwardDiff.Dual{:dag_san_in, Float64, 1}
+    D_out = ForwardDiff.Dual{:dag_san_out, D_in, 1}
+    d_n = D_out(
+        D_in(4.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((D_in(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    function make_nt_dag(val, depth)
+        node::Any = [val]
+        for _ in 1:depth
+            node = NamedTuple{(:a, :b), Tuple{Any, Any}}((node, node))
+        end
+        return node
+    end
+    leaf_nt(x::NamedTuple) = leaf_nt(x.a)
+    leaf_nt(x::Vector) = x[1]
+
+    fd_ext = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    p_san_w = make_nt_dag(d_n, 2)
+    fd_ext._build_sanitizer(p_san_w)
+    solve(NonlinearProblem{false}((u, p) -> u .^ 2 .- leaf_nt(p), [1.0], p_san_w), Broyden())
+    p_san_24 = make_nt_dag(d_n, 24)
+    # Time `_build_sanitizer` directly (`SciMLBase.should_warn_paramtype` and
+    # `anyeltypedual` still walk non-concrete `NamedTuple` DAGs without memoization).
+    t_san = @elapsed san_24 = fd_ext._build_sanitizer(p_san_24)
+    @test san_24 isa fd_ext._SanitizeSymbolTags
+    @test t_san < 0.5
+    sol_san = solve(
+        NonlinearProblem{false}((u, p) -> u .^ 2 .- leaf_nt(p), [1.0], make_nt_dag(d_n, 16)),
+        Broyden(),
+    )
+    @test ForwardDiff.value(ForwardDiff.value(sol_san.u[1])) ≈ 2.0 atol = 1.0e-10
+
+    # P2-1: `_collect_dual_types!` on isbits `_UnorderableDual` tuple
+    dtypes = Base.IdSet{Any}()
+    fd_ext._collect_dual_types!(
+        (ForwardDiff.Dual{:s1}(1.0, 1.0), ForwardDiff.Dual{:s2}(2.0, 1.0)),
+        dtypes, Base.IdSet{Any}(), Base.IdSet{Any}(), Any[], Ref{Any}(nothing), Base.IdDict{Any, Int}(),
+    )
+    @test length(dtypes) == 2
+
+    # ImmutableDict DAG sharing and O(d) scaling during `reinit!`
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:dag_lift, Float64}, Float64, 1}
+    d = D(4.0, ForwardDiff.Partials((1.0,)))
+    function make_idict_dag(val, ::Type{V}, depth) where {V}
+        U = Union{Vector{V}, Base.ImmutableDict}
+        node::U = V[val]
+        for _ in 1:depth
+            d1 = Base.ImmutableDict{Symbol, U}(:a, node)
+            node = Base.ImmutableDict{Symbol, U}(d1, :b, node)
+        end
+        return node
+    end
+    leaf_id(x::Base.ImmutableDict) = leaf_id(x[:a])
+    leaf_id(x::Vector) = x[1]
+
+    c_w = init(NonlinearProblem{false}((u, p) -> u .^ 2 .- leaf_id(p), [1.0], make_idict_dag(d, D, 2)), Broyden())
+    reinit!(c_w; p = make_idict_dag(9.0, Float64, 2))
+
+    c_d = init(NonlinearProblem{false}((u, p) -> u .^ 2 .- leaf_id(p), [1.0], make_idict_dag(d, D, 18)), Broyden())
+    p_0 = make_idict_dag(9.0, Float64, 18)
+    t_lift = @elapsed reinit!(c_d; p = p_0)
+    @test c_d.p[:a] === c_d.p[:b]
+    @test t_lift < 2.0
+    @test ForwardDiff.value(solve!(c_d).u[1]) ≈ 3.0 atol = 1.0e-10
+end
+
+@testset "reinit! on heterogeneous Union arrays and dicts" begin
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:union_reinit, Float64}, Float64, 1}
+    d = D(4.0, ForwardDiff.Partials((1.0,)))
+
+    f_vec(u, p) = u .^ 2 .- (p[1] === nothing ? p[2] : p[1])
+    c_vec = init(NonlinearProblem{false}(f_vec, [1.0], Union{D, Nothing}[d, nothing]), Broyden())
+    reinit!(c_vec; p = Union{Float64, Nothing}[nothing, 9.0])
+    sol_vec = solve!(c_vec)
+    @test ForwardDiff.value(sol_vec.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_vec.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    f_str(u, p) = u .^ 2 .- (p[1] isa String ? p[2] : p[1])
+    c_str = init(NonlinearProblem{false}(f_str, [1.0], Union{D, String}[d, "tag"]), Broyden())
+    reinit!(c_str; p = Union{Float64, String}["tag", 9.0, 16.0])
+    sol_str = solve!(c_str)
+    @test ForwardDiff.value(sol_str.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_str.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    f_dict(u, p) = u .^ 2 .- (p[:a] === nothing ? p[:b] : p[:a])
+    c_dict = init(
+        NonlinearProblem{false}(f_dict, [1.0], Dict{Symbol, Union{D, Nothing}}(:a => d, :b => nothing)),
+        Broyden(),
+    )
+    reinit!(c_dict; p = Dict{Symbol, Union{Float64, Nothing}}(:a => nothing, :b => 9.0))
+    sol_dict = solve!(c_dict)
+    @test ForwardDiff.value(sol_dict.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_dict.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    # Preferred-slot match preserves non-Dual scalars in heterogeneous `Any` containers
+    f_any_d(u, p) = u .^ 2 .- (p[:a] + p[:b])
+    c_any_d = init(NonlinearProblem{false}(f_any_d, [1.0], Dict{Symbol, Any}(:a => d, :b => 1.0)), Broyden())
+    reinit!(c_any_d; p = Dict{Symbol, Float64}(:a => 9.0, :b => 2.0))
+    @test c_any_d.p[:a] === D(9.0, ForwardDiff.Partials((0.0,)))
+    @test c_any_d.p[:b] === 2.0
+
+    f_any_v(u, p) = u .^ 2 .- (p[1] + p[2])
+    c_any_v = init(NonlinearProblem{false}(f_any_v, [1.0], Any[d, 1.0]), Broyden())
+    reinit!(c_any_v; p = Float64[9.0, 2.0])
+    @test c_any_v.p[1] === D(9.0, ForwardDiff.Partials((0.0,)))
+    @test c_any_v.p[2] === 2.0
+end
