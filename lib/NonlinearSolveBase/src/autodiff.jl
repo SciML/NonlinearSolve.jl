@@ -329,7 +329,61 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
 end
 
 implicit_sensitivity_solve(A::Number, B) = A \ B
-implicit_sensitivity_solve(A::StaticArray, B::StaticArray) = A \ B
+@noinline function _singular_static_sensitivity_solve(
+        A::StaticArray, B::StaticArray, ::Type{S}
+    ) where {S}
+    z_fb = if Utils.is_extension_loaded(Val(:LinearSolve))
+        implicit_sensitivity_solve(Array(A), Array(B))
+    else
+        LinearAlgebra.pinv(Array(A)) * Array(B)
+    end
+    return S(z_fb)
+end
+
+function implicit_sensitivity_solve(
+        A::SMatrix{M, P}, B::SMatrix{M, K}
+    ) where {M, P, K}
+    T = typeof(one(eltype(A)) \ one(eltype(B)))
+    S = SMatrix{P, K, T}
+    z = try
+        A \ B
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return _singular_static_sensitivity_solve(A, B, S)
+    end
+    (!all(isfinite, B) || all(isfinite, z)) && return z
+    return _singular_static_sensitivity_solve(A, B, typeof(z))
+end
+
+function implicit_sensitivity_solve(
+        A::SMatrix{M, P}, B::SVector{M}
+    ) where {M, P}
+    T = typeof(one(eltype(A)) \ one(eltype(B)))
+    S = SVector{P, T}
+    z = try
+        A \ B
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return _singular_static_sensitivity_solve(A, B, S)
+    end
+    (!all(isfinite, B) || all(isfinite, z)) && return z
+    return _singular_static_sensitivity_solve(A, B, typeof(z))
+end
+
+function implicit_sensitivity_solve(A::StaticArray, B::StaticArray)
+    z = try
+        A \ B
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return if Utils.is_extension_loaded(Val(:LinearSolve))
+            implicit_sensitivity_solve(Array(A), Array(B))
+        else
+            LinearAlgebra.pinv(Array(A)) * Array(B)
+        end
+    end
+    (!all(isfinite, B) || all(isfinite, z)) && return z
+    return _singular_static_sensitivity_solve(A, B, typeof(z))
+end
 
 function implicit_sensitivity_solve(A, B)
     Utils.is_extension_loaded(Val(:LinearSolve)) || return A \ B

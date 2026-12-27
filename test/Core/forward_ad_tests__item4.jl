@@ -1937,9 +1937,13 @@ SciMLStructures.replace(::SciMLStructures.Constants, s::MutCyclicSciML2R6, v) =
     @test SciMLBase.successful_retcode(sol_sc)
     @test sol_sc.u ≈ 2.0 atol = 1.0e-10
 
-    mem = Memory{Float64}(undef, 1)
-    mem[1] = 4.0
-    for extra_field in (:fast, "abc", Core.svec(1, 2), Base, mem)
+    extra_fields = Any[:fast, "abc", Core.svec(1, 2), Base]
+    @static if VERSION >= v"1.11"
+        mem = Memory{Float64}(undef, 1)
+        mem[1] = 4.0
+        push!(extra_fields, mem)
+    end
+    for extra_field in extra_fields
         p_mix = (; tag = extra_field, data = Any[4.0])
         sol_m = solve(NonlinearProblem((u, p) -> [u[1]^2 - p.data[1]], [1.0], p_mix), NewtonRaphson())
         @test SciMLBase.successful_retcode(sol_m)
@@ -2079,4 +2083,347 @@ end
     @test NonlinearSolveBase._primal_real_value(
         Complex(ForwardDiff.Dual{:cplx_val_r6}(1.0e-8, 1.0), ForwardDiff.Dual{:cplx_val_r6}(0.0, 0.0)),
     ) === 1.0e-8
+end
+
+
+mutable struct InplaceSciMLR7
+    vals::Vector{Any}
+end
+SciMLStructures.isscimlstructure(::InplaceSciMLR7) = true
+SciMLStructures.ismutablescimlstructure(::InplaceSciMLR7) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::InplaceSciMLR7) =
+    (s.vals, v -> (copyto!(s.vals, v); s), true)
+
+struct ImmFlaggedMutSciMLR7
+    vals::Vector{Any}
+end
+SciMLStructures.isscimlstructure(::ImmFlaggedMutSciMLR7) = true
+SciMLStructures.ismutablescimlstructure(::ImmFlaggedMutSciMLR7) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::ImmFlaggedMutSciMLR7) =
+    (s.vals, v -> (copyto!(s.vals, v); s), true)
+
+mutable struct AbsentTunableCyclicR7
+    c::Vector{Any}
+end
+SciMLStructures.isscimlstructure(::AbsentTunableCyclicR7) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, ::AbsentTunableCyclicR7) =
+    (nothing, nothing, nothing)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, s::AbsentTunableCyclicR7) =
+    (s.c, v -> AbsentTunableCyclicR7(v), true)
+SciMLStructures.replace(::SciMLStructures.Constants, ::AbsentTunableCyclicR7, v) =
+    AbsentTunableCyclicR7(v)
+
+mutable struct MutParamCyclicR7{T}
+    vals::T
+    next::Any
+end
+SciMLStructures.isscimlstructure(::MutParamCyclicR7) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::MutParamCyclicR7) =
+    (s.vals, v -> MutParamCyclicR7(v, s.next), true)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, s::MutParamCyclicR7) =
+    (s.next, v -> MutParamCyclicR7(s.vals, v), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::MutParamCyclicR7, v) =
+    MutParamCyclicR7(v, s.next)
+SciMLStructures.replace(::SciMLStructures.Constants, s::MutParamCyclicR7, v) =
+    MutParamCyclicR7(s.vals, v)
+
+mutable struct MutParamCyclic2R7{T, U}
+    vals::T
+    meta::U
+    next::Any
+end
+SciMLStructures.isscimlstructure(::MutParamCyclic2R7) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::MutParamCyclic2R7) =
+    (s.vals, v -> MutParamCyclic2R7(v, s.meta, s.next), true)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, s::MutParamCyclic2R7) =
+    (s.meta, v -> MutParamCyclic2R7(s.vals, v, s.next), true)
+SciMLStructures.canonicalize(::SciMLStructures.Discrete, s::MutParamCyclic2R7) =
+    (s.next, v -> MutParamCyclic2R7(s.vals, s.meta, v), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::MutParamCyclic2R7, v) =
+    MutParamCyclic2R7(v, s.meta, s.next)
+SciMLStructures.replace(::SciMLStructures.Constants, s::MutParamCyclic2R7, v) =
+    MutParamCyclic2R7(s.vals, v, s.next)
+SciMLStructures.replace(::SciMLStructures.Discrete, s::MutParamCyclic2R7, v) =
+    MutParamCyclic2R7(s.vals, s.meta, v)
+
+struct ImmBoxR7{T}
+    data::Vector{T}
+end
+struct OuterInlineR7
+    flag::Bool
+    child::ImmBoxR7{Any}
+end
+
+@testset "Bounded NonlinearProblem with non-Dual bounds and structured Dual p" begin
+    for alg in (NewtonRaphson(), BoundedTrustRegion(), TrustRegion())
+        d_active = ForwardDiff.derivative(2.0) do x
+            prob = NonlinearProblem(
+                (u, p) -> [u[1] - p.a], [3.0], (; a = x); lb = [2.5], ub = [10.0],
+            )
+            only(solve(prob, alg).u)
+        end
+        @test d_active ≈ 0.0 atol = 1.0e-10
+
+        d_inactive = ForwardDiff.derivative(2.0) do x
+            prob = NonlinearProblem(
+                (u, p) -> [u[1] - p.a], [3.0], (; a = x); lb = [-1.0], ub = [10.0],
+            )
+            only(solve(prob, alg).u)
+        end
+        @test d_inactive ≈ 1.0 atol = 1.0e-10
+    end
+
+    d_init = ForwardDiff.derivative(2.0) do x
+        prob = NonlinearProblem(
+            (u, p) -> [u[1] - p.a], [3.0], (; a = x); lb = [2.5], ub = [10.0],
+        )
+        cache = init(prob, NewtonRaphson())
+        only(solve!(cache).u)
+    end
+    @test d_init ≈ 0.0 atol = 1.0e-10
+
+    d_u0_active = ForwardDiff.derivative(2.0) do x
+        prob = NonlinearProblem(
+            (u, p) -> [u[1] - 0.5], [3.0 + zero(x)], (; a = 1.0); lb = [2.5], ub = [10.0],
+        )
+        only(solve(prob, TrustRegion()).u)
+    end
+    @test d_u0_active ≈ 0.0 atol = 1.0e-10
+end
+
+@testset "Rank-deficient StaticArray implicit sensitivity solve" begin
+    d2 = ForwardDiff.derivative(2.0) do x
+        f2(u, p) = SA[u[1] - p.a, zero(u[1])]
+        prob = NonlinearProblem(f2, SA[1.0 + zero(x), 3x], (; a = x))
+        solve(prob, TrustRegion()).u
+    end
+    @test all(isfinite, d2)
+    @test d2 ≈ SA[1.0, 3.0] atol = 1.0e-8
+
+    d3 = ForwardDiff.derivative(2.0) do x
+        f3(u, p) = SA[u[1] - p.a, zero(u[1]), zero(u[1])]
+        prob = NonlinearProblem(f3, SA[1.0 + zero(x), 3x, 5x], (; a = x))
+        solve(prob, TrustRegion()).u
+    end
+    @test all(isfinite, d3)
+    @test d3 ≈ SA[1.0, 3.0, 5.0] atol = 1.0e-8
+
+    A4 = SMatrix{4, 4, Float64}(
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    )
+    B4 = SVector{4, Float64}(1.0, 0.0, 0.0, 0.0)
+    z4 = NonlinearSolveBase.implicit_sensitivity_solve(A4, B4)
+    @test z4 isa SVector{4, Float64}
+    @test all(isfinite, z4)
+    @test z4 ≈ SA[1.0, 0.0, 0.0, 0.0] atol = 1.0e-8
+end
+
+@testset "Mutable SciMLStructures without replace do not mutate caller p" begin
+    mutated = Ref(false)
+    deriv = ForwardDiff.derivative(4.0) do x
+        p = InplaceSciMLR7(Any[x])
+        sol = solve(NonlinearProblem((u, p) -> [u[1]^2 - p.vals[1]], [1.0], p), Broyden())
+        mutated[] = !(p.vals[1] isa ForwardDiff.Dual)
+        only(sol.u)
+    end
+    @test deriv ≈ 0.25 atol = 1.0e-10
+    @test !mutated[]
+
+    mutated_init = Ref(false)
+    deriv_init = ForwardDiff.derivative(4.0) do x
+        p = InplaceSciMLR7(Any[x])
+        cache = init(NonlinearProblem((u, p) -> [u[1]^2 - p.vals[1]], [1.0], p), Broyden())
+        sol = solve!(cache)
+        mutated_init[] = !(p.vals[1] isa ForwardDiff.Dual)
+        only(sol.u)
+    end
+    @test deriv_init ≈ 0.25 atol = 1.0e-10
+    @test !mutated_init[]
+
+    mutated_iv = Ref(false)
+    deriv_iv = ForwardDiff.derivative(4.0) do x
+        p = InplaceSciMLR7(Any[x])
+        sol = solve(IntervalNonlinearProblem((u, p) -> u^2 - p.vals[1], (0.0, 5.0), p), ITP())
+        mutated_iv[] = !(p.vals[1] isa ForwardDiff.Dual)
+        sol.u
+    end
+    @test deriv_iv ≈ 0.25 atol = 1.0e-10
+    @test !mutated_iv[]
+
+    mutated_flag = Ref(false)
+    deriv_flag = ForwardDiff.derivative(4.0) do x
+        p = ImmFlaggedMutSciMLR7(Any[x])
+        sol = solve(NonlinearProblem((u, p) -> [u[1]^2 - p.vals[1]], [1.0], p), Broyden())
+        mutated_flag[] = !(p.vals[1] isa ForwardDiff.Dual)
+        only(sol.u)
+    end
+    @test deriv_flag ≈ 0.25 atol = 1.0e-10
+    @test !mutated_flag[]
+end
+
+@testset "Cyclic and DAG immutable AbstractArray wrappers with can_setindex" begin
+    d_view = ForwardDiff.derivative(4.0) do x
+        a = Any[x, nothing]
+        v = view(a, 1:2)
+        a[2] = v
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [one(x)], v), Broyden()).u)
+    end
+    @test d_view ≈ 0.25 atol = 1.0e-10
+
+    d_sized = ForwardDiff.derivative(4.0) do x
+        a = Any[x, nothing]
+        sv = SizedVector{2}(a)
+        a[2] = sv
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [one(x)], sv), Broyden()).u)
+    end
+    @test d_sized ≈ 0.25 atol = 1.0e-10
+
+    d_perm = ForwardDiff.derivative(4.0) do x
+        m = Matrix{Any}(undef, 2, 2)
+        fill!(m, nothing)
+        m[1, 1] = x
+        pm = PermutedDimsArray(m, (2, 1))
+        m[1, 2] = pm
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - p[1, 1]], [one(x)], pm), Broyden()).u)
+    end
+    @test d_perm ≈ 0.25 atol = 1.0e-10
+
+    d_dag_view = ForwardDiff.derivative(4.0) do x
+        node = Any[x, nothing]
+        for _ in 1:20
+            v = view(node, 1:2)
+            node = Any[v, v]
+        end
+        p = view(node, 1:2)
+        leaf(w) = w isa AbstractArray ? leaf(w[1]) : w
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf(p)], [one(x)], p), Broyden()).u)
+    end
+    @test d_dag_view ≈ 0.25 atol = 1.0e-10
+
+    d_dag_sized = ForwardDiff.derivative(4.0) do x
+        node = Any[x, nothing]
+        for _ in 1:20
+            sv = SizedVector{2}(node)
+            node = Any[sv, sv]
+        end
+        p = SizedVector{2}(node)
+        leaf(w) = w isa AbstractArray ? leaf(w[1]) : w
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf(p)], [one(x)], p), Broyden()).u)
+    end
+    @test d_dag_sized ≈ 0.25 atol = 1.0e-10
+end
+
+@testset "Nested-AD reinit! preserves inner-only Dual tags" begin
+    d_inner_u0 = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a]
+            jac(u, p) = [1.0 0.0; 2.0 0.0]
+            prob = NonlinearLeastSquaresProblem(
+                NonlinearFunction(residual; jac), [1.0 + zero(a), a], (; a = a + b),
+            )
+            cache = init(prob, GaussNewton())
+            solve!(cache)
+            SciMLBase.reinit!(cache, [1.0 + zero(a), 2a]; p = (; a = 3b + a))
+            sol2 = solve!(cache)
+            sol2.u[1] * sol2.u[2]
+        end
+    end
+    @test d_inner_u0 ≈ 6.0 atol = 1.0e-10
+
+    d_keep_u0 = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a]
+            jac(u, p) = [1.0 0.0; 2.0 0.0]
+            prob = NonlinearLeastSquaresProblem(
+                NonlinearFunction(residual; jac), [1.0 + zero(a), 2a], (; a = a + b),
+            )
+            cache = init(prob, GaussNewton())
+            solve!(cache)
+            SciMLBase.reinit!(cache; p = (; a = 3b + a))
+            sol2 = solve!(cache)
+            sol2.u[1] * sol2.u[2]
+        end
+    end
+    @test d_keep_u0 ≈ 6.0 atol = 1.0e-10
+
+    d_inner_p = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            residual(u, p) = [u[1] - p.a, 2u[1] - 2p.a]
+            jac(u, p) = [1.0 0.0; 2.0 0.0]
+            prob = NonlinearLeastSquaresProblem(
+                NonlinearFunction(residual; jac), [1.0 + zero(a), b], (; a = a),
+            )
+            cache = init(prob, GaussNewton())
+            solve!(cache)
+            SciMLBase.reinit!(cache, [1.0 + zero(a), 2b])
+            sol2 = solve!(cache)
+            sol2.u[1] * sol2.u[2]
+        end
+    end
+    @test d_inner_p ≈ 2.0 atol = 1.0e-10
+end
+
+@testset "Cyclic SciMLStructures with absent portions and parametric structs" begin
+    d_absent = ForwardDiff.derivative(4.0) do x
+        s = AbsentTunableCyclicR7(Any[x])
+        push!(s.c, s)
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - p.c[1]], [one(x)], s), Broyden()).u)
+    end
+    @test d_absent ≈ 0.25 atol = 1.0e-10
+
+    d = ForwardDiff.Dual{:mp_r7}(4.0, 1.0)
+    mc = MutParamCyclicR7([d], nothing)
+    mc.next = mc
+    s = NonlinearSolveBase.nodual_value(mc)
+    @test s isa MutParamCyclicR7{Vector{Float64}}
+    @test s.next === s
+    @test s.vals[1] === 4.0
+    @test !(s.next.vals[1] isa ForwardDiff.Dual)
+
+    d_mp = ForwardDiff.derivative(4.0) do x
+        p = MutParamCyclicR7([x], nothing)
+        p.next = p
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - p.vals[1]], [one(x)], p), Broyden()).u)
+    end
+    @test d_mp ≈ 0.25 atol = 1.0e-10
+
+    mc2 = MutParamCyclic2R7([d], [d], nothing)
+    mc2.next = mc2
+    s2 = NonlinearSolveBase.nodual_value(mc2)
+    @test s2 isa MutParamCyclic2R7{Vector{Float64}, Vector{Float64}}
+    @test s2.next === s2
+    @test s2.vals[1] === 4.0
+    @test s2.meta[1] === 4.0
+end
+
+@testset "Mixed-size allocatedinline immutable DAG memoization" begin
+    NT = NamedTuple{(:flag, :l, :r), Tuple{Bool, Any, Any}}
+    leaf_nt(w) = w isa NamedTuple ? leaf_nt(w.l) : w
+    ForwardDiff.derivative(4.0) do x
+        n = NT((true, x, x))
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf_nt(p)], [one(x)], n), Broyden()).u)
+    end
+    t_nt = @elapsed begin
+        d_nt = ForwardDiff.derivative(4.0) do x
+            n = NT((true, x, x))
+            for i in 1:20
+                n = NT((iseven(i), n, n))
+            end
+            leaf(w) = w isa NamedTuple ? leaf(w.l) : w
+            only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf(p)], [one(x)], n), Broyden()).u)
+        end
+        @test d_nt ≈ 0.25 atol = 1.0e-10
+    end
+    @test t_nt < 5.0
+
+    d_outer = ForwardDiff.derivative(4.0) do x
+        leaf_v = Any[x]
+        node = OuterInlineR7(true, ImmBoxR7(leaf_v))
+        for i in 1:16
+            node = OuterInlineR7(iseven(i), ImmBoxR7(Any[node, node]))
+        end
+        leaf_o(w) = w isa OuterInlineR7 ? leaf_o(w.child.data[1]) : w
+        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf_o(p)], [one(x)], node), Broyden()).u)
+    end
+    @test d_outer ≈ 0.25 atol = 1.0e-10
 end

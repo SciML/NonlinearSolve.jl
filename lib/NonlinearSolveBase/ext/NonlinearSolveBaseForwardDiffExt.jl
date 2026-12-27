@@ -308,23 +308,69 @@ end
 _combine_dual(a::Dual, _) = a
 _combine_dual(_, b) = b
 
-@inline function _is_ptr_words(@nospecialize(TU::DataType))
-    isconcretetype(TU) && isstructtype(TU) && !ismutabletype(TU) || return false
-    nf = fieldcount(TU)
-    w = sizeof(UInt)
-    (nf > 0 && sizeof(TU) == nf * w) || return false
-    for i in 1:nf
-        fieldoffset(TU, i) == (i - 1) * w || return false
-        F = fieldtype(TU, i)
-        if isbitstype(F)
-            sizeof(F) == w || return false
-        elseif F isa Union
-            return false
-        elseif isconcretetype(F) && isstructtype(F) && !ismutabletype(F)
-            sizeof(F) == w || return false
-        end
+struct _UndefField end
+struct _PtrKey
+    addr::UInt
+end
+
+@inline function _obj_ptr!(slot::R, @nospecialize(v)) where {R}
+    slot[] = v
+    p = GC.@preserve slot unsafe_load(Ptr{UInt}(pointer_from_objref(slot)))
+    slot[] = nothing
+    return p
+end
+
+function _field_val_key!(slot::R, @nospecialize(fv), @nospecialize(F), depth::Int) where {R}
+    TF = typeof(fv)
+    if isbitstype(TF)
+        return isbitstype(F) ? fv : (TF, fv)
     end
-    return true
+    if depth < 4 && isconcretetype(F) && isstructtype(F) && !ismutabletype(F) &&
+            fieldcount(F) > 0 && !(F <: Base.ImmutableDict)
+        return _struct_field_key!(slot, fv, depth + 1)
+    end
+    return _PtrKey(_obj_ptr!(slot, fv))
+end
+
+function _struct_field_key!(slot::R, @nospecialize(u), depth::Int) where {R}
+    TU = typeof(u)
+    nf = fieldcount(TU)
+    if nf == 1
+        k1 = isdefined(u, 1) ?
+            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        return (TU, k1)
+    elseif nf == 2
+        k1 = isdefined(u, 1) ?
+            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        k2 = isdefined(u, 2) ?
+            _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        return (TU, k1, k2)
+    elseif nf == 3
+        k1 = isdefined(u, 1) ?
+            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        k2 = isdefined(u, 2) ?
+            _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        k3 = isdefined(u, 3) ?
+            _field_val_key!(slot, getfield(u, 3), fieldtype(TU, 3), depth) : _UndefField()
+        return (TU, k1, k2, k3)
+    elseif nf == 4
+        k1 = isdefined(u, 1) ?
+            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        k2 = isdefined(u, 2) ?
+            _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        k3 = isdefined(u, 3) ?
+            _field_val_key!(slot, getfield(u, 3), fieldtype(TU, 3), depth) : _UndefField()
+        k4 = isdefined(u, 4) ?
+            _field_val_key!(slot, getfield(u, 4), fieldtype(TU, 4), depth) : _UndefField()
+        return (TU, k1, k2, k3, k4)
+    else
+        ks = Vector{Any}(undef, nf)
+        for i in 1:nf
+            ks[i] = isdefined(u, i) ?
+                _field_val_key!(slot, getfield(u, i), fieldtype(TU, i), depth) : _UndefField()
+        end
+        return (TU, ks)
+    end
 end
 
 @inline function _imm_key!(slot::R, @nospecialize(v)) where {R}
@@ -335,52 +381,15 @@ end
     TU = typeof(u)
     # An `isbits` `u` has no heap children to form a DAG and would box freshly on every call.
     isbitstype(TU) && return nothing
-    slot[] = u
-    p = GC.@preserve slot unsafe_load(Ptr{UInt}(pointer_from_objref(slot)))
-    if _is_ptr_words(TU)
-        n = sizeof(TU)
-        w = sizeof(UInt)
-        if n == w
-            return (T, (GC.@preserve slot unsafe_load(Ptr{UInt}(p), 1)))
-        elseif n == 2w
-            return (
-                T,
-                (
-                    GC.@preserve slot (
-                        unsafe_load(Ptr{UInt}(p), 1), unsafe_load(Ptr{UInt}(p), 2),
-                    )
-                ),
-            )
-        elseif n == 3w
-            return (
-                T,
-                (
-                    GC.@preserve slot (
-                        unsafe_load(Ptr{UInt}(p), 1), unsafe_load(Ptr{UInt}(p), 2),
-                        unsafe_load(Ptr{UInt}(p), 3),
-                    )
-                ),
-            )
-        elseif n == 4w
-            return (
-                T,
-                (
-                    GC.@preserve slot (
-                        unsafe_load(Ptr{UInt}(p), 1), unsafe_load(Ptr{UInt}(p), 2),
-                        unsafe_load(Ptr{UInt}(p), 3), unsafe_load(Ptr{UInt}(p), 4),
-                    )
-                ),
-            )
-        elseif rem(n, w) == 0
-            k = div(n, w)
-            words = Vector{UInt}(undef, k)
-            GC.@preserve slot for i in 1:k
-                words[i] = unsafe_load(Ptr{UInt}(p), i)
-            end
-            return (T, words)
-        end
+    if isconcretetype(TU) && isstructtype(TU) && !ismutabletype(TU) &&
+            fieldcount(TU) > 0 && !(u isa Base.ImmutableDict)
+        key = (T, _struct_field_key!(slot, u, 0))
+        slot[] = u
+        return key
     end
-    return (T, p)
+    p = _obj_ptr!(slot, u)
+    slot[] = u
+    return (T, _PtrKey(p))
 end
 
 @inline function _dual_zero(x)
@@ -443,6 +452,7 @@ mutable struct _MapState{R}
     memo::Base.IdDict{Any, Any}
     active::Base.IdSet{Any}
     imm_memo::Dict{Any, Tuple{Any, Bool}}
+    imm_active::Set{Any}
     imm_roots::Vector{Any}
     slot::R
     changes::Int
@@ -450,7 +460,7 @@ end
 function _MapState()
     return _MapState(
         Base.IdDict{Any, Any}(), Base.IdSet{Any}(),
-        Dict{Any, Tuple{Any, Bool}}(), Any[], Ref{Any}(nothing), 0,
+        Dict{Any, Tuple{Any, Bool}}(), Set{Any}(), Any[], Ref{Any}(nothing), 0,
     )
 end
 
@@ -724,13 +734,80 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     # through mutable `similar`, and `IdDict` hashes immutable values recursively.
     if !ArrayInterface.can_setindex(x)
         if !ismutable(x) && !isbitstype(typeof(x))
-            return _imm_memo_call(arr -> _map_readonly_array(g, arr, st), st, x)
+            imm_key = _imm_key!(st.slot, x)
+            if imm_key === nothing
+                out, _ = _map_readonly_array(g, x, st)
+                return out
+            end
+            cached = get(st.imm_memo, imm_key, nothing)
+            if cached !== nothing
+                st.slot[] = nothing
+                cached_out, cached_changed = cached
+                cached_changed && (st.changes += 1)
+                return cached_out
+            end
+            if imm_key in st.imm_active
+                st.slot[] = nothing
+                if !_has_duals(x)
+                    st.imm_memo[imm_key] = (x, false)
+                    return x
+                end
+                out_cyc = _alloc_cyclic_container(g, x)
+                st.changes += 1
+                st.imm_memo[imm_key] = (out_cyc, true)
+                return out_cyc
+            end
+            push!(st.imm_roots, st.slot[])
+            st.slot[] = nothing
+            push!(st.imm_active, imm_key)
+            out_ro, ro_changed = try
+                _map_readonly_array(g, x, st)
+            finally
+                delete!(st.imm_active, imm_key)
+            end
+            cached_after = get(st.imm_memo, imm_key, nothing)
+            if cached_after !== nothing
+                out_c = cached_after[1]
+                out_c === x && return x
+                return _fill_array!(out_c, out_ro, x)
+            end
+            st.imm_memo[imm_key] = (out_ro, ro_changed)
+            return out_ro
         end
         out, ro_changed = _map_readonly_array(g, x, st)
         ismutable(x) && (st.memo[x] = ro_changed ? out : x)
         return out
     end
-    push!(st.active, x)
+    is_mut = ismutable(x)
+    imm_key = nothing
+    if is_mut
+        push!(st.active, x)
+    elseif !isbitstype(typeof(x))
+        imm_key = _imm_key!(st.slot, x)
+        if imm_key !== nothing
+            cached = get(st.imm_memo, imm_key, nothing)
+            if cached !== nothing
+                st.slot[] = nothing
+                cached_out, cached_changed = cached
+                cached_changed && (st.changes += 1)
+                return cached_out
+            end
+            if imm_key in st.imm_active
+                st.slot[] = nothing
+                if !_has_duals(x)
+                    st.imm_memo[imm_key] = (x, false)
+                    return x
+                end
+                out = _alloc_cyclic_container(g, x)
+                st.changes += 1
+                st.imm_memo[imm_key] = (out, true)
+                return out
+            end
+            push!(st.imm_roots, st.slot[])
+            st.slot[] = nothing
+            push!(st.imm_active, imm_key)
+        end
+    end
     tmp = similar(x, Real <: eltype(x) ? eltype(x) : Any)
     changed = false
     try
@@ -742,27 +819,54 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             changed |= nv !== v
         end
     finally
-        delete!(st.active, x)
+        if is_mut
+            delete!(st.active, x)
+        elseif imm_key !== nothing
+            delete!(st.imm_active, imm_key)
+        end
     end
-    if haskey(st.memo, x)
-        out = st.memo[x]
-        out === x && return x
-        return _fill_array!(out, tmp, x)
+    if is_mut
+        if haskey(st.memo, x)
+            out = st.memo[x]
+            out === x && return x
+            return _fill_array!(out, tmp, x)
+        end
+    elseif imm_key !== nothing
+        cached = get(st.imm_memo, imm_key, nothing)
+        if cached !== nothing
+            out = cached[1]
+            out === x && return x
+            return _fill_array!(out, tmp, x)
+        end
     end
     if !changed
         if isempty(x) && !(Real <: eltype(x)) && _static_dual_type(x) !== Nothing
             st.changes += 1
         else
-            st.memo[x] = x
+            if is_mut
+                st.memo[x] = x
+            elseif imm_key !== nothing
+                st.imm_memo[imm_key] = (x, false)
+            end
             return x
         end
     end
     if Real <: eltype(x)
-        st.memo[x] = tmp
+        if is_mut
+            st.memo[x] = tmp
+        elseif imm_key !== nothing
+            st.changes += 1
+            st.imm_memo[imm_key] = (tmp, true)
+        end
         return tmp
     end
     out = _narrow_array(x, tmp, _strip_type(g, eltype(x)))
-    st.memo[x] = out
+    if is_mut
+        st.memo[x] = out
+    elseif imm_key !== nothing
+        st.changes += 1
+        st.imm_memo[imm_key] = (out, true)
+    end
     return out
 end
 
@@ -972,18 +1076,38 @@ const FD_PORTIONS = (
     SciMLStructures.Constants(), SciMLStructures.Caches(), SciMLStructures.Input(),
 )
 
-function _alloc_cyclic_sciml(x)
+function _alloc_cyclic_sciml(g::G, x) where {G}
+    shell = x
     for portion in FD_PORTIONS
-        hasmethod(SciMLStructures.canonicalize, Tuple{typeof(portion), typeof(x)}) || continue
-        buf, repack, _ = SciMLStructures.canonicalize(portion, x)
-        shell = repack(buf)
-        shell !== x && typeof(shell) === typeof(x) && return shell
-        if hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(x), typeof(buf)})
-            shell2 = SciMLStructures.replace(portion, x, buf)
-            shell2 !== x && typeof(shell2) === typeof(x) && return shell2
+        hasmethod(SciMLStructures.canonicalize, Tuple{typeof(portion), typeof(shell)}) || continue
+        buf, _, _ = SciMLStructures.canonicalize(portion, shell)
+        buf === nothing && continue
+        (buf === shell || buf === x) && continue
+        pbuf = if buf isa Dual
+            g(buf)
+        elseif (buf isa AbstractArray || buf isa AbstractDict) && _has_duals(buf)
+            _alloc_cyclic_container(g, buf)
+        elseif (buf isa Tuple || buf isa NamedTuple) && isbitstype(typeof(buf)) && _has_duals(buf)
+            _map_duals(g, buf)
+        else
+            buf
+        end
+        if hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(pbuf)})
+            cand = SciMLStructures.replace(portion, shell, pbuf)
+            if cand !== shell && ismutable(cand)
+                shell = cand
+                continue
+            end
+        end
+        if shell === x && pbuf !== buf &&
+                hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(buf)})
+            cand2 = SciMLStructures.replace(portion, shell, buf)
+            if cand2 !== shell && ismutable(cand2)
+                shell = cand2
+            end
         end
     end
-    return x
+    return shell
 end
 
 function _finish_mutable_sciml!(x, out, st::_MapState)
@@ -1024,7 +1148,7 @@ function _map_duals(g::G, x, state = nothing) where {G}
     if ismutable(x)
         haskey(state.memo, x) && return state.memo[x]
         if x in state.active
-            shell = _alloc_cyclic_sciml(x)
+            shell = _alloc_cyclic_sciml(g, x)
             state.memo[x] = shell
             return shell
         end
@@ -1055,11 +1179,17 @@ end
 function _map_portion(g::G, x, portion::S, state) where {G, S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(x)}) || return x
     buf, repack, _ = SciMLStructures.canonicalize(portion, x)
-    (buf === x || !_has_duals(buf)) && return x
+    (buf === nothing || buf === x || !_has_duals(buf)) && return x
     mapped = _map_duals(g, buf, state)
     if hasmethod(SciMLStructures.replace, Tuple{S, typeof(x), typeof(mapped)})
         return SciMLStructures.replace(portion, x, mapped)
     end
+    (
+        repack === nothing || ismutable(x) || (
+            hasmethod(SciMLStructures.ismutablescimlstructure, Tuple{typeof(x)}) &&
+                SciMLStructures.ismutablescimlstructure(x)
+        )
+    ) && return x
     return repack(mapped)
 end
 
@@ -1299,9 +1429,10 @@ function _root_partials(
     end
     V_tag = eltype(u_work) <: Dual ?
         (V_work <: Dual ? promote_type(V_work, eltype(u_work)) : eltype(u_work)) : V_work
-    has_dual_bounds = hasfield(typeof(ad_prob), :lb) &&
-        (_has_duals(ad_prob.lb) || _has_duals(ad_prob.ub))
-    use_projected_vjp = ad_prob isa NonlinearLeastSquaresProblem || has_dual_bounds
+    has_bounds = hasfield(typeof(ad_prob), :lb) &&
+        (ad_prob.lb !== nothing || ad_prob.ub !== nothing)
+    has_dual_bounds = has_bounds && (_has_duals(ad_prob.lb) || _has_duals(ad_prob.ub))
+    use_projected_vjp = ad_prob isa NonlinearLeastSquaresProblem || has_bounds
     if use_projected_vjp
         lb_u = _strip_bound_for_tag(ad_prob.lb, d, need_san)
         ub_u = _strip_bound_for_tag(ad_prob.ub, d, need_san)
@@ -1498,11 +1629,19 @@ function _u0_only_partials(
     san = _SanitizeSymbolTags()
     u_work = need_san ? (GC.@preserve u _map_duals(san, u)) : u
     values_p_work = need_san ? (GC.@preserve values_p _map_duals(san, values_p)) : values_p
+    has_bounds = hasfield(typeof(ad_prob), :lb) &&
+        (ad_prob.lb !== nothing || ad_prob.ub !== nothing)
     prob_u = if ad_prob isa NonlinearLeastSquaresProblem
         _with_bounds(
             ad_prob,
             _strip_bound_for_tag(ad_prob.lb, d, need_san),
             _strip_bound_for_tag(ad_prob.ub, d, need_san),
+        )
+    elseif has_bounds
+        NonlinearLeastSquaresProblem(
+            ad_prob.f, ad_prob.u0, ad_prob.p;
+            lb = _strip_bound_for_tag(ad_prob.lb, d, need_san),
+            ub = _strip_bound_for_tag(ad_prob.ub, d, need_san),
         )
     else
         ad_prob
@@ -1697,6 +1836,7 @@ function _lift_portion(template, p, portion::S) where {S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(p)}) || return p
     tbuf = SciMLStructures.canonicalize(portion, template)[1]
     pbuf, repack, _ = SciMLStructures.canonicalize(portion, p)
+    (tbuf === nothing || pbuf === nothing) && return p
     (tbuf === template && pbuf === p) && return p
     typeof(pbuf) === typeof(tbuf) && return p
     _has_duals(tbuf) || return p
@@ -1704,6 +1844,12 @@ function _lift_portion(template, p, portion::S) where {S}
     if hasmethod(SciMLStructures.replace, Tuple{S, typeof(p), typeof(lifted)})
         return SciMLStructures.replace(portion, p, lifted)
     end
+    (
+        repack === nothing || ismutable(p) || (
+            hasmethod(SciMLStructures.ismutablescimlstructure, Tuple{typeof(p)}) &&
+                SciMLStructures.ismutablescimlstructure(p)
+        )
+    ) && return p
     return repack(lifted)
 end
 
@@ -1711,14 +1857,26 @@ function InternalAPI.reinit!(
         cache::NonlinearSolveForwardDiffCache, args...;
         p = cache.p, u0 = nothing, u = nothing, abstol = nothing, reltol = nothing, kwargs...
     )
-    raw_values_p = _strip_duals(p)
-    _is_stripped(p, raw_values_p) || throw(
+    _dual_zero(p) isa _UnorderableDual && throw(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
     )
+    has_p_tag = _has_tag_in_container(cache.dual, p)
+    raw_values_p = has_p_tag ? _strip_duals(p) : p
+    if has_p_tag
+        _is_stripped(p, raw_values_p) || throw(
+            ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
+        )
+    end
     # A Dual-free `p` lifts to the Dual container type with zero partials before stripping
     # so nested AD caches preserve the inner-Dual type of `cache.values_p`.
     dual_p = _lift_to_dual_p(cache.p, p)
-    values_p = dual_p === p ? raw_values_p : _strip_duals(dual_p)
+    values_p = if dual_p === p
+        raw_values_p
+    elseif _has_tag_in_container(cache.dual, dual_p)
+        _strip_duals(dual_p)
+    else
+        dual_p
+    end
     u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
     _dual_zero(u0_state) isa _UnorderableDual && throw(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from u0 of type $(typeof(u0_state))")
@@ -1728,11 +1886,16 @@ function InternalAPI.reinit!(
     if cache.native isa Val{true}
         state = convert(typeof(NonlinearSolveBase.get_u(cache.cache)), u0_state)
         _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache, state; p = dual_p, kwargs...)
+    elseif u0 === nothing && cache.cache isa NonlinearSolveForwardDiffCache
+        _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache; p = values_p, kwargs...)
     else
-        u0_stripped = _strip_duals(u0_state)
-        _is_stripped(u0_state, u0_stripped) || throw(
-            ArgumentError(lazy"cannot strip ForwardDiff Duals from u0 of type $(typeof(u0_state))")
-        )
+        has_u0_tag = _has_tag_in_container(cache.dual, u0_state)
+        u0_stripped = has_u0_tag ? _strip_duals(u0_state) : u0_state
+        if has_u0_tag
+            _is_stripped(u0_state, u0_stripped) || throw(
+                ArgumentError(lazy"cannot strip ForwardDiff Duals from u0 of type $(typeof(u0_state))")
+            )
+        end
         _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache, u0_stripped; p = values_p, kwargs...)
     end
     cache.p = dual_p
@@ -1746,8 +1909,10 @@ function InternalAPI.reinit!(
                 (cache.prob.u0 isa AbstractArray && eltype(cache.prob.u0) <: Dual) ||
                 cache.prob.u0 isa Dual
             convert(typeof(cache.prob.u0), u0)
-        else
+        elseif _has_tag_in_container(cache.dual, u0)
             convert(typeof(cache.prob.u0), _strip_duals(u0))
+        else
+            convert(typeof(cache.prob.u0), u0)
         end
         cache.prob = _replace_u0_p(cache.prob, prob_u0, prob_p)
     end
