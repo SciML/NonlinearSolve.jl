@@ -1,8 +1,6 @@
-# For spectral methods we currently only implement DF-SANE since after reading through
-# papers, this seems to be the only one that is widely used. If we have a list of more
-# papers we can see what is the right level of abstraction to implement here
 """
-    GeneralizedDFSane(; linesearch, sigma_min, sigma_max, sigma_1, name::Symbol = :unknown)
+    GeneralizedDFSane(; linesearch, sigma_min, sigma_max, sigma_1,
+        acceleration_history = nothing, name::Symbol = :unknown)
 
 A generalized version of the DF-SANE algorithm. This algorithm is a Jacobian-Free Spectral
 Method.
@@ -17,6 +15,7 @@ Method.
     spectral parameter is not too large.
   - `sigma_1`: The initial spectral parameter. If this is not provided, then the algorithm
     initializes it as `sigma_1 = <u, u> / <u, f(u)>`.
+  - `acceleration_history`: Optional sequential secant history length; see [`DFSane`](@ref).
 """
 @concrete struct GeneralizedDFSane <: AbstractNonlinearSolveAlgorithm
     linesearch
@@ -25,12 +24,21 @@ Method.
     σ_1
 
     name::Symbol
+    acceleration_history
+end
+
+function GeneralizedDFSane(linesearch, sigma_min, sigma_max, sigma_1, name::Symbol)
+    return GeneralizedDFSane(linesearch, sigma_min, sigma_max, sigma_1, name, nothing)
 end
 
 function GeneralizedDFSane(;
-        linesearch, sigma_min, sigma_max, sigma_1, name::Symbol = :unknown
+        linesearch, sigma_min, sigma_max, sigma_1, name::Symbol = :unknown,
+        acceleration_history::Union{Nothing, Int} = nothing
     )
-    return GeneralizedDFSane(linesearch, sigma_min, sigma_max, sigma_1, name)
+    if acceleration_history !== nothing && acceleration_history < 1
+        throw(ArgumentError(lazy"acceleration_history must be positive, got $acceleration_history"))
+    end
+    return GeneralizedDFSane(linesearch, sigma_min, sigma_max, sigma_1, name, acceleration_history)
 end
 
 NonlinearSolveBase.supports_postcondition(::GeneralizedDFSane) = true
@@ -53,6 +61,7 @@ NonlinearSolveBase.supports_postcondition(::GeneralizedDFSane) = true
 
     # Internal Caches
     linesearch_cache
+    acceleration
 
     # Counters
     stats::NLStats
@@ -90,6 +99,14 @@ function InternalAPI.reinit_self!(
         maxtime = hasproperty(cache, :maxtime) ? cache.maxtime : nothing, kwargs...
     )
     Utils.reinit_common!(cache, u0, p, alias_u0)
+    if cache.acceleration !== nothing
+        # nsteps resets the active columns; the first pair must start at the new point.
+        @bb copyto!(cache.u_cache, cache.u)
+        @bb copyto!(cache.fu_cache, cache.fu)
+        if NonlinearSolveBase.get_postcondition(cache) !== nothing && p !== cache.prob.p
+            cache.prob = SciMLBase.remake(cache.prob; p)
+        end
+    end
     T = eltype(u0)
 
     if cache.alg.σ_1 === nothing
@@ -186,10 +203,11 @@ function SciMLBase.__init(
             verbose = NonlinearVerbosity(verbose)
         end
 
+        acceleration = init_acceleration(alg.acceleration_history, u, fu, prob)
         cache = GeneralizedDFSaneCache(
             fu, fu_cache, u, u_cache, prob.p, du, alg, prob,
             σ_n, T(alg.σ_min), T(alg.σ_max),
-            linesearch_cache, stats, 0, maxiters, maxtime, timer, 0.0,
+            linesearch_cache, acceleration, stats, 0, maxiters, maxtime, timer, 0.0,
             tc_cache, trace, ReturnCode.Default, false, kwargs, initializealg, verbose
         )
         NonlinearSolveBase.run_initialization!(cache)
@@ -225,11 +243,19 @@ function InternalAPI.step!(
 
     @static_timeit cache.timer "step" begin
         @bb axpy!(α, cache.du, cache.u)
-        cache.u = NonlinearSolveBase.apply_postcondition!!(cache.u, cache.u_cache, cache)
+        if cache.acceleration === nothing
+            cache.u = NonlinearSolveBase.apply_postcondition!!(cache.u, cache.u_cache, cache)
+        end
         Utils.evaluate_f!(cache, cache.u, cache.p)
     end
 
-    update_trace!(cache, α)
+    if cache.acceleration === nothing
+        update_trace!(cache, α)
+    else
+        @static_timeit cache.timer "acceleration" accelerate!(cache, cache.acceleration)
+        @bb @. cache.du = cache.u - cache.u_cache
+        update_trace!(cache)
+    end
 
     NonlinearSolveBase.check_and_update!(cache, cache.fu, cache.u, cache.u_cache)
 

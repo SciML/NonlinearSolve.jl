@@ -24,6 +24,7 @@ using PrecompileTools: @compile_workload, @setup_workload
 
 using CommonSolve: CommonSolve
 using LineSearch: RobustNonMonotoneLineSearch
+using LinearAlgebra: norm, svd
 using MaybeInplace: @bb
 using NonlinearSolveBase: NonlinearSolveBase, AbstractNonlinearSolveAlgorithm,
     AbstractNonlinearSolveCache, Utils, InternalAPI, get_timer_output,
@@ -33,6 +34,7 @@ using SciMLBase: SciMLBase, AbstractNonlinearProblem, NLStats, ReturnCode,
 using SciMLLogging: None, AbstractVerbosityPreset
 
 include("dfsane.jl")
+include("acceleration.jl")
 
 include("solve.jl")
 if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
