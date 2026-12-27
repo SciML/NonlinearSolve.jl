@@ -1144,7 +1144,10 @@ function get_concrete_problem(prob::SteadyStateProblem; kwargs...)
     p = get_concrete_p(prob, kwargs)
     u0 = get_concrete_u0(prob, true, Inf, kwargs)
     u0 = promote_u0(u0, p, nothing)
-    return remake(prob; u0, p)
+    return remake(
+        prob; u0, p,
+        interpret_symbolicmap = !(p isa AbstractDict && prob.p isa AbstractDict)
+    )
 end
 
 

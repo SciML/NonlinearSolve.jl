@@ -3603,3 +3603,89 @@ end
         @test sol_init.u == [expected_u]
     end
 end
+
+@testset "SteadyStateProblem explicit algorithms with Dual parameters" begin
+    function rosen_ss!(du, u, p, t)
+        a = p isa NamedTuple ? p.a : p[1]
+        du[1] = a * (1 - u[1])
+        du[2] = 10 * (u[2] - u[1]^2)
+        return du
+    end
+    for pfn in (a -> [a], a -> (; a))
+        for alg in (Broyden(), DFSane(), NewtonRaphson(), nothing)
+            g = ForwardDiff.derivative(1.0) do a
+                solve(SteadyStateProblem(rosen_ss!, [-1.2, 1.0], pfn(a)), alg; maxiters = 2000).u
+            end
+            @test g ≈ [0.0, 0.0] atol = 1.0e-10
+        end
+    end
+
+    g_init = ForwardDiff.derivative(1.0) do a
+        solve!(init(SteadyStateProblem(rosen_ss!, [-1.2, 1.0], (; a)), Broyden(); maxiters = 2000)).u
+    end
+    @test g_init ≈ [0.0, 0.0] atol = 1.0e-10
+
+    f_ss!(du, u, p, t) = (du .= u .^ 3 .+ u .- p; nothing)
+    u_star = only(solve(SteadyStateProblem(f_ss!, [1.0], [3.0]), NewtonRaphson()).u)
+    expected_krylov = 1 / (3 * u_star^2 + 1)
+    g_krylov = ForwardDiff.derivative(3.0) do a
+        only(
+            solve(
+                SteadyStateProblem(f_ss!, [1.0], [a]),
+                NewtonRaphson(; linsolve = KrylovJL_GMRES()),
+            ).u,
+        )
+    end
+    @test g_krylov ≈ expected_krylov atol = 1.0e-10
+
+    sol_sym = solve(
+        SteadyStateProblem(rosen_ss!, [-1.2, 1.0], [ForwardDiff.Dual{:testtag}(1.0, 1.0)]),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(sol_sym)
+    @test ForwardDiff.partials.(sol_sym.u, 1) ≈ [0.0, 0.0] atol = 1.0e-10
+end
+
+@testset "init with primal resid_prototype and structured Dual p" begin
+    f!(du, u, p) = (du .= u .^ 3 .+ u .- p.a; nothing)
+    u_star = only(solve(NonlinearProblem(f!, [1.0], (; a = 3.0)), NewtonRaphson()).u)
+    expected = 1 / (3 * u_star^2 + 1)
+
+    for alg in (NewtonRaphson(), TrustRegion(), DFSane(), Broyden())
+        g = ForwardDiff.derivative(3.0) do a
+            fn = NonlinearFunction{true}(f!; resid_prototype = zeros(Float64, 1))
+            only(solve!(init(NonlinearProblem(fn, [1.0], (; a)), alg)).u)
+        end
+        @test g ≈ expected atol = 1.0e-10
+    end
+end
+
+struct _CustomNonstandardTag end
+@testset "Non-Symbol custom ForwardDiff tags in u0 and nested p" begin
+    expected_d1 = 1 / (2 * sqrt(2.0))
+    expected_d2 = -1 / (4 * 2.0^(3 / 2))
+
+    # u0 carrying Val{:x} tag while differentiating p
+    r = ForwardDiff.derivative(2.0) do x
+        d_u0 = ForwardDiff.Dual{Val{:x}}(1.5, 1.0)
+        solve(NonlinearProblem{false}((u, p) -> [u[1]^2 - p], [d_u0], x), NewtonRaphson()).u[1]
+    end
+    @test ForwardDiff.value(r) ≈ expected_d1 atol = 1.0e-10
+    @test ForwardDiff.partials(r, 1) ≈ 0.0 atol = 1.0e-10
+
+    # Nested Dual{ForwardDiff.Tag}(Dual{T_custom}) for Val{:x}, custom struct, and Nothing
+    T_outer = typeof(ForwardDiff.Tag(identity, Float64))
+    for T_inner in (Val{:x}, _CustomNonstandardTag, Nothing)
+        d_inner = ForwardDiff.Dual{T_inner}(2.0, 1.0)
+        d_outer = ForwardDiff.Dual{T_outer}(d_inner, ForwardDiff.Dual{T_inner}(1.0, 0.0))
+        sol = solve(
+            NonlinearProblem{false}((u, p) -> [u[1]^2 - p], [1.0], d_outer), NewtonRaphson()
+        )
+        @test SciMLBase.successful_retcode(sol)
+        u1 = sol.u[1]
+        @test ForwardDiff.value(ForwardDiff.value(u1)) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.partials(ForwardDiff.value(u1), 1) ≈ expected_d1 atol = 1.0e-10
+        @test ForwardDiff.value(ForwardDiff.partials(u1, 1)) ≈ expected_d1 atol = 1.0e-10
+        @test ForwardDiff.partials(ForwardDiff.partials(u1, 1), 1) ≈ expected_d2 atol = 1.0e-10
+    end
+end

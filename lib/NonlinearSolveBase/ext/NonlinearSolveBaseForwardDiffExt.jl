@@ -1524,15 +1524,17 @@ end
 
 struct _SafeTag{S} end
 
+_is_nonstandard_tag(T) = !(T isa DataType && T <: ForwardDiff.Tag)
+
 _has_symbol_tag(::Type{Dual{T, V, N}}) where {T, V, N} =
-    (T isa Symbol) || _has_symbol_tag(V)
+    _is_nonstandard_tag(T) || _has_symbol_tag(V)
 _has_symbol_tag(::Type) = false
 
 struct _SanitizeSymbolTags end
 function (s::_SanitizeSymbolTags)(x::Dual{T, V, N}) where {T, V, N}
     v = s(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(s, Tuple(ForwardDiff.partials(x))))
-    T_new = T isa Symbol ? typeof(ForwardDiff.Tag(_SafeTag{T}(), typeof(v))) : T
+    T_new = _is_nonstandard_tag(T) ? typeof(ForwardDiff.Tag(_SafeTag{T}(), typeof(v))) : T
     return Dual{T_new}(v, ps)
 end
 (::_SanitizeSymbolTags)(x) = x
@@ -1568,6 +1570,7 @@ function _strip_bound_for_tag(b, d_outer, need_san::Bool)
     return need_san ? (GC.@preserve b_u _map_duals(_SanitizeSymbolTags(), b_u)) : b_u
 end
 
+# Retains `d_cur` when `d_cur` and `d_other` have unorderable tags so the caller's outer tag wins.
 function _merge_outer_dual(d_cur, d_other)
     d_other isa Dual || return d_cur
     d_cur isa Dual || return d_other
@@ -1602,7 +1605,6 @@ function _primal_problem(prob)
         d_b isa _UnorderableDual && return nothing
         d_outer = _merge_outer_dual(d_outer, d_b)
     end
-    d_outer isa _UnorderableDual && return nothing
     if d_p isa Dual && (!(d_outer isa Dual) || _same_tag(d_outer, d_p))
         p = _strip_duals(prob.p)
         _is_stripped(prob.p, p) || return nothing
@@ -2699,6 +2701,21 @@ function InternalAPI.forwarddiff_solve(
     )
 end
 
+function InternalAPI.forwarddiff_solve(
+        prob::SciMLBase.SteadyStateProblem, args...; primal::F = solve,
+        u0 = prob.u0, p = prob.p, kwargs...
+    ) where {F}
+    alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
+    (alg_in === nothing || alg_in isa SciMLBase.AbstractNonlinearAlgorithm) || return nothing
+    d = _candidate_dual(prob, p)
+    d isa Dual || return nothing
+    nlprob = NonlinearProblem(prob)
+    return InternalAPI.forwarddiff_solve(
+        nlprob, args...; primal, u0 = u0 === prob.u0 ? nlprob.u0 : u0,
+        p = p === prob.p ? nlprob.p : p, kwargs...
+    )
+end
+
 _strip_all_duals(x::Dual) = _strip_all_duals(ForwardDiff.value(x))
 _strip_all_duals(x) = x
 
@@ -3091,8 +3108,12 @@ function InternalAPI.forwarddiff_init(
     has_primal_jac_prototype = hasfield(typeof(ad_prob.f), :jac_prototype) &&
         ad_prob.f.jac_prototype !== nothing &&
         !SciMLBase.isdualtype(eltype(ad_prob.f.jac_prototype))
+    has_primal_resid_prototype = hasfield(typeof(ad_prob.f), :resid_prototype) &&
+        ad_prob.f.resid_prototype !== nothing &&
+        !SciMLBase.isdualtype(eltype(ad_prob.f.resid_prototype))
     native = primal !== init && prob isa NonlinearProblem &&
         unbounded && !has_custom_linsolve && !has_primal_jac_prototype &&
+        !has_primal_resid_prototype &&
         ad_prob.p isa Union{NamedTuple, Tuple} &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
@@ -3127,6 +3148,21 @@ function InternalAPI.forwarddiff_init(
     return NonlinearSolveForwardDiffCache(
         cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d,
         Val(false), alias_u0, postcondition, u0_dual
+    )
+end
+
+function InternalAPI.forwarddiff_init(
+        prob::SciMLBase.SteadyStateProblem, args...; primal::F = init,
+        u0 = prob.u0, p = prob.p, kwargs...
+    ) where {F}
+    alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
+    (alg_in === nothing || alg_in isa SciMLBase.AbstractNonlinearAlgorithm) || return nothing
+    d = _candidate_dual(prob, p)
+    d isa Dual || return nothing
+    nlprob = NonlinearProblem(prob)
+    return InternalAPI.forwarddiff_init(
+        nlprob, args...; primal, u0 = u0 === prob.u0 ? nlprob.u0 : u0,
+        p = p === prob.p ? nlprob.p : p, kwargs...
     )
 end
 
