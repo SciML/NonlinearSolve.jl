@@ -1,4 +1,5 @@
 using NonlinearSolveBase, LinearSolve, LinearAlgebra, StaticArrays, SciMLBase, SciMLOperators
+import JLArrays
 
 # `construct_linear_solver` routes to the native `\` fallback only for scalars, Diagonal,
 # an explicit `linsolve = \`, and static arrays (possibly wrapped). A `Symmetric`-wrapped
@@ -296,6 +297,26 @@ Base.:\(::Diagonal{Float64, SVector{2, Float64}}, b::SVector{2, <:PresetDiagonal
             @test result.retcode === ReturnCode.Success
             @test result.u === expected
         end
+    end
+end
+
+@testset "Native static diagonal solves coexist with custom methods" begin
+    expected_retcode = @static isdefined(ReturnCode, :Singular) ?
+        ReturnCode.Singular : ReturnCode.Failure
+    A = Diagonal(SA[0.0, 4.0])
+    for b in (SA[1.0, 2.0], [1.0, 2.0])
+        cache = NonlinearSolveBase.construct_linear_solver(
+            nothing, nothing, A, b, zero(b), nothing;
+            stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+        result = cache(; A, b)
+        @test !result.success
+        @test result.retcode === expected_retcode
+        @test result.u == zero(b)
+
+        result = cache(; A = Diagonal(SA[2.0, 4.0]), b)
+        @test result.success
+        @test result.u == SA[0.5, 0.5]
     end
 end
 

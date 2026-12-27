@@ -147,8 +147,7 @@ function has_native_static_zero_pivot(
     )
     # StaticArrays broadcasts scalar division for SDiagonal, so a zero pivot may not throw.
     any(iszero, diag(A)) || return false
-    native = parentmodule(\, Tuple{Diagonal{<:Any, <:SVector}, AbstractVector})
-    return nameof(native) === :StaticArrays && parentmodule(\, Tuple{typeof(A), typeof(b)}) === native
+    return nameof(parentmodule(which(\, Tuple{typeof(A), typeof(b)}))) === :StaticArrays
 end
 
 function (cache::NativeJLLinearSolveCache)(;
