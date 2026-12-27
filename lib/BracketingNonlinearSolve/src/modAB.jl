@@ -25,6 +25,22 @@ If `f` evaluates to `NaN` at an iterate, the solver stops and returns
 """
 struct ModAB <: AbstractBracketingAlgorithm end
 
+@inline function bracketing_abstol(::ModAB, left, right, abstol)
+    unit = oneunit(left)
+    if unit == one(left)
+        return NonlinearSolveBase.get_tolerance(
+            left, abstol, promote_type(eltype(left), eltype(right))
+        )
+    elseif abstol === nothing
+        # The dimensions can be stored in the endpoint value rather than its type.
+        spacing = (nextfloat(unit) - unit) / unit
+        return unit * spacing^(4 // 5)
+    elseif oneunit(abstol) == one(abstol)
+        return unit * abstol
+    end
+    return abstol
+end
+
 @inline function promote_bracket(::ModAB, left, right, fl, fr)
     # The secant step mixes abscissae with residual ratios, so promote the bracket to that
     # type once (e.g. Float32 tspan with Float64 residuals, or Dual residuals from a
