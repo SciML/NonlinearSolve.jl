@@ -61,6 +61,30 @@ end
     @test Array(original) == Float32[2]
 end
 
+mutable struct ConstLinkCycle{A}
+    const value::A
+    const next::Ref{ConstLinkCycle{A}}
+end
+
+@testset "Dealiasing a cyclic mutable root" begin
+    function copy_cycle_root(value, Node)
+        node = Node(value, Ref{Node{typeof(value)}}())
+        node.next[] = node
+        copied = NonlinearSolveBase.dealias_traced!(node)
+        copied.value .+= 1
+        return copied.next[] === copied, node.next[] === node, copied.value, node.value
+    end
+    @testset for Node in (FrozenCycle, ConstLinkCycle)
+        cycle, original_cycle, updated, original = Reactant.@jit copy_cycle_root(
+            Reactant.to_rarray(Float32[2]), Node
+        )
+        @test Bool(cycle)
+        @test Bool(original_cycle)
+        @test Array(updated) == Float32[3]
+        @test Array(original) == Float32[2]
+    end
+end
+
 @testset "Compiled Newton with a const parameter field" begin
     f(u, p) = u .- p.value
     jac(u, p) = Diagonal(one.(u))
@@ -85,6 +109,35 @@ mutable struct PartialParam{A}
     PartialParam{A}(value) where {A} = new{A}(value)
 end
 PartialParam(value::A) where {A} = PartialParam{A}(value)
+
+mutable struct InitializedParam{A}
+    const value::A
+    scratch::Float32
+    InitializedParam{A}(value) where {A} = new{A}(value, 0.0f0)
+end
+InitializedParam(value::A) where {A} = InitializedParam{A}(value)
+
+@testset "Compiled Newton with an initialized mutable field: $scratch" for scratch in (0.0f0, 0.5f0)
+    f(u, p) = u .- p.value .+ p.scratch
+    jac(u, p) = Diagonal(one.(u))
+    function solve_initialized(u, p)
+        return solve(NonlinearProblem(NonlinearFunction(f; jac), u, p), NewtonRaphson())
+    end
+    u, target = Float32[1], Float32[2]
+    host_p = InitializedParam(target)
+    p = InitializedParam(Reactant.to_rarray(target))
+    field = p.value
+    host_p.scratch = p.scratch = scratch
+    host = solve_initialized(u, host_p)
+    @test host.retcode == ReturnCode.Success
+    compiled = Reactant.@jit solve_initialized(Reactant.to_rarray(u), p)
+    @test compiled.retcode == ReturnCode.Success
+    @test Array(compiled.u) == host.u == Float32[2 - scratch]
+    @test Array(compiled.resid) == host.resid == Float32[0]
+    @test p.scratch == host_p.scratch == scratch
+    @test p.value === field
+    @test Array(p.value) == target == Float32[2]
+end
 
 mutable struct MutableBox{A}
     value::A
@@ -115,16 +168,33 @@ end
         box = MutableBox(x)
         a, b = NonlinearSolveBase.dealias_traced!((box, box))
         a.value .+= 1
-        return a === b, a.value, b.value, box.value, x
+        return a === b || a.value === b.value, a.value, b.value, box.value, x
     end
     shared, updated_a, updated_b, box_value, original = Reactant.@jit copy_box(
         Reactant.to_rarray(Float32[2])
     )
-    @test Bool(shared)
+    @test !Bool(shared)
     @test Array(updated_a) == Float32[3]
-    @test Array(updated_b) == Float32[3]
+    @test Array(updated_b) == Float32[2]
     @test Array(box_value) == Float32[2]
     @test Array(original) == Float32[2]
+end
+
+@testset "Dealiasing scalar and indexed references" begin
+    function copy_refs(value)
+        scalar = Ref(value)
+        indexed = Ref([value .+ 9, value], 2)
+        a, b = NonlinearSolveBase.dealias_traced!((scalar, indexed))
+        a[] .+= 1
+        b[] .+= 2
+        return a[], b[], scalar[], indexed[], value
+    end
+    a, b, scalar, indexed, value = Reactant.@jit copy_refs(
+        Reactant.to_rarray(Float32[2])
+    )
+    @test Array(a) == Float32[3]
+    @test Array(b) == Float32[4]
+    @test Array(scalar) == Array(indexed) == Array(value) == Float32[2]
 end
 
 f(u, p) = u .* u .- p

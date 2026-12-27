@@ -20,22 +20,29 @@ maybe_traced(x) = ReactantCore.within_compile() ? ReactantCore.promote_to_traced
 """
     dealias_traced!(x)
 
-Replace every traced array or scalar reachable from `x` with a fresh copy so that no two
-loop-carried paths share a traced value.
+Copy traced arrays and scalars reachable from `x` so independent loop-carried paths
+have separate values. Cyclic references retain their links. If a mutable type has no
+constructor that can restore its const fields, those fields use the alias relationships
+of `deepcopy`.
 """
 function dealias_traced!(x)
     ReactantCore.within_compile() || return x
     scalar = typejoin(typeof(maybe_traced(false)), typeof(maybe_traced(0)))
-    y = _dealias_traced!(x, scalar, IdDict())
+    copies = _DealiasCopies(IdDict{Any, _DealiasCopy}(), _DealiasCopy[])
+    y = _dealias_traced!(x, scalar, copies)
+    haskey(copies.by_source, x) && return y
     return _publish_dealiased!(x, y, scalar)
 end
+
+_is_scalar_ref(x) = false
+_is_scalar_ref(x::Ref{T}) where {T} = x isa typeof(Ref{T}())
 
 # Solver loops ignore the bang return, so a mutable root keeps identity when its
 # const fields are unchanged and receives the dealiased non-const fields.
 # Traced arrays and scalars are replaced by copies; publishing onto them would
 # keep the original object and leave loop-carried aliases intact.
 function _publish_dealiased!(x, y, scalar)
-    (ismutable(x) && y !== x && !(x isa Base.RefValue)) || return y
+    (ismutable(x) && y !== x && !_is_scalar_ref(x)) || return y
     (x isa AbstractArray || x isa scalar) && return y
     T = typeof(x)
     names = fieldnames(T)
@@ -51,77 +58,85 @@ function _publish_dealiased!(x, y, scalar)
     return x
 end
 
-function _all_fields_defined(x, names)
-    for name in names
-        isdefined(x, name) || return false
-    end
-    return true
-end
-
-function _clone_mutable_shell(x, names)
-    if _all_fields_defined(x, names)
-        vals = map(name -> getfield(x, name), names)
-        cloned = try
-            ConstructionBase.setproperties(x, NamedTuple{names}(vals))
-        catch
-            nothing
+function _construct_mutable_shell(x::T, names, values) where {T}
+    prefix = findfirst(name -> !isdefined(x, name), names)
+    n = prefix === nothing ? length(names) : prefix - 1
+    last_const = findlast(name -> isconst(T, name), names)
+    min_fields = last_const === nothing ? n : min(last_const, n)
+    constructor = ConstructionBase.constructorof(T)
+    for count in n:-1:min_fields
+        args = ntuple(i -> values[i], count)
+        for build in (constructor, T)
+            applicable(build, args...) || continue
+            candidate = build(args...)
+            candidate isa T && candidate !== x || continue
+            valid = all(eachindex(names)) do i
+                name = names[i]
+                isdefined(x, name) || return !isdefined(candidate, name)
+                isconst(T, name) || return true
+                return isdefined(candidate, name) && getfield(candidate, name) === values[i]
+            end
+            valid && return candidate
         end
-        cloned !== nothing && cloned !== x && return cloned
     end
     return deepcopy(x)
 end
 
-function _defined_prefix_length(x, names)
-    n = 0
-    for name in names
-        isdefined(x, name) || break
-        n += 1
-    end
-    for i in (n + 1):length(names)
-        isdefined(x, names[i]) && return 0
-    end
-    return n
+mutable struct _DealiasCopy
+    source::Any
+    value::Any
+    depth::Int
+    cyclic::Bool
 end
 
-function _rebuild_mutable(x, names, new_vals)
-    if _all_fields_defined(x, names)
-        return ConstructionBase.setproperties(x, NamedTuple{names}(new_vals))
+struct _DealiasCopies
+    by_source::IdDict{Any, _DealiasCopy}
+    stack::Vector{_DealiasCopy}
+end
+
+function _start_dealias_copy!(copies, x, value)
+    entry = _DealiasCopy(x, value, length(copies.stack) + 1, false)
+    copies.by_source[x] = entry
+    push!(copies.stack, entry)
+    return entry
+end
+
+function _finish_dealias_copy!(copies, entry)
+    pop!(copies.stack)
+    entry.depth = 0
+    # Retain completed copies only for objects that participate in a cycle.
+    entry.cyclic || delete!(copies.by_source, entry.source)
+    return entry.value
+end
+
+function _reuse_dealias_copy!(copies, entry)
+    entry.depth == 0 && return entry.value
+    for i in entry.depth:length(copies.stack)
+        copies.stack[i].cyclic = true
     end
-    n = _defined_prefix_length(x, names)
-    n == 0 && return nothing
-    prefix = ntuple(i -> new_vals[i], n)
-    T = typeof(x)
-    rebuilt = try
-        T(prefix...)
-    catch
-        try
-            ConstructionBase.constructorof(T)(prefix...)
-        catch
-            nothing
+    if entry.value === nothing
+        # A const field needs a back reference before its containing shell exists.
+        cycle = view(copies.stack, entry.depth:length(copies.stack))
+        values = deepcopy(map(frame -> frame.source, cycle))
+        for (frame, value) in zip(cycle, values)
+            frame.value = value
         end
     end
-    rebuilt === nothing && return nothing
-    for i in 1:n
-        name = names[i]
-        isconst(T, name) && continue
-        value = new_vals[i]
-        isdefined(rebuilt, name) && getfield(rebuilt, name) === value && continue
-        setfield!(rebuilt, name, value)
-    end
-    return rebuilt
+    return entry.value
 end
 
-function _dealias_traced!(x, scalar, visited)
+function _dealias_traced!(x, scalar, copies)
     x isa scalar && return oftype(x, x + zero(x))
     if x isa Array
         isbitstype(eltype(x)) && return x
-        haskey(visited, x) && return visited[x]::typeof(x)
-        result = copy(x)
-        visited[x] = result
+        haskey(copies.by_source, x) && return _reuse_dealias_copy!(copies, copies.by_source[x])::typeof(x)
+        entry = _start_dealias_copy!(copies, x, copy(x))
         for i in eachindex(x)
-            isassigned(x, i) && (result[i] = _dealias_traced!(x[i], scalar, visited))
+            isassigned(x, i) || continue
+            value = _dealias_traced!(x[i], scalar, copies)
+            entry.value[i] = value
         end
-        return result
+        return _finish_dealias_copy!(copies, entry)::typeof(x)
     elseif x isa DenseArray
         eltype(x) <: scalar || return x
         return oftype(x, x .+ zero(eltype(x)))
@@ -131,40 +146,34 @@ function _dealias_traced!(x, scalar, visited)
     names = fieldnames(T)
     isempty(names) && return x
     if ismutable(x)
-        haskey(visited, x) && return visited[x]::T
-        if x isa Base.RefValue
-            result = Ref{eltype(T)}()
-            visited[x] = result
-            isassigned(x) && (result[] = _dealias_traced!(x[], scalar, visited))
-            return result
+        haskey(copies.by_source, x) && return _reuse_dealias_copy!(copies, copies.by_source[x])::T
+        if _is_scalar_ref(x)
+            entry = _start_dealias_copy!(copies, x, Ref{eltype(T)}())
+            if isassigned(x)
+                value = _dealias_traced!(x[], scalar, copies)
+                entry.value[] = value
+            end
+            return _finish_dealias_copy!(copies, entry)::T
         end
-        clone = _clone_mutable_shell(x, names)
-        visited[x] = clone
-        const_changed = false
-        new_vals = map(names) do name
+
+        entry = _start_dealias_copy!(copies, x, nothing)
+        values = map(names) do name
             isdefined(x, name) || return nothing
             field = getfield(x, name)
-            value = _dealias_traced!(field, scalar, visited)
-            if isconst(T, name)
-                value !== field && (const_changed = true)
-            elseif isdefined(clone, name)
-                value !== getfield(clone, name) && setfield!(clone, name, value)
-            else
-                setfield!(clone, name, value)
-            end
-            return value
+            return isconst(T, name) ? _dealias_traced!(field, scalar, copies) : field
         end
-        if const_changed
-            rebuilt = _rebuild_mutable(x, names, new_vals)
-            if rebuilt !== nothing
-                clone = rebuilt
-                visited[x] = clone
-            end
+        if entry.value === nothing
+            entry.value = _construct_mutable_shell(x, names, values)
         end
-        return clone
+        for name in names
+            (isdefined(x, name) && !isconst(T, name)) || continue
+            value = _dealias_traced!(getfield(x, name), scalar, copies)
+            setfield!(entry.value, name, value)
+        end
+        return _finish_dealias_copy!(copies, entry)::T
     end
     fields = map(name -> getfield(x, name), names)
-    values = map(field -> _dealias_traced!(field, scalar, visited), fields)
+    values = map(field -> _dealias_traced!(field, scalar, copies), fields)
     values === fields && return x
     x isa Tuple && return values
     x isa NamedTuple && return NamedTuple{names}(values)
