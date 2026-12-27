@@ -597,6 +597,9 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
     if T <: Dual
         return isconcretetype(T) ? typeof(g(zero(T))) : Real
     end
+    if T <: Complex && real(T) <: Dual
+        return isconcretetype(T) ? Complex{_strip_type(g, real(T))} : Complex
+    end
     if T isa Union
         return Union{_strip_type(g, T.a), _strip_type(g, T.b)}
     end
@@ -710,9 +713,18 @@ function _build_immutable_dict(::Type{K}, ::Type{V}, entries) where {K, V}
     return out
 end
 
+struct _MapComplex{G}
+    g::G
+end
+@inline (m::_MapComplex)(x::Complex{<:Dual}) = Complex(m.g(real(x)), m.g(imag(x)))
+
 function _map_duals(g::G, x::Dual, state = nothing) where {G}
     state !== nothing && (state.changes += 1)
     return g(x)
+end
+function _map_duals(g::G, x::Complex{<:Dual}, state = nothing) where {G}
+    state !== nothing && (state.changes += 1)
+    return Complex(g(real(x)), g(imag(x)))
 end
 _map_duals(::G, x::Number, state = nothing) where {G} = x
 function _map_nonbits_dual_array(g::G, x::AbstractArray{D}) where {G, D <: Dual}
@@ -778,6 +790,78 @@ function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
         return _imm_memo_call(v -> (_map_nonbits_dual_array(g, v), true), state, x)
     end
     return _map_nonbits_dual_array(g, x)
+end
+
+function _map_nonbits_complex_dual_array(
+        g::G, x::AbstractArray{Complex{D}}
+    ) where {G, D <: Dual}
+    mg = _MapComplex(g)
+    x isa StaticArray && !ismutable(x) && return map(mg, x)
+    R = isconcretetype(D) ? Complex{typeof(g(zero(D)))} : Complex
+    out = ArrayInterface.can_setindex(x) ? similar(x, R) : similar(Array{R}, axes(x))
+    for i in eachindex(x)
+        isassigned(x, i) || continue
+        out[i] = mg(x[i])
+    end
+    return out
+end
+
+function _map_duals(g::G, x::Array{Complex{D}, N}, state = nothing) where {G, D <: Dual, N}
+    mg = _MapComplex(g)
+    if isbitstype(D)
+        state === nothing && return map(mg, x)
+        state.changes += 1
+        R = Complex{typeof(g(zero(D)))}
+        return get!(state.memo, x) do
+            map(mg, x)
+        end::Array{R, N}
+    end
+    state === nothing && return _map_nonbits_complex_dual_array(g, x)
+    state.changes += 1
+    isconcretetype(D) ||
+        return get!(() -> _map_nonbits_complex_dual_array(g, x), state.memo, x)
+    R = Complex{typeof(g(zero(D)))}
+    return get!(state.memo, x) do
+        _map_nonbits_complex_dual_array(g, x)
+    end::Array{R, N}
+end
+
+function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {G, D <: Dual}
+    mg = _MapComplex(g)
+    if isbitstype(D)
+        if state === nothing || isbitstype(typeof(x))
+            state !== nothing && (state.changes += 1)
+            return map(mg, x)
+        end
+        state.changes += 1
+        if ismutable(x)
+            RT = Core.Compiler.return_type(map, Tuple{_MapComplex{G}, typeof(x)})
+            if isconcretetype(RT)
+                return get!(state.memo, x) do
+                    map(mg, x)
+                end::RT
+            end
+            return get!(state.memo, x) do
+                map(mg, x)
+            end
+        end
+        RT = Core.Compiler.return_type(map, Tuple{_MapComplex{G}, typeof(x)})
+        if isconcretetype(RT)
+            return _imm_memo_call(v -> (map(mg, v), true), state, x)::RT
+        end
+        return _imm_memo_call(v -> (map(mg, v), true), state, x)
+    end
+    state === nothing && return _map_nonbits_complex_dual_array(g, x)
+    state.changes += 1
+    if ismutable(x)
+        return get!(state.memo, x) do
+            _map_nonbits_complex_dual_array(g, x)
+        end
+    end
+    if !isbitstype(typeof(x))
+        return _imm_memo_call(v -> (_map_nonbits_complex_dual_array(g, v), true), state, x)
+    end
+    return _map_nonbits_complex_dual_array(g, x)
 end
 
 function _map_readonly_array(g::G, arr, st::_MapState) where {G}
@@ -1586,9 +1670,9 @@ end
     return _fresh_retag_type(fn, V)
 end
 
-_has_dual_tag(::Type{T}, ::Type{Dual{T, V, N}}) where {T, V, N} = true
-_has_dual_tag(::Type{T}, ::Type{Dual{S, V, N}}) where {T, S, V, N} = _has_dual_tag(T, V)
-_has_dual_tag(::Type, ::Type) = false
+_has_dual_tag(tag, ::Type{Dual{T, V, N}}) where {T, V, N} =
+    tag === T || _has_dual_tag(tag, V)
+_has_dual_tag(_, ::Type) = false
 
 _extract_tag_partial(::Type{T}, x::Dual{T}, j::Int) where {T} = ForwardDiff.partials(x, j)
 function _extract_tag_partial(::Type{T}, x::Dual{S, W, M}, j::Int) where {T, S, W, M}
@@ -1695,7 +1779,7 @@ end
 # primal is `values_p`.
 function _root_partials(
         prob, sol, p, values_p, u = sol.u, postcondition = nothing, d_hint = nothing,
-        alg = sol.alg, post_cache = nothing
+        alg = sol.alg, post_cache = nothing, u0_ad = nothing
     )
     # ForwardDiff tags created here do not match the wrapper signatures.
     ad_prob = _unwrap_f(prob)
@@ -1771,7 +1855,8 @@ function _root_partials(
         fn_p(u_work, dual_p)
     end
     Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn_u, u_work, values_p_work)
-    u0 = ad_prob isa IntervalNonlinearProblem ? nothing : ad_prob.u0
+    u0 = ad_prob isa IntervalNonlinearProblem ? nothing :
+        (u0_ad === nothing ? ad_prob.u0 : u0_ad)
     if need_san
         rest = _RestoreSymbolTags()
         if postcondition !== nothing
@@ -1925,9 +2010,10 @@ end
 
 function _u0_only_partials(
         prob, sol, values_p, d::Dual{T, V, N}, u, postcondition,
-        alg = sol.alg, post_cache = nothing
+        alg = sol.alg, post_cache = nothing, u0_ad = nothing
     ) where {T, V, N}
     ad_prob = _unwrap_f(prob)
+    u0_val = u0_ad === nothing ? ad_prob.u0 : u0_ad
     d_vp = _dual_zero(values_p)
     need_san = _has_symbol_tag(eltype(u)) || (d_vp isa Dual && _has_symbol_tag(typeof(d_vp)))
     san = _SanitizeSymbolTags()
@@ -1956,8 +2042,7 @@ function _u0_only_partials(
     if need_san && postcondition !== nothing
         rest = _RestoreSymbolTags()
         d_work = san(d)
-        u0_raw = ad_prob.u0
-        u0_work = GC.@preserve u0_raw _map_duals(san, u0_raw)
+        u0_work = GC.@preserve u0_val _map_duals(san, u0_val)
         post_cache_work = _sanitize_post_cache(san, post_cache)
         if u isa Number
             u_p = iszero(Jᵤ) ?
@@ -1986,7 +2071,7 @@ function _u0_only_partials(
     need_san && (Jᵤ = GC.@preserve Jᵤ _map_duals(_RestoreSymbolTags(), Jᵤ))
     if u isa Number
         u_p = iszero(Jᵤ) ?
-            ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, ad_prob.u0, j), Val(N))) :
+            ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0_val, j), Val(N))) :
             zero(ForwardDiff.Partials(ntuple(_ -> zero(u), Val(N))))
         if postcondition !== nothing
             u_post = _apply_postcondition_dual(
@@ -1999,7 +2084,7 @@ function _u0_only_partials(
         return u_p
     end
     z0 = zeros(eltype(u), length(u), N)
-    z = _apply_u0_kernel_partials(Jᵤ, z0, d, ad_prob.u0)
+    z = _apply_u0_kernel_partials(Jᵤ, z0, d, u0_val)
     if postcondition !== nothing
         u_partials = _partials_from_matrix(z, Val(N))
         u_post = _apply_postcondition_dual(
@@ -2018,7 +2103,8 @@ end
 function _build_dual_solution(
         prob, alg, sol, p, values_p, d, u = sol.u;
         alias_u0::Bool = false, postcondition = nothing, post_cache = nothing,
-        abstol = nothing, reltol = nothing
+        abstol = nothing, reltol = nothing,
+        u0_ad = prob isa IntervalNonlinearProblem ? nothing : prob.u0
     )
     eff_alg = sol.alg === nothing ? alg : sol.alg
     eff_post = (postcondition !== nothing && NonlinearSolveBase.supports_postcondition(eff_alg)) ?
@@ -2040,9 +2126,9 @@ function _build_dual_solution(
     partials = if sol.retcode == SciMLBase.ReturnCode.InitialFailure
         _zero_partials(u, d)
     elseif has_p_tag || has_bound_tag
-        _root_partials(prob, sol, p, values_p, u, eff_post, d, eff_alg, eff_post_cache)
-    elseif !(prob isa IntervalNonlinearProblem) && _has_tag_duals(d, prob.u0)
-        _u0_only_partials(prob, sol, values_p, d, u, eff_post, eff_alg, eff_post_cache)
+        _root_partials(prob, sol, p, values_p, u, eff_post, d, eff_alg, eff_post_cache, u0_ad)
+    elseif !(prob isa IntervalNonlinearProblem) && _has_tag_duals(d, u0_ad)
+        _u0_only_partials(prob, sol, values_p, d, u, eff_post, eff_alg, eff_post_cache, u0_ad)
     else
         _zero_partials(u, d)
     end
@@ -2206,11 +2292,12 @@ end
 
 function _lift_dict_val(template, k, v, ::Type{V}, memo) where {V}
     haskey(template, k) && return _lift_to_dual_p(template[k], v, memo)
-    if v isa V && !(v isa Real && _dual_type(V) !== Nothing)
+    if v isa V && !(v isa Number && _dual_type(V) !== Nothing)
         return v
     end
     for tv in values(template)
         if (tv isa Dual && v isa Real) ||
+                (tv isa Complex{<:Dual} && v isa Number) ||
                 (SciMLStructures.isscimlstructure(tv) && SciMLStructures.isscimlstructure(v)) ||
                 (tv isa AbstractDict && v isa AbstractDict) ||
                 (tv isa AbstractArray && v isa AbstractArray) ||
@@ -2228,6 +2315,8 @@ function _lift_to_dual_p(template::T, p, memo = Base.IdDict{Any, Any}()) where {
         return memo[p]
     end
     if template isa Dual && p isa Real
+        return convert(T, p)
+    elseif template isa Complex{<:Dual} && p isa Number
         return convert(T, p)
     elseif template isa Base.ImmutableDict && p isa Base.ImmutableDict
         K = keytype(template)
@@ -2311,6 +2400,28 @@ function _lift_portion(template, p, portion::S, memo) where {S}
     return repack(lifted)
 end
 
+struct _ConvertEltype{T} end
+@inline (::_ConvertEltype{T})(x) where {T} = convert(T, x)
+
+_convert_u0_eltype(::Type{D}, u0::Number) where {D} = convert(D, u0)
+_convert_u0_eltype(::Type{D}, u0::AbstractArray{D}) where {D} = u0
+_convert_u0_eltype(::Type{D}, u0::AbstractArray) where {D} = map(_ConvertEltype{D}(), u0)
+_convert_u0_eltype(::Type, u0) = u0
+
+function _lift_u0_to_dual(u0, d::Dual, copy_alias::Bool = false)
+    E = eltype(u0)
+    D_u0 = if E <: Dual
+        P = _safe_promote_dual(E, typeof(d))
+        P === _UnorderableDual ? E : P
+    else
+        promote_type(E, typeof(d))
+    end
+    if u0 isa AbstractArray && E === D_u0
+        return copy_alias && ArrayInterface.can_setindex(u0) ? copy(u0) : u0
+    end
+    return _convert_u0_eltype(D_u0, u0)
+end
+
 function _coerce_prob_u0(target::T, u0) where {T}
     u0 isa T && return u0
     d_target = _dual_zero(target)
@@ -2389,6 +2500,11 @@ function InternalAPI.reinit!(
             (typeof(cache.prob.p) === typeof(values_p) ? values_p : cache.prob.p)
         prob_u0 = u0 === nothing ? cache.prob.u0 : _coerce_prob_u0(cache.prob.u0, u0)
         cache.prob = _replace_u0_p(cache.prob, prob_u0, prob_p)
+        if u0 !== nothing
+            u0_dual = _coerce_prob_u0(cache.u0_dual, u0)
+            cache.u0_dual = cache.alias_u0 && u0_dual isa AbstractArray &&
+                ArrayInterface.can_setindex(u0_dual) ? copy(u0_dual) : u0_dual
+        end
     end
     return cache
 end
@@ -2429,7 +2545,7 @@ function CommonSolve.solve!(cache::NonlinearSolveForwardDiffCache)
     return _build_dual_solution(
         cache.prob, cache.alg, sol, cache.p, cache.values_p, cache.dual, u;
         alias_u0 = cache.alias_u0, postcondition = cache.postcondition,
-        post_cache
+        post_cache, u0_ad = cache.u0_dual
     )
 end
 
@@ -2753,21 +2869,32 @@ function _interval_secant_solve(
         _run_primal(primal, solve, newprob, args...; kwargs...)
     end
     u = sol.u
-    u_eval = if u isa Dual && _safe_promote_dual(typeof(d), typeof(u)) === _UnorderableDual
-        Dual{_dual_tag(d)}(u)
-    elseif u isa Dual
+    u_stripped = u
+    u_eval = u
+    has_T_in_src = true
+    if u isa Dual
         src_f, src_p = _unwrap_interval_source(_unwrap_f(prob).f, prob.p)
-        _strip_tspan_only_duals(u, _dual_zero(src_p), _dual_zero(src_f))
-    else
-        u
+        d_src_p = _dual_zero(src_p)
+        d_src_f = _dual_zero(src_f)
+        has_T_in_src = _has_dual_tag(T, typeof(d_src_p)) ||
+            _has_dual_tag(T, typeof(d_src_f))
+        u_stripped = _strip_tspan_only_duals(u, d_src_p, d_src_f)
+        u_eval = u_stripped isa Dual &&
+            _safe_promote_dual(typeof(d), typeof(u_stripped)) === _UnorderableDual ?
+            Dual{_dual_tag(d)}(u_stripped) : u_stripped
     end
-    f_at_root = f_orig(u_eval, prob.p)
+    f_at_root = if !has_T_in_src && u_eval isa Dual
+        f_probe = f_orig(_strip_all_duals(u_stripped), prob.p)
+        _same_tag(d, f_probe) ? f_orig(u_eval, prob.p) : f_probe
+    else
+        f_orig(u_eval, prob.p)
+    end
     alg = alg_in === nothing ? sol.alg : alg_in
     if _same_tag(d, f_at_root)
         # Non-NewtonBracket bracketing methods ignore `jac` by contract.
         dfdt = (is_newton_bracket && jac_stripped !== nothing) ?
             _strip_tag(f_at_root, f_orig.jac(u_eval, prob.p)) :
-            _interval_time_derivative(f_orig, prob.p, u, f_at_root, t_lo, t_hi)
+            _interval_time_derivative(f_orig, prob.p, u_stripped, f_at_root, t_lo, t_hi)
         partials = (!iszero(dfdt) && isfinite(dfdt)) ?
             -ForwardDiff.partials(f_at_root) / dfdt : zero(ForwardDiff.partials(f_at_root))
         return SciMLBase.build_solution(
@@ -2873,6 +3000,7 @@ function InternalAPI.forwarddiff_init(
     alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     alias_u0 = _alias_u0(prob, kwargs)
     postcondition = NonlinearSolveBase.get_postcondition(prob, kwargs)
+    u0_dual = _lift_u0_to_dual(ad_prob.u0, d, alias_u0)
     if newprob === nothing
         failed_primal = _primal_problem(ad_prob)
         if failed_primal === nothing
@@ -2890,7 +3018,7 @@ function InternalAPI.forwarddiff_init(
         alg = alg_in === nothing ? cache.alg : alg_in
         return NonlinearSolveForwardDiffCache(
             cache, ad_prob, alg, ad_prob.p, failed_primal.p, nothing, d,
-            Val(false), alias_u0, postcondition
+            Val(false), alias_u0, postcondition, u0_dual
         )
     end
     unbounded = !hasproperty(ad_prob, :lb) || (ad_prob.lb === nothing && ad_prob.ub === nothing)
@@ -2918,13 +3046,13 @@ function InternalAPI.forwarddiff_init(
             alg = alg_in === nothing ? primal_cache.alg : alg_in
             return NonlinearSolveForwardDiffCache(
                 primal_cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d,
-                Val(false), alias_u0, postcondition
+                Val(false), alias_u0, postcondition, u0_dual
             )
         end
         alg = alg_in === nothing ? cache.alg : alg_in
         return NonlinearSolveForwardDiffCache(
             cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d,
-            Val(true), alias_u0, postcondition
+            Val(true), alias_u0, postcondition, u0_dual
         )
     end
     cache = _run_primal(
@@ -2933,7 +3061,7 @@ function InternalAPI.forwarddiff_init(
     alg = alg_in === nothing ? cache.alg : alg_in
     return NonlinearSolveForwardDiffCache(
         cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d,
-        Val(false), alias_u0, postcondition
+        Val(false), alias_u0, postcondition, u0_dual
     )
 end
 

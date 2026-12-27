@@ -3305,3 +3305,120 @@ end
         end
     end
 end
+
+@testset "reinit! with Dual u0 on primal-u0-initialized cache" begin
+    f_rd!(du, u, p) = (du[1] = u[1]^2 - p.a[1]; du[2] = zero(du[1]); nothing)
+    T = typeof(ForwardDiff.Tag(identity, Float64))
+    D = ForwardDiff.Dual{T, Float64, 1}
+    d(x, v) = D(x, ForwardDiff.Partials((v,)))
+
+    prob_init = NonlinearProblem(f_rd!, [1.5, 2.0], (; a = [d(4.0, 1.0)]))
+    new_u0 = [d(1.5, 0.0), d(3.0, 7.0)]
+    new_p = (; a = [d(9.0, 1.0)])
+    primal_u0 = [1.5, 3.0]
+
+    for alg in (NewtonRaphson(), Broyden(), Klement(), DFSane(), nothing)
+        cache = init(prob_init, alg)
+        solve!(cache)
+        reinit!(cache, new_u0; p = new_p)
+        sol = solve!(cache)
+        @test SciMLBase.successful_retcode(sol)
+        u1_val = ForwardDiff.value(sol.u[1])
+        @test abs(u1_val) ≈ 3.0 atol = 1.0e-10
+        @test ForwardDiff.partials(sol.u[1], 1) ≈ 1 / (2 * u1_val) atol = 1.0e-10
+        @test ForwardDiff.value(sol.u[2]) ≈ 3.0 atol = 1.0e-10
+        @test ForwardDiff.partials(sol.u[2], 1) ≈ 7.0 atol = 1.0e-10
+
+        reinit!(cache, primal_u0; p = new_p)
+        sol_primal = solve!(cache)
+        @test SciMLBase.successful_retcode(sol_primal)
+        @test ForwardDiff.partials(sol_primal.u[2], 1) ≈ 0.0 atol = 1.0e-10
+    end
+
+    prob_sc = NonlinearProblem{false}((u, p) -> zero(u) + zero(p.a), 1.0, (; a = d(4.0, 1.0)))
+    c_sc = init(prob_sc, NewtonRaphson())
+    solve!(c_sc)
+    reinit!(c_sc, d(2.0, 5.0); p = (; a = d(9.0, 1.0)))
+    sol_sc = solve!(c_sc)
+    @test SciMLBase.successful_retcode(sol_sc)
+    @test ForwardDiff.value(sol_sc.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_sc.u, 1) ≈ 5.0 atol = 1.0e-10
+end
+
+@testset "Complex{Dual} parameters" begin
+    f_nt(u, p) = [u[1]^2 + u[2]^2 - real(p.c), u[1] - u[2] - imag(p.c)]
+    f_nt!(du, u, p) = (du[1] = u[1]^2 + u[2]^2 - real(p.c); du[2] = u[1] - u[2] - imag(p.c); nothing)
+    f_bare(u, p) = [u[1]^2 + u[2]^2 - real(p), u[1] - u[2] - imag(p)]
+    f_ntv(u, p) = [u[1]^2 + u[2]^2 - real(p.c[1]), u[1] - u[2] - imag(p.c[1])]
+    f_dict(u, p) = [u[1]^2 + u[2]^2 - real(p[:c]), u[1] - u[2] - imag(p[:c])]
+    expected = [1 / 6, 1 / 6]
+
+    for alg in (NewtonRaphson(), Broyden(), SimpleNewtonRaphson())
+        g_nt = ForwardDiff.derivative(5.0) do x
+            solve(NonlinearProblem{false}(f_nt, [2.0, 1.0], (; c = Complex(x, one(x)))), alg).u
+        end
+        g_bare = ForwardDiff.derivative(5.0) do x
+            solve(NonlinearProblem{false}(f_bare, [2.0, 1.0], Complex(x, one(x))), alg).u
+        end
+        g_ntv = ForwardDiff.derivative(5.0) do x
+            solve(NonlinearProblem{false}(f_ntv, [2.0, 1.0], (; c = [Complex(x, one(x))])), alg).u
+        end
+        g_iip = ForwardDiff.derivative(5.0) do x
+            solve(NonlinearProblem{true}(f_nt!, [2.0, 1.0], (; c = Complex(x, one(x)))), alg).u
+        end
+        g_svec = ForwardDiff.derivative(5.0) do x
+            solve(NonlinearProblem{false}(f_nt, SA[2.0, 1.0], (; c = Complex(x, one(x)))), alg).u
+        end
+        g_dict = ForwardDiff.derivative(5.0) do x
+            solve(NonlinearProblem{false}(f_dict, [2.0, 1.0], Dict(:c => Complex(x, one(x)))), alg).u
+        end
+        @test g_nt ≈ expected atol = 1.0e-10
+        @test g_bare ≈ expected atol = 1.0e-10
+        @test g_ntv ≈ expected atol = 1.0e-10
+        @test g_iip ≈ expected atol = 1.0e-10
+        @test g_svec ≈ expected atol = 1.0e-10
+        @test g_dict ≈ expected atol = 1.0e-10
+    end
+
+    # Dict cache reinit! with primal ComplexF64 parameter lifts cleanly
+    T = typeof(ForwardDiff.Tag(identity, Float64))
+    D = ForwardDiff.Dual{T, Float64, 1}
+    d_x = D(5.0, ForwardDiff.Partials((1.0,)))
+    c_dict = init(NonlinearProblem{false}(f_dict, [2.0, 1.0], Dict(:c => Complex(d_x, one(d_x)))), NewtonRaphson())
+    sol1 = solve!(c_dict)
+    @test ForwardDiff.partials.(sol1.u, 1) ≈ expected atol = 1.0e-10
+    reinit!(c_dict; p = Dict(:c => Complex(5.0, 1.0)))
+    sol2 = solve!(c_dict)
+    @test ForwardDiff.partials.(sol2.u, 1) ≈ [0.0, 0.0] atol = 1.0e-10
+
+    # Nested AD through Complex{Dual}
+    g_nested = ForwardDiff.derivative(5.0) do x
+        ForwardDiff.derivative(1.0) do y
+            solve(
+                NonlinearProblem{false}(f_nt, [2.0, 1.0], (; c = Complex(x, y))),
+                NewtonRaphson(),
+            ).u[1]
+        end
+    end
+    # u1 = (y + sqrt(2x - y^2))/2 => du1/dy = 1/2 - y / (2*sqrt(2x-y^2))
+    # d/dx(du1/dy) = y / (2 * (2x - y^2)^(3/2))
+    expected_nested = 1.0 / (2 * (2 * 5.0 - 1.0^2)^(3 / 2))
+    @test g_nested ≈ expected_nested atol = 1.0e-10
+end
+
+@testset "SimpleNonlinearSolve NonlinearProblem conditioning with Dual p" begin
+    H!(u_out, u, p, cache) = (u_out .= u .+ 0.0 .* p; u_out)
+    f!(du, u, p) = (du .= u .^ 2 .- p; nothing)
+    verb = NonlinearVerbosity(unsupported_postcondition = NonlinearSolveBase.SciMLLogging.Silent())
+
+    d_imm = ForwardDiff.derivative(4.0) do a
+        prob = SciMLBase.ImmutableNonlinearProblem{true}(f!, [1.0], [a])
+        only(solve(prob, SimpleNewtonRaphson(); postcondition = H!, verbose = verb).u)
+    end
+    d_nl = ForwardDiff.derivative(4.0) do a
+        prob = NonlinearProblem{true}(f!, [1.0], [a])
+        only(solve(prob, SimpleNewtonRaphson(); postcondition = H!, verbose = verb).u)
+    end
+    @test d_imm ≈ 0.25 atol = 1.0e-10
+    @test d_nl ≈ 0.25 atol = 1.0e-10
+end

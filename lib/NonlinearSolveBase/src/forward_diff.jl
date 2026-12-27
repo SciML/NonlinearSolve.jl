@@ -10,18 +10,23 @@
     native <: Union{Val{false}, Val{true}}
     alias_u0::Bool
     postcondition
+    u0_dual
 end
+
+_default_u0_dual(prob) = hasfield(typeof(prob), :u0) ? prob.u0 : nothing
 
 function NonlinearSolveForwardDiffCache(cache, prob, alg, p, values_p, partials_p, dual)
     return NonlinearSolveForwardDiffCache(
-        cache, prob, alg, p, values_p, partials_p, dual, Val(false), false, nothing
+        cache, prob, alg, p, values_p, partials_p, dual, Val(false), false, nothing,
+        _default_u0_dual(prob),
     )
 end
 function NonlinearSolveForwardDiffCache(
         cache, prob, alg, p, values_p, partials_p, dual, native::Union{Val{false}, Val{true}}
     )
     return NonlinearSolveForwardDiffCache(
-        cache, prob, alg, p, values_p, partials_p, dual, native, false, nothing
+        cache, prob, alg, p, values_p, partials_p, dual, native, false, nothing,
+        _default_u0_dual(prob),
     )
 end
 function NonlinearSolveForwardDiffCache(
@@ -29,7 +34,17 @@ function NonlinearSolveForwardDiffCache(
         native::Union{Val{false}, Val{true}}, alias_u0::Bool
     )
     return NonlinearSolveForwardDiffCache(
-        cache, prob, alg, p, values_p, partials_p, dual, native, alias_u0, nothing
+        cache, prob, alg, p, values_p, partials_p, dual, native, alias_u0, nothing,
+        _default_u0_dual(prob),
+    )
+end
+function NonlinearSolveForwardDiffCache(
+        cache, prob, alg, p, values_p, partials_p, dual,
+        native::Union{Val{false}, Val{true}}, alias_u0::Bool, postcondition
+    )
+    return NonlinearSolveForwardDiffCache(
+        cache, prob, alg, p, values_p, partials_p, dual, native, alias_u0, postcondition,
+        _default_u0_dual(prob),
     )
 end
 

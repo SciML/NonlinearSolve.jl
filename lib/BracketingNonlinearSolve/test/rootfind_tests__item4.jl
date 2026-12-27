@@ -580,3 +580,55 @@ end
     end
     @test got2 ≈ expected2 atol = 1.0e-8
 end
+
+struct _BufTagT end
+struct _BufTagF end
+@testset "Float64-buffer callback with nested Dual tspan tags" begin
+    T_t = typeof(Tag(_BufTagT(), Float64))
+    T_f = typeof(Tag(_BufTagF(), Float64))
+    dt(x) = Dual{T_t}(x, Partials((1.0,)))
+    df(x) = Dual{T_f}(x, Partials((1.0,)))
+
+    expected = 1 / (2 * sqrt(2.0))
+    buf = zeros(1)
+
+    # T_t ≺ T_f: inner tspan tag, outer captured Dual
+    c_outer = df(2.0)
+    f_buf_outer(t, _) = (buf[1] = t; buf[1]^2 - c_outer)
+    fn_jac_outer = IntervalNonlinearFunction{false}(
+        f_buf_outer; jac = (t, _) -> (buf[1] = t; 2 * buf[1])
+    )
+    for alg in (ModAB(), Bisection(), Brent(), NewtonBracket(ModAB()))
+        sol = solve(IntervalNonlinearProblem{false}(f_buf_outer, (dt(0.0), dt(2.0))), alg)
+        @test sol.u isa Dual{T_f, Dual{T_t, Float64, 1}, 1}
+        @test ForwardDiff.value(ForwardDiff.value(sol.u)) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.value(ForwardDiff.partials(sol.u, 1)) ≈ expected atol = 1.0e-10
+    end
+    sol_nbj = solve(
+        IntervalNonlinearProblem{false}(fn_jac_outer, (dt(0.0), dt(2.0))),
+        NewtonBracket(ModAB()),
+    )
+    @test sol_nbj.u isa Dual{T_f, Dual{T_t, Float64, 1}, 1}
+    @test ForwardDiff.value(ForwardDiff.partials(sol_nbj.u, 1)) ≈ expected atol = 1.0e-10
+
+    # Reverse order: outer tspan-only tag (T_f ≺ T_t or using fresh tag ordered after T_f)
+    c_inner = Dual{T_t}(2.0, Partials((1.0,)))
+    f_buf_inner(t, _) = (buf[1] = t; buf[1]^2 - c_inner)
+    for alg in (ModAB(), NewtonBracket(ModAB()))
+        sol_rev = solve(
+            IntervalNonlinearProblem{false}(f_buf_inner, (df(0.0), df(2.0))), alg
+        )
+        @test ForwardDiff.value(ForwardDiff.value(sol_rev.u)) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.partials(ForwardDiff.value(sol_rev.u), 1) ≈ expected atol = 1.0e-10
+        @test ForwardDiff.value(ForwardDiff.partials(sol_rev.u, 1)) ≈ 0.0 atol = 1.0e-10
+    end
+end
+
+@testset "IntervalNonlinearProblem with Complex{Dual} parameter" begin
+    f_c(t, p) = t^2 - real(p.c)
+    g = ForwardDiff.derivative(2.0) do x
+        prob = IntervalNonlinearProblem{false}(f_c, (0.0, 4.0), (; c = Complex(x, one(x))))
+        solve(prob, ModAB()).u
+    end
+    @test g ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+end

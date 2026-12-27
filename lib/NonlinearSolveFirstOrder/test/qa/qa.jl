@@ -49,16 +49,15 @@ run_qa(
         #   NonlinearSolveBase: @static_timeit, AbstractDampingFunction,
         #     AbstractDampingFunctionCache, AbstractNonlinearSolveAlgorithm,
         #     AbstractNonlinearSolveCache, AbstractTrustRegionMethod,
-        #     AbstractTrustRegionMethodCache, NonlinearSolveForwardDiffCache, Utils,
+        #     AbstractTrustRegionMethodCache, Utils,
         #     get_timer_output, update_trace!
-        #   SciMLBase: NoSpecialize;  ForwardDiff: Dual
+        #   SciMLBase: NoSpecialize
         all_explicit_imports_are_public = (;
             ignore = (
                 Symbol("@static_timeit"), :AbstractDampingFunction,
                 :AbstractDampingFunctionCache, :AbstractNonlinearSolveAlgorithm,
                 :AbstractNonlinearSolveCache, :AbstractTrustRegionMethod,
-                :AbstractTrustRegionMethodCache, :Dual,
-                :NoSpecialize, :NonlinearSolveForwardDiffCache, :Utils,
+                :AbstractTrustRegionMethodCache, :NoSpecialize, :Utils,
                 :get_timer_output, :update_trace!,
             ),
         ),
