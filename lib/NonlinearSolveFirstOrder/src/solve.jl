@@ -335,9 +335,10 @@ function SciMLBase.__init(
             )
         end
 
-        jacobian_reuse_cache = init_jacobian_reuse_cache(
-            resolve_jacobian_reuse(alg.jacobian_reuse, u), J, fu, internalnorm
+        policy = applicable_jacobian_reuse(
+            alg.jacobian_reuse, u, J, supports_preconditioner_reuse(alg.descent, linsolve)
         )
+        jacobian_reuse_cache = init_jacobian_reuse_cache(policy, fu, internalnorm)
 
         trace = NonlinearSolveBase.init_nonlinearsolve_trace(
             prob, alg, u, fu, J, du; kwargs...
@@ -445,16 +446,24 @@ function InternalAPI.step!(
         pre_step_forcing!(forcing_cache, cache.descent_cache, J, cache.u, cache.fu, cache.nsteps)
     end
 
+    descent_kwargs = cache.kwargs
+    if supports_preconditioner_reuse(
+            cache.alg.descent, NonlinearSolveBase.get_linear_solver(cache.alg.descent)
+        )
+        reuse_preconditioner = policy_driven && !new_jacobian &&
+            reuses_jacobian(cache.jacobian_reuse_cache.policy)
+        descent_kwargs = (; cache.kwargs..., reuse_preconditioner)
+    end
     @static_timeit cache.timer "descent" begin
         if cache.trustregion_cache !== nothing &&
                 hasfield(typeof(cache.trustregion_cache), :trust_region)
             descent_result = InternalAPI.solve!(
                 cache.descent_cache, J, cache.fu, cache.u;
-                new_jacobian, cache.trustregion_cache.trust_region, cache.kwargs...
+                new_jacobian, cache.trustregion_cache.trust_region, descent_kwargs...
             )
         else
             descent_result = InternalAPI.solve!(
-                cache.descent_cache, J, cache.fu, cache.u; new_jacobian, cache.kwargs...
+                cache.descent_cache, J, cache.fu, cache.u; new_jacobian, descent_kwargs...
             )
         end
     end
