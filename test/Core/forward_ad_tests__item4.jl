@@ -3190,3 +3190,118 @@ end
     @test partials isa Vector{ForwardDiff.Partials{1, Float64}}
     @test partials[1][1] ≈ 1.0 atol = 1.0e-10
 end
+
+@testset "Native cache postcondition reading get_u and get_fu avoids tag mismatch" begin
+    f_iip!(du, u, p) = (du[1] = u[1]^2 - p.a; nothing)
+    function post_iip!(u_new, u_prev, p, cache)
+        if cache !== nothing
+            u_new .+= 0.0 .* NonlinearSolveBase.get_u(cache) .+
+                0.0 .* NonlinearSolveBase.get_fu(cache)
+        end
+        return nothing
+    end
+    d_iip = ForwardDiff.derivative(4.0) do x
+        prob = NonlinearProblem(f_iip!, [1.0], (; a = x))
+        return solve!(init(prob, NewtonRaphson(); postcondition = post_iip!)).u[1]
+    end
+    @test d_iip isa Float64
+    @test d_iip ≈ 0.25 atol = 1.0e-10
+
+    f_oop(u, p) = [u[1]^2 - p.a]
+    post_oop(u_in, u_old, p, cache) =
+        cache === nothing ? u_in :
+        u_in .+ 0.0 .* NonlinearSolveBase.get_u(cache) .+
+        0.0 .* NonlinearSolveBase.get_fu(cache)
+    d_oop_solve = ForwardDiff.derivative(4.0) do x
+        return solve(NonlinearProblem{false}(f_oop, [1.0], (; a = x)), NewtonRaphson(); postcondition = post_oop).u[1]
+    end
+    d_oop_init = ForwardDiff.derivative(4.0) do x
+        return solve!(init(NonlinearProblem{false}(f_oop, [1.0], (; a = x)), NewtonRaphson(); postcondition = post_oop)).u[1]
+    end
+    @test d_oop_solve isa Float64
+    @test d_oop_init isa Float64
+    @test d_oop_solve ≈ 0.25 atol = 1.0e-10
+    @test d_oop_init ≈ 0.25 atol = 1.0e-10
+end
+
+using SparseArrays: sparse
+using LinearSolve: KrylovJL_GMRES, KLUFactorization, UMFPACKFactorization
+
+@testset "init+solve! disables native Dual stepping for custom linsolve and jac_prototype" begin
+
+    f!(du, u, p) = (du[1] = u[1]^2 - p.a; du[2] = u[2]^2 - 2 * p.a; nothing)
+    jac!(J, u, p) = (J[1, 1] = 2 * u[1]; J[2, 2] = 2 * u[2]; nothing)
+
+    for alg in (
+            NewtonRaphson(; linsolve = KrylovJL_GMRES()),
+            TrustRegion(; linsolve = KrylovJL_GMRES()),
+        )
+        d = ForwardDiff.derivative(4.0) do x
+            return solve!(init(NonlinearProblem(f!, [1.0, 1.0], (; a = x)), alg)).u[1]
+        end
+        @test d ≈ 0.25 atol = 1.0e-8
+    end
+
+    jproto = sparse([1.0 0.0; 0.0 1.0])
+    for alg in (
+            NewtonRaphson(; linsolve = KLUFactorization()),
+            NewtonRaphson(; linsolve = UMFPACKFactorization()),
+        )
+        d = ForwardDiff.derivative(4.0) do x
+            prob = NonlinearProblem(
+                NonlinearFunction(f!; jac = jac!, jac_prototype = copy(jproto)),
+                [1.0, 1.0], (; a = x),
+            )
+            return solve!(init(prob, alg)).u[1]
+        end
+        @test d ≈ 0.25 atol = 1.0e-10
+    end
+
+    d_dense = ForwardDiff.derivative(4.0) do x
+        prob = NonlinearProblem(
+            NonlinearFunction(f!; jac = jac!, jac_prototype = zeros(Float64, 2, 2)),
+            [1.0, 1.0], (; a = x),
+        )
+        return solve!(init(prob, NewtonRaphson())).u[1]
+    end
+    @test d_dense ≈ 0.25 atol = 1.0e-10
+end
+
+@testset "Nested Symbol-tag postcondition reading get_u and get_fu avoids DualMismatchError" begin
+    D_in = ForwardDiff.Dual{:inner_sym, Float64, 1}
+    D_out = ForwardDiff.Dual{:outer_sym, D_in, 1}
+    b = D_out(
+        D_in(2.0, ForwardDiff.Partials((0.0,))),
+        ForwardDiff.Partials((D_in(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    post_oop(u_new, u_old, p, cache) =
+        cache === nothing ? u_new :
+        u_new .+ 0.0 .* NonlinearSolveBase.get_u(cache) .+
+        0.0 .* NonlinearSolveBase.get_fu(cache)
+    function post_iip!(u_new, u_prev, p, cache)
+        if cache !== nothing
+            u_new .+= 0.0 .* NonlinearSolveBase.get_u(cache) .+
+                0.0 .* NonlinearSolveBase.get_fu(cache)
+        end
+        return nothing
+    end
+    f_oop(u, p) = [u[1]^2 - p.b]
+    f_iip!(du, u, p) = (du[1] = u[1]^2 - p.b; nothing)
+    prob_oop = NonlinearProblem{false}(f_oop, [1.0], (; b))
+    prob_iip = NonlinearProblem(f_iip!, [1.0], (; b))
+
+    for (prob, post) in ((prob_oop, post_oop), (prob_iip, post_iip!))
+        for run in (
+                p -> solve(p, NewtonRaphson(); postcondition = post),
+                p -> solve!(init(p, NewtonRaphson(); postcondition = post)),
+            )
+            sol = run(prob)
+            @test SciMLBase.successful_retcode(sol)
+            u1 = sol.u[1]
+            @test ForwardDiff.value(ForwardDiff.value(u1)) ≈ sqrt(2.0) atol = 1.0e-10
+            @test ForwardDiff.partials(ForwardDiff.value(u1), 1) ≈ 0.0 atol = 1.0e-10
+            @test ForwardDiff.value(ForwardDiff.partials(u1, 1)) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+            @test ForwardDiff.partials(ForwardDiff.partials(u1, 1), 1) ≈ 0.0 atol = 1.0e-10
+        end
+    end
+end

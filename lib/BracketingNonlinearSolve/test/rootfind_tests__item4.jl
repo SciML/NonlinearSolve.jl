@@ -523,3 +523,60 @@ end
     )
     @test typeof(s_a.u) === typeof(s_b.u)
 end
+
+@testset "Nested interval solves preserve inner Dual tags for non-separable residuals" begin
+    # 3-level nested ForwardDiff with captured Duals (non-separable f)
+    u_exact(a, b, c) = (-b + sqrt(b^2 + 4 * a * c)) / 2
+    expected = ForwardDiff.derivative(
+        a -> ForwardDiff.derivative(
+            b -> ForwardDiff.derivative(c -> u_exact(a, b, c), 5.0), 3.0
+        ),
+        2.0,
+    )
+    for alg in (ModAB(), Brent())
+        got = ForwardDiff.derivative(2.0) do a
+            ForwardDiff.derivative(3.0) do b
+                ForwardDiff.derivative(5.0) do c
+                    prob = IntervalNonlinearProblem{false}(
+                        (u, _) -> u^2 + b * u - a * c, (0.0, 10.0)
+                    )
+                    return solve(prob, alg; abstol = 1.0e-14).u
+                end
+            end
+        end
+        @test got ≈ expected atol = 1.0e-8
+    end
+
+    got_nb = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            ForwardDiff.derivative(5.0) do c
+                fn = IntervalNonlinearFunction{false}(
+                    (u, _) -> u^2 + b * u - a * c; jac = (u, _) -> 2 * u + b
+                )
+                return solve(
+                    IntervalNonlinearProblem{false}(fn, (0.0, 10.0)),
+                    NewtonBracket(ModAB()); abstol = 1.0e-14,
+                ).u
+            end
+        end
+    end
+    @test got_nb ≈ expected atol = 1.0e-8
+
+    # 2-level nested ForwardDiff with captured Duals and third-tag Dual tspan
+    u_exact2(a, b) = (-b + sqrt(b^2 + 4 * a)) / 2
+    expected2 = ForwardDiff.derivative(
+        a -> ForwardDiff.derivative(b -> u_exact2(a, b), 3.0), 2.0
+    )
+    got2 = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            Ts = typeof(ForwardDiff.Tag(:tspan3, Float64))
+            tspan = (ForwardDiff.Dual{Ts}(0.0, 1.0), ForwardDiff.Dual{Ts}(10.0, 1.0))
+            sol = solve(
+                IntervalNonlinearProblem{false}((u, _) -> u^2 + b * u - a, tspan),
+                ModAB(); abstol = 1.0e-14,
+            )
+            return ForwardDiff.value(sol.u)
+        end
+    end
+    @test got2 ≈ expected2 atol = 1.0e-8
+end

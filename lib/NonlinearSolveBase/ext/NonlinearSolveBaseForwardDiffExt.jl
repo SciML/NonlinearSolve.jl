@@ -1647,6 +1647,23 @@ NonlinearSolveBase.get_nsteps(c::_PostconditionSolutionCache) = c.nsteps
 NonlinearSolveBase.get_abstol(c::_PostconditionSolutionCache) = c.abstol
 NonlinearSolveBase.get_reltol(c::_PostconditionSolutionCache) = c.reltol
 
+function _sanitize_post_cache(san, c)
+    c === nothing && return nothing
+    u_c = NonlinearSolveBase.get_u(c)
+    fu_c = NonlinearSolveBase.get_fu(c)
+    return _PostconditionSolutionCache(
+        GC.@preserve(u_c, _map_duals(san, u_c)),
+        GC.@preserve(fu_c, _map_duals(san, fu_c)),
+        NonlinearSolveBase.get_nsteps(c),
+        _primal_tol(NonlinearSolveBase.get_abstol(c)),
+        _primal_tol(NonlinearSolveBase.get_reltol(c)),
+    )
+end
+
+_restore_partials(rest, p::ForwardDiff.Partials) =
+    ForwardDiff.Partials(map(x -> GC.@preserve(x, _map_duals(rest, x)), Tuple(p)))
+_restore_partials(rest, ps::AbstractArray) = map(p -> _restore_partials(rest, p), ps)
+
 function _apply_postcondition_dual(
         post, prob, alg, u, u_partials, dual, dual_p, post_cache
     )
@@ -1754,16 +1771,21 @@ function _root_partials(
         fn_p(u_work, dual_p)
     end
     Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn_u, u_work, values_p_work)
+    u0 = ad_prob isa IntervalNonlinearProblem ? nothing : ad_prob.u0
     if need_san
         rest = _RestoreSymbolTags()
+        if postcondition !== nothing
+            u0_work = u0 === nothing ? nothing : (GC.@preserve u0 _map_duals(san, u0))
+            post_cache_work = _sanitize_post_cache(san, post_cache)
+            ps_work = _implicit_partials(
+                Jᵤ, resid, u_work, d_work, u0_work, dual, dual_p,
+                ad_prob, alg, postcondition, post_cache_work
+            )
+            return _restore_partials(rest, ps_work)
+        end
         resid = GC.@preserve resid _map_duals(rest, resid)
         Jᵤ = GC.@preserve Jᵤ _map_duals(rest, Jᵤ)
-        if postcondition !== nothing
-            dual = rest(dual)
-            dual_p = GC.@preserve dual_p _map_duals(rest, dual_p)
-        end
     end
-    u0 = ad_prob isa IntervalNonlinearProblem ? nothing : ad_prob.u0
     return _implicit_partials(
         Jᵤ, resid, u, d, u0, dual, dual_p, ad_prob, alg, postcondition, post_cache
     )
@@ -1931,6 +1953,36 @@ function _u0_only_partials(
     fn = prob_u isa NonlinearLeastSquaresProblem ?
         NonlinearSolveBase.nlls_generate_vjp_function(prob_u, sol, u_work) : prob_u.f
     Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn, u_work, values_p_work)
+    if need_san && postcondition !== nothing
+        rest = _RestoreSymbolTags()
+        d_work = san(d)
+        u0_raw = ad_prob.u0
+        u0_work = GC.@preserve u0_raw _map_duals(san, u0_raw)
+        post_cache_work = _sanitize_post_cache(san, post_cache)
+        if u isa Number
+            u_p = iszero(Jᵤ) ?
+                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, u0_work, j), Val(N))) :
+                zero(ForwardDiff.Partials(ntuple(_ -> zero(u_work), Val(N))))
+            u_post = _apply_postcondition_dual(
+                postcondition, ad_prob, alg, u_work, u_p, d_work, values_p_work, post_cache_work
+            )
+            ps_work = u_post !== nothing ?
+                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, u_post, j), Val(N))) : u_p
+            return _restore_partials(rest, ps_work)
+        end
+        z0 = zeros(eltype(u_work), length(u_work), N)
+        z = _apply_u0_kernel_partials(Jᵤ, z0, d_work, u0_work)
+        u_partials = _partials_from_matrix(z, Val(N))
+        u_post = _apply_postcondition_dual(
+            postcondition, ad_prob, alg, u_work, u_partials, d_work, values_p_work, post_cache_work
+        )
+        ps_work = u_post !== nothing ?
+            map(
+                x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, x, j), Val(N))),
+                vec(u_post),
+            ) : u_partials
+        return _restore_partials(rest, ps_work)
+    end
     need_san && (Jᵤ = GC.@preserve Jᵤ _map_duals(_RestoreSymbolTags(), Jᵤ))
     if u isa Number
         u_p = iszero(Jᵤ) ?
@@ -1975,7 +2027,9 @@ function _build_dual_solution(
         a = abstol === nothing ? NonlinearSolveBase.get_abstol(prob) : abstol
         r = reltol === nothing ? NonlinearSolveBase.get_reltol(prob) : reltol
         nsteps = sol.stats === nothing ? 0 : sol.stats.nsteps
-        _PostconditionSolutionCache(sol.u, sol.resid, nsteps, a, r)
+        _PostconditionSolutionCache(
+            u, u === sol.u ? sol.resid : _strip_duals(sol.resid), nsteps, a, r
+        )
     else
         post_cache
     end
@@ -2357,10 +2411,25 @@ end
 function CommonSolve.solve!(cache::NonlinearSolveForwardDiffCache)
     sol = solve!(cache.cache)
     u = cache.native isa Val{true} ? _strip_duals(sol.u) : sol.u
+    post_cache = if cache.native isa Val{true}
+        vc = _valid_post_cache(cache.cache)
+        if vc === nothing
+            nothing
+        else
+            _PostconditionSolutionCache(
+                u, _strip_duals(NonlinearSolveBase.get_fu(vc)),
+                NonlinearSolveBase.get_nsteps(vc),
+                _primal_tol(NonlinearSolveBase.get_abstol(vc)),
+                _primal_tol(NonlinearSolveBase.get_reltol(vc)),
+            )
+        end
+    else
+        _valid_post_cache(cache.cache)
+    end
     return _build_dual_solution(
         cache.prob, cache.alg, sol, cache.p, cache.values_p, cache.dual, u;
         alias_u0 = cache.alias_u0, postcondition = cache.postcondition,
-        post_cache = _valid_post_cache(cache.cache)
+        post_cache
     )
 end
 
@@ -2476,6 +2545,16 @@ end
 
 _strip_all_duals(x::Dual) = _strip_all_duals(ForwardDiff.value(x))
 _strip_all_duals(x) = x
+
+function _unwrap_interval_source(f, p)
+    raw = f isa SciMLBase.AbstractSciMLFunction ? f.f : f
+    while raw isa _StrippedIntervalF
+        p = raw.p
+        raw = raw.f
+        raw isa SciMLBase.AbstractSciMLFunction && (raw = raw.f)
+    end
+    return raw, p
+end
 
 function _strip_tspan_only_duals(u::Dual, d_p, d_f)
     T = _dual_tag(u)
@@ -2677,7 +2756,8 @@ function _interval_secant_solve(
     u_eval = if u isa Dual && _safe_promote_dual(typeof(d), typeof(u)) === _UnorderableDual
         Dual{_dual_tag(d)}(u)
     elseif u isa Dual
-        _strip_tspan_only_duals(u, _dual_zero(prob.p), _dual_zero(_unwrap_f(prob).f.f))
+        src_f, src_p = _unwrap_interval_source(_unwrap_f(prob).f, prob.p)
+        _strip_tspan_only_duals(u, _dual_zero(src_p), _dual_zero(src_f))
     else
         u
     end
@@ -2762,6 +2842,16 @@ _supports_native_dual_stepping(::Nothing) = false
 _supports_native_dual_stepping(::NonlinearSolvePolyAlgorithm) = false
 _supports_native_dual_stepping(alg) = !hasfield(typeof(alg), :update_rule)
 
+function _has_custom_linsolve(alg)
+    alg === nothing && return false
+    T = typeof(alg)
+    hasfield(T, :linsolve) && getfield(alg, :linsolve) !== nothing && return true
+    hasfield(T, :descent) && _has_custom_linsolve(getfield(alg, :descent)) && return true
+    hasfield(T, :newton_descent) && _has_custom_linsolve(getfield(alg, :newton_descent)) && return true
+    hasfield(T, :alg) && _has_custom_linsolve(getfield(alg, :alg)) && return true
+    return false
+end
+
 # `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`. Duals only in
 # `u0` keep the native cache, whose iterates `step!` exposes. Non-quasi-Newton solvers with
 # ordered tuple or `NamedTuple` parameter tags also retain native Dual stepping.
@@ -2804,8 +2894,13 @@ function InternalAPI.forwarddiff_init(
         )
     end
     unbounded = !hasproperty(ad_prob, :lb) || (ad_prob.lb === nothing && ad_prob.ub === nothing)
+    has_custom_linsolve = _has_custom_linsolve(alg_in)
+    has_primal_jac_prototype = hasfield(typeof(ad_prob.f), :jac_prototype) &&
+        ad_prob.f.jac_prototype !== nothing &&
+        !SciMLBase.isdualtype(eltype(ad_prob.f.jac_prototype))
     native = primal !== init && prob isa NonlinearProblem &&
-        unbounded && ad_prob.p isa Union{NamedTuple, Tuple} &&
+        unbounded && !has_custom_linsolve && !has_primal_jac_prototype &&
+        ad_prob.p isa Union{NamedTuple, Tuple} &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
         _supports_native_dual_stepping(alg_in)
