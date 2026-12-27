@@ -1,4 +1,4 @@
-using NonlinearSolveBase, LinearSolve, LinearAlgebra, StaticArrays, SciMLBase
+using NonlinearSolveBase, LinearSolve, LinearAlgebra, StaticArrays, SciMLBase, SciMLOperators
 
 # `construct_linear_solver` routes to the native `\` fallback only for scalars, Diagonal,
 # an explicit `linsolve = \`, and static arrays (possibly wrapped). A `Symmetric`-wrapped
@@ -154,5 +154,25 @@ end
             @test !result.linsolve_success
             @test result.linsolve_retcode === code
         end
+    end
+end
+
+@testset "Default GMRES takes a new operator even when factorization reuse is requested" begin
+    A = [4.0 1.0; 1.0 3.0]
+    b = [1.0, 2.0]
+    for flags in ((;), (; safetyfallback = false), (; residualsafety = true))
+        linsolve = LinearSolve.DefaultLinearSolver(
+            LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES; flags...
+        )
+        stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        first_op, second_op = MatrixOperator(copy(A)), MatrixOperator(2A)
+        cache = NonlinearSolveBase.construct_linear_solver(
+            nothing, linsolve, first_op, b, zeros(2), nothing; stats
+        )
+        result = cache(; A = first_op, b)
+        @test A * result.u ≈ b
+        result = cache(; A = second_op, b, reuse_A_if_factorization = true)
+        @test 2A * result.u ≈ b
+        @test stats.nfactors == 0
     end
 end
