@@ -1,4 +1,5 @@
 import CommonSolve
+import ForwardDiff
 using LinearAlgebra, LinearSolve, NonlinearSolveFirstOrder, SciMLBase
 using NonlinearSolveBase: AbsNormTerminationMode
 using NonlinearSolveFirstOrder: JACOBIAN_REUSE_AUTO, JACOBIAN_REUSE_SIZE_CUTOFF,
@@ -193,6 +194,46 @@ end
     )
     @test !reuses_jacobian(cache.jacobian_reuse_cache.policy)
     @test SciMLBase.successful_retcode(solve!(cache))
+end
+
+@testset "Matrix-free Newton reuses preconditioners until refresh" begin
+    precs_calls = Ref(0)
+    function precs(A, _)
+        @test !(A isa AbstractMatrix)
+        precs_calls[] += 1
+        return Diagonal(A * ones(2)), I
+    end
+
+    prob = NonlinearProblem((u, p) -> u .* u .- p, ones(2), [2.0, 3.0])
+    cache = init(
+        prob, NewtonRaphson(
+            linsolve = KrylovJL_GMRES(; precs),
+            jacobian_reuse = JacobianReuse(max_age = 2, max_residual_ratio = Inf)
+        );
+        abstol = 1.0e-10, reltol = 1.0e-10
+    )
+
+    step!(cache)
+    calls_after_refresh = precs_calls[]
+    @test calls_after_refresh > 0
+    step!(cache)
+    @test precs_calls[] == calls_after_refresh
+    # An exact Newton step from (1.5, 2) uses a diagonal of (3, 4).
+    @test cache.u ≈ [17 / 12, 7 / 4]
+    step!(cache)
+    @test precs_calls[] == calls_after_refresh + 1
+    step!(cache; recompute_jacobian = false)
+    @test precs_calls[] == calls_after_refresh + 2
+    @test SciMLBase.successful_retcode(solve!(cache))
+
+    new_p = [3.0, 5.0]
+    reinit!(cache, ones(2); p = new_p)
+    calls_before_restart = precs_calls[]
+    step!(cache)
+    @test precs_calls[] == calls_before_restart + 1
+    sol = solve!(cache)
+    @test SciMLBase.successful_retcode(sol)
+    @test sol.u ≈ sqrt.(new_p)
 end
 
 @testset "manual override and reinit" begin

@@ -31,8 +31,8 @@ const JACOBIAN_REUSE_AUTO = -1
 Reuse a Jacobian across accepted nonlinear iterations. This turns a first-order method into
 an adaptive modified-Newton method: the current Jacobian is reused while the residual norm
 keeps contracting fast enough, subject to a maximum Jacobian age. Solvers of an unchanged
-concrete linear system also reuse its factorization; damped and matrix-free systems retain
-their own linear-solver update behavior.
+concrete linear system also reuse its factorization. Newton descents using a `KrylovJL`
+solver with a `precs` callback reuse the preconditioner until the next refresh.
 
 `max_age` is the number of accepted steps a single Jacobian may serve. The Jacobian is
 refreshed when any of these conditions holds:
@@ -52,8 +52,9 @@ Pass `jacobian_reuse = JacobianReuse()` to [`NewtonRaphson`](@ref), [`TrustRegio
 or another first-order solver to force the policy on, and `jacobian_reuse = false` to force
 it off. The default, `jacobian_reuse = nothing`, decides from the problem size: reuse is
 enabled when `length(u0) ≥ $(JACOBIAN_REUSE_SIZE_CUTOFF)` and disabled below it. A
-matrix-free Jacobian operator is bound to the current iterate on every step, so there is
-nothing to reuse and reuse is switched off for it.
+matrix-free Jacobian operator is bound to the current iterate on every step. An explicit
+policy can retain its preconditioner when the Newton descent uses a `KrylovJL` `precs`
+callback.
 """
 struct JacobianReuse{R <: Real}
     max_age::Int
@@ -113,10 +114,19 @@ function resolve_jacobian_reuse(policy::JacobianReuse, u)
     return JacobianReuse(max_age, policy.max_residual_ratio)
 end
 
-# A matrix-free operator is rebound to the current iterate on every step, so there is never
-# anything stale to recover from.
-applicable_jacobian_reuse(policy::JacobianReuse, J) = policy
-function applicable_jacobian_reuse(policy::JacobianReuse, ::StatefulJacobianOperator)
+function supports_preconditioner_reuse(descent, linsolve)
+    return descent isa NewtonDescent && linsolve isa LinearSolve.KrylovJL &&
+        linsolve.precs !== nothing
+end
+
+applicable_jacobian_reuse(policy::JacobianReuse, u, J, reuse_precs) =
+    resolve_jacobian_reuse(policy, u)
+function applicable_jacobian_reuse(
+        policy::JacobianReuse, u, ::StatefulJacobianOperator, reuse_precs
+    )
+    if reuse_precs && !is_automatic(policy)
+        return policy
+    end
     return without_jacobian_reuse(policy)
 end
 
@@ -127,10 +137,8 @@ end
     internalnorm
 end
 
-function init_jacobian_reuse_cache(policy::JacobianReuse, J, fu, internalnorm)
-    return JacobianReuseCache(
-        applicable_jacobian_reuse(policy, J), internalnorm(fu), 0, internalnorm
-    )
+function init_jacobian_reuse_cache(policy::JacobianReuse, fu, internalnorm)
+    return JacobianReuseCache(policy, internalnorm(fu), 0, internalnorm)
 end
 
 function reset_jacobian_reuse!(cache::JacobianReuseCache, fu)

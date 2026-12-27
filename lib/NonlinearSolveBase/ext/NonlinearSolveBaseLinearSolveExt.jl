@@ -19,11 +19,16 @@ const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.S
 
 @inline function (cache::LinearSolveJLCache)(;
         A = nothing, b = nothing, linu = nothing,
-        reuse_A_if_factorization = false, kwargs...
+        reuse_A_if_factorization = false, reuse_preconditioner = false, kwargs...
     )
     cache.stats.nsolve += 1
 
-    update_A!(cache, A, reuse_A_if_factorization)
+    if reuse_preconditioner && A !== nothing && cache.lincache.alg isa LinearSolve.KrylovJL
+        # Matrix-free Jacobian operators must still follow the current iterate.
+        SciMLBase.reinit!(cache.lincache; A, reuse_precs = true)
+    else
+        update_A!(cache, A, reuse_A_if_factorization)
+    end
     b !== nothing && setproperty!(cache.lincache, :b, b)
     linu !== nothing && NonlinearSolveBase.set_lincache_u!(cache, linu)
 

@@ -148,9 +148,11 @@ of a Jacobian relative to the cost of a nonlinear step; see
 
 The same policy works with `TrustRegion`, `GaussNewton`, `LevenbergMarquardt`, and
 `PseudoTransient`. Damped descents (`LevenbergMarquardt`, `PseudoTransient`) rebuild their
-damped system every step, so reuse saves only the Jacobian evaluation there. Matrix-free
-Jacobian operators are rebound to the current iterate on every step, so the policy has no
-effect on them. Rejected trust-region steps keep a fresh Jacobian because the nonlinear
+damped system every step, so reuse saves only the Jacobian evaluation there. Newton
+descents using a `KrylovJL` solver with a `precs` callback can also reuse the
+preconditioner. For matrix-free solves, an explicit policy controls that reuse and
+the Jacobian operator is rebound to the current iterate every step.
+Rejected trust-region steps keep a fresh Jacobian because the nonlinear
 state did not change; a rejected step based on stale Jacobian information requests a
 refresh.
 
