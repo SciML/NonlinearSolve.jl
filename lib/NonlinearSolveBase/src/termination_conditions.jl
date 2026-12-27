@@ -309,13 +309,13 @@ function (cache::NonlinearTerminationModeCache)(
         min_obj, max_obj = minimum(cache.objectives_trace), maximum(cache.objectives_trace)
         (cache.nsteps > mode.patience_steps) &
             (objective ≤ mode.patience_objective_multiplier * criteria) &
-            (min_obj < mode.min_max_factor * max_obj)
+            (max_obj < mode.min_max_factor * min_obj)
     elseif objective ≤ mode.patience_objective_multiplier * criteria &&
             cache.nsteps > mode.patience_steps
         hist = cache.nsteps < length(cache.objectives_trace) ?
             @view(cache.objectives_trace[1:(cache.nsteps)]) : cache.objectives_trace
         min_obj, max_obj = extrema(hist)
-        min_obj < mode.min_max_factor * max_obj
+        max_obj < mode.min_max_factor * min_obj
     else
         false
     end
