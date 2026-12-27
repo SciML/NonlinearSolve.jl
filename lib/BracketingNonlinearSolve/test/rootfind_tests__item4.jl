@@ -467,3 +467,59 @@ end
     @test ForwardDiff.value(ForwardDiff.partials(u, 1)) ≈ 0.25 atol = 1.0e-10
     @test ForwardDiff.partials(ForwardDiff.partials(u, 1), 1) ≈ -1 / 32 atol = 1.0e-10
 end
+
+@testset "Unorderable tspan and captured closure Dual tags preserve captured sensitivity" begin
+    D1 = ForwardDiff.Dual{:tag1, Float64, 1}
+    D2 = ForwardDiff.Dual{:tag2, Float64, 1}
+    c = D2(2.0, Partials((1.0,)))
+    tspan = (D1(0.0, Partials((1.0,))), D1(3.0, Partials((1.0,))))
+    for alg in (Bisection(), Brent(), ModAB(), ITP(), Falsi(), Ridder(), NewtonBracket(ModAB()))
+        sol = solve(IntervalNonlinearProblem{false}((t, _) -> t^2 - c, tspan), alg; abstol = 1.0e-12)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u isa D2
+        @test ForwardDiff.value(sol.u) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.partials(sol.u, 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-9
+
+        # Real ForwardDiff.derivative with untagged Dual(0.0, 0.0) endpoints
+        d = ForwardDiff.derivative(2.0) do x
+            solve(
+                IntervalNonlinearProblem{false}(
+                    (t, _) -> t^2 - x, (ForwardDiff.Dual(0.0, 0.0), ForwardDiff.Dual(3.0, 0.0))
+                ),
+                alg; abstol = 1.0e-12,
+            ).u
+        end
+        @test d ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-9
+    end
+
+    # Unused captured Dual falls back to zero tspan sensitivity
+    unused = D2(0.0, Partials((1.0,)))
+    sol_unused = solve(
+        IntervalNonlinearProblem{false}((t, _) -> t^2 - 2.0 + 0.0 * (unused - unused), tspan), Brent()
+    )
+    @test SciMLBase.successful_retcode(sol_unused)
+    @test ForwardDiff.value(sol_unused.u) ≈ sqrt(2.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_unused.u, 1) == 0.0
+end
+
+@testset "Nested interval Dual return type stays symmetric across tag order" begin
+    Da = ForwardDiff.Dual{ForwardDiff.Tag{:ta, Float64}, Float64, 1}
+    Db = ForwardDiff.Dual{ForwardDiff.Tag{:tb, Float64}, Float64, 1}
+    s_a = solve(
+        IntervalNonlinearProblem{false}(
+            (t, p) -> t^2 - p,
+            (Da(0.0, Partials((1.0,))), Da(5.0, Partials((1.0,)))),
+            Db(2.0, Partials((1.0,))),
+        ),
+        Brent(),
+    )
+    s_b = solve(
+        IntervalNonlinearProblem{false}(
+            (t, p) -> t^2 - p,
+            (Db(0.0, Partials((1.0,))), Db(5.0, Partials((1.0,)))),
+            Da(2.0, Partials((1.0,))),
+        ),
+        Brent(),
+    )
+    @test typeof(s_a.u) === typeof(s_b.u)
+end

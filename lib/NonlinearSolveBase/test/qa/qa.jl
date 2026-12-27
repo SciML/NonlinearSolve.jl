@@ -57,7 +57,7 @@ run_qa(
         #     is_extension_loaded, make_sparse, maybe_symmetric, init_similar_array!!,
         #     implicit_sensitivity_solve, needs_bounds_transform, nlls_generate_vjp_function, nodual_value,
         #     nonlinearsolve_∂f_∂p, nonlinearsolve_∂f_∂u, reinit!, restructure,
-        #     NonlinearSolveDefaultInit, run_initialization!, safe_reshape, safe_similar, sparse_or_structured_prototype, structural_sparse
+        #     NonlinearSolveDefaultInit, NonlinearSolvePolyAlgorithmCache, run_initialization!, safe_reshape, safe_similar, sparse_or_structured_prototype, structural_sparse
         all_qualified_accesses_are_public = (;
             ignore = (
                 :ChainRulesOriginator, :DAEInitializationAlgorithm, :EnzymeOriginator,
@@ -74,7 +74,7 @@ run_qa(
                 :nodual_value,
                 Symbol("nonlinearsolve_∂f_∂p"), Symbol("nonlinearsolve_∂f_∂u"),
                 :reinit!, :restructure, :safe_reshape, :safe_similar,
-                :NonlinearSolveDefaultInit, :run_initialization!,
+                :NonlinearSolveDefaultInit, :NonlinearSolvePolyAlgorithmCache, :run_initialization!,
                 :sparse_or_structured_prototype, :structural_sparse,
             ),
         ),

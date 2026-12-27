@@ -3093,3 +3093,100 @@ end
     @test ForwardDiff.partials(ForwardDiff.value(sol.u[1]), 1) ≈ 0.0 atol = 1.0e-10
     @test ForwardDiff.partials(ForwardDiff.partials(sol.u[1], 1), 1) ≈ 0.0 atol = 1.0e-10
 end
+
+@testset "Nested Dual u0 kernel partials preserve vanishing-primal inner derivatives" begin
+    f_rd(u, p) = [u[1] - p, 0.0]
+    f_rd_nt(u, p) = [u[1] - p.a, 0.0]
+    jac_rd(u, p) = [1.0 0.0; 0.0 0.0]
+
+    for (fn, wrap) in ((f_rd, identity), (f_rd_nt, x -> (; a = x)))
+        for (alg, use_init) in (
+                (NewtonRaphson(), false), (NewtonRaphson(), true), (Broyden(), false),
+            )
+            run_sol(prob) = use_init ? solve!(init(prob, alg)) : solve(prob, alg)
+            g(x) = run_sol(
+                NonlinearProblem(NonlinearFunction(fn; jac = jac_rd), [1.0, 0.5 * x^2], wrap(x))
+            ).u[2]
+            d2_single = ForwardDiff.derivative(a -> ForwardDiff.derivative(g, a), 0.0)
+            @test d2_single ≈ 1.0 atol = 1.0e-10
+
+            d2_mixed = ForwardDiff.derivative(0.0) do a
+                ForwardDiff.derivative(1.0) do b
+                    run_sol(
+                        NonlinearProblem(NonlinearFunction(fn; jac = jac_rd), [b, a * b], wrap(b))
+                    ).u[2]
+                end
+            end
+            @test d2_mixed ≈ 1.0 atol = 1.0e-10
+        end
+    end
+end
+
+@testset "alias_u0 on native cache preserves initial u0 kernel partials" begin
+    f_nlrd(u, p) = [u[1]^2 + u[2] - p.a, 0.0]
+    jac_nlrd(u, p) = [2 * u[1] 1.0; 0.0 0.0]
+
+    spec(v) = SciMLBase.NonlinearAliasSpecifier(alias_u0 = v)
+    d_ref = ForwardDiff.derivative(0.0) do x
+        u0 = [1.0 + 3.0 * x, 1.0 + 2.0 * x]
+        prob = NonlinearProblem(NonlinearFunction(f_nlrd; jac = jac_nlrd), u0, (; a = 5.0 + x))
+        return solve(prob, NewtonRaphson(); alias = spec(false)).u
+    end
+    for use_alias in (false, true)
+        d_solve = ForwardDiff.derivative(0.0) do x
+            u0 = [1.0 + 3.0 * x, 1.0 + 2.0 * x]
+            prob = NonlinearProblem(NonlinearFunction(f_nlrd; jac = jac_nlrd), u0, (; a = 5.0 + x))
+            sol = solve(prob, NewtonRaphson(); alias = spec(use_alias))
+            use_alias && @test sol.u === u0
+            return sol.u
+        end
+        d_init = ForwardDiff.derivative(0.0) do x
+            u0 = [1.0 + 3.0 * x, 1.0 + 2.0 * x]
+            prob = NonlinearProblem(NonlinearFunction(f_nlrd; jac = jac_nlrd), u0, (; a = 5.0 + x))
+            sol = solve!(init(prob, NewtonRaphson(); alias = spec(use_alias)))
+            use_alias && @test sol.u === u0
+            return sol.u
+        end
+        @test d_solve ≈ d_ref atol = 1.0e-10
+        @test d_init ≈ d_ref atol = 1.0e-10
+    end
+end
+
+@testset "Postcondition cache accessors succeed when polyalgorithm hits MaxIters" begin
+    function post_access(u_new, u_old, p, cache)
+        if cache !== nothing
+            @test NonlinearSolveBase.get_u(cache) !== nothing
+            @test NonlinearSolveBase.get_fu(cache) !== nothing
+            @test NonlinearSolveBase.get_nsteps(cache) >= 0
+            @test NonlinearSolveBase.get_abstol(cache) !== nothing
+            @test NonlinearSolveBase.get_reltol(cache) !== nothing
+        end
+        return clamp.(u_new, -10.0, 10.0)
+    end
+    prob = NonlinearProblem{false}(
+        (u, p) -> u .^ 2 .+ p.a, [1.0], (; a = [ForwardDiff.Dual{:poly_post}(2.0, 1.0)])
+    )
+    sol_solve = solve(prob; maxiters = 2, postcondition = post_access)
+    sol_init = solve!(init(prob; maxiters = 2, postcondition = post_access))
+    @test sol_solve.retcode == SciMLBase.ReturnCode.MaxIters
+    @test sol_init.retcode == SciMLBase.ReturnCode.MaxIters
+    @test ForwardDiff.value.(sol_init.u) ≈ ForwardDiff.value.(sol_solve.u) atol = 1.0e-10
+end
+
+@testset "nonlinearsolve_forwarddiff_solve handles Interval errors and Dual-only bounds" begin
+    struct UnstripIntervalParam{T}
+        x::T
+    end
+    prob_iv = IntervalNonlinearProblem{false}(
+        (t, p) -> t^2 - p.x, (0.0, 3.0), UnstripIntervalParam(ForwardDiff.Dual{:t}(2.0, 1.0))
+    )
+    @test_throws ArgumentError NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(prob_iv, Brent())
+
+    prob_b = NonlinearProblem{false}(
+        (u, p) -> u .- p, [1.0], [3.0]; lb = [0.0], ub = [ForwardDiff.Dual{:tb}(1.5, 1.0)]
+    )
+    sol, partials = NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(prob_b, BoundedTrustRegion())
+    @test only(sol.u) ≈ 1.5 atol = 1.0e-10
+    @test partials isa Vector{ForwardDiff.Partials{1, Float64}}
+    @test partials[1][1] ≈ 1.0 atol = 1.0e-10
+end

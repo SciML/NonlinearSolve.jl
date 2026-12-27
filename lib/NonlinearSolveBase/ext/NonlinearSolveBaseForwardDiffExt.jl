@@ -1608,15 +1608,27 @@ function _partial_for_tag(::Dual{T, V}, x::Dual{S}, j::Int) where {T, V, S}
 end
 _partial_for_tag(::Dual{T, V}, x, j::Int) where {T, V} = zero(V)
 
+function _dual_abs2(x::Dual)
+    acc = _dual_abs2(ForwardDiff.value(x))
+    ps = Tuple(ForwardDiff.partials(x))
+    return isempty(ps) ? acc : acc + sum(_dual_abs2, ps)
+end
+_dual_abs2(x) = abs2(x)
+function _dual_leaf_norm(A)
+    isempty(A) && return zero(real(_strip_all_duals(zero(eltype(A)))))
+    return sqrt(sum(_dual_abs2, A))
+end
+
 function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N}
     _has_tag_duals(d, u0) || return z
     U0ₚ = hcat(ntuple(j -> vec(map(x -> _partial_for_tag(d, x, j), u0)), Val(N))...)
-    nU0 = norm(U0ₚ)
+    nU0 = _dual_leaf_norm(U0ₚ)
     iszero(nU0) && return z
     Jᵤ_U0 = Jᵤ * U0ₚ
     corr = iszero(Jᵤ_U0) ? U0ₚ :
         U0ₚ - NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jᵤ_U0)
-    if norm(corr) > sqrt(eps(float(real(eltype(corr))))) * nU0
+    tol = sqrt(eps(float(real(_strip_all_duals(zero(eltype(corr)))))))
+    if _dual_leaf_norm(corr) > tol * nU0
         return z - corr
     end
     return z
@@ -2004,6 +2016,13 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
     )
     newprob = _primal_problem(prob)
     if newprob === nothing
+        if prob isa IntervalNonlinearProblem
+            throw(
+                ArgumentError(
+                    lazy"cannot strip ForwardDiff Duals from problem with tspan::$(typeof(prob.tspan)) and p::$(typeof(prob.p))"
+                )
+            )
+        end
         ForwardDiff.can_dual(eltype(prob.u0)) || throw(
             ArgumentError(lazy"Cannot create a dual over scalar type $(eltype(prob.u0))")
         )
@@ -2014,10 +2033,22 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
         )
     end
     sol = _run_primal(solve, solve, newprob, alg, args...; kwargs...)
-    d = _dual_zero(prob.p)
-    d isa Dual || (d = _dual_zero(prob isa IntervalNonlinearProblem ? prob.tspan : prob.u0))
-    partials = _has_duals(prob.p) ? _root_partials(prob, sol, prob.p, newprob.p) :
+    d = if prob isa IntervalNonlinearProblem
+        _combine_dual(_dual_zero(prob.p), _dual_zero(prob.tspan))
+    else
+        _problem_outer_dual(prob)
+    end
+    has_p_tag = d isa Dual && _has_tag_in_container(d, prob.p)
+    has_bound_tag = d isa Dual && hasfield(typeof(prob), :lb) && (
+        _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
+    )
+    partials = if has_p_tag || has_bound_tag
+        _root_partials(prob, sol, prob.p, newprob.p, sol.u, nothing, d, alg)
+    elseif !(prob isa IntervalNonlinearProblem) && d isa Dual && _has_tag_duals(d, prob.u0)
+        _u0_only_partials(prob, sol, newprob.p, d, sol.u, nothing, alg)
+    else
         _zero_partials(sol.u, d)
+    end
     return sol, partials
 end
 
@@ -2308,13 +2339,28 @@ function InternalAPI.reinit!(
     return cache
 end
 
+function _valid_post_cache(c)
+    c === nothing && return nothing
+    c isa NonlinearSolveForwardDiffCache && return _valid_post_cache(c.cache)
+    c isa NonlinearSolveBase.NonlinearSolveNoInitCache && return nothing
+    if c isa NonlinearSolveBase.NonlinearSolvePolyAlgorithmCache
+        if 1 <= c.current <= length(c.caches)
+            return _valid_post_cache(c.caches[c.current])
+        elseif 1 <= c.best <= length(c.caches)
+            return _valid_post_cache(c.caches[c.best])
+        end
+        return nothing
+    end
+    return c
+end
+
 function CommonSolve.solve!(cache::NonlinearSolveForwardDiffCache)
     sol = solve!(cache.cache)
     u = cache.native isa Val{true} ? _strip_duals(sol.u) : sol.u
     return _build_dual_solution(
         cache.prob, cache.alg, sol, cache.p, cache.values_p, cache.dual, u;
         alias_u0 = cache.alias_u0, postcondition = cache.postcondition,
-        post_cache = cache.cache
+        post_cache = _valid_post_cache(cache.cache)
     )
 end
 
@@ -2430,6 +2476,13 @@ end
 
 _strip_all_duals(x::Dual) = _strip_all_duals(ForwardDiff.value(x))
 _strip_all_duals(x) = x
+
+function _strip_tspan_only_duals(u::Dual, d_p, d_f)
+    T = _dual_tag(u)
+    (_has_dual_tag(T, typeof(d_p)) || _has_dual_tag(T, typeof(d_f))) && return u
+    return _strip_tspan_only_duals(ForwardDiff.value(u), d_p, d_f)
+end
+_strip_tspan_only_duals(u, _, _) = u
 
 _strip_tag(::Dual{T}, x::Dual{T}) where {T} = ForwardDiff.value(x)
 _strip_tag(::Dual{T}, x) where {T} = x
@@ -2574,10 +2627,12 @@ end
 
 @noinline function _interval_secant_solve_nested(
         primal::F, @nospecialize(newprob::IntervalNonlinearProblem),
-        @nospecialize(d_val::Dual), st1, st2, args...; kwargs...
+        @nospecialize(d_val::Dual), st1, st2, @nospecialize(input_d_inner), args...;
+        kwargs...
     ) where {F}
     return Base.invokelatest(
-        _interval_secant_solve, primal, newprob, d_val, st1, st2, false, args...; kwargs...
+        _interval_secant_solve, primal, newprob, d_val, st1, st2, input_d_inner, args...;
+        kwargs...
     )
 end
 
@@ -2607,7 +2662,10 @@ function _interval_secant_solve(
         hasfield(typeof(alg_in), :alg)
     d_val = ForwardDiff.value(d)
     sol = if !(isconcretetype(V) && !(V <: Dual)) && d_val isa Dual
-        _interval_secant_solve_nested(primal, newprob, d_val, st1, st2, args...; kwargs...)
+        input_d_inner = input_d isa Dual ? _strip_tag(d, input_d) : false
+        _interval_secant_solve_nested(
+            primal, newprob, d_val, st1, st2, input_d_inner, args...; kwargs...
+        )
     elseif is_newton_bracket && jac_stripped === nothing && alg_in.autodiff === nothing
         alg_fd = @set alg_in.autodiff = ADTypes.AutoFiniteDiff()
         rest_args = length(args) > 1 ? Base.tail(args) : ()
@@ -2616,8 +2674,13 @@ function _interval_secant_solve(
         _run_primal(primal, solve, newprob, args...; kwargs...)
     end
     u = sol.u
-    u_eval = u isa Dual && _safe_promote_dual(typeof(d), typeof(u)) === _UnorderableDual ?
-        Dual{_dual_tag(d)}(u) : u
+    u_eval = if u isa Dual && _safe_promote_dual(typeof(d), typeof(u)) === _UnorderableDual
+        Dual{_dual_tag(d)}(u)
+    elseif u isa Dual
+        _strip_tspan_only_duals(u, _dual_zero(prob.p), _dual_zero(_unwrap_f(prob).f.f))
+    else
+        u
+    end
     f_at_root = f_orig(u_eval, prob.p)
     alg = alg_in === nothing ? sol.alg : alg_in
     if _same_tag(d, f_at_root)
@@ -2660,6 +2723,22 @@ function InternalAPI.forwarddiff_solve(
     input_d = _combine_dual(d_p, d_t)
     d = _combine_dual(input_d, d_f)
     if d isa _UnorderableDual && d_t isa Dual && !(d_p isa Dual)
+        st1, st2 = _strip_all_duals(t1), _strip_all_duals(t2)
+        if d_f isa Dual
+            sol_f = _interval_secant_solve(
+                primal, prob, d_f, st1, st2, false, args...; kwargs...
+            )
+            if !(sol_f.u isa Dual)
+                partials = zero(ForwardDiff.partials(d_t))
+                return SciMLBase.build_solution(
+                    prob, sol_f.alg, _dual_or_nothing(sol_f.u, partials, d_t), sol_f.resid;
+                    sol_f.retcode, sol_f.stats, sol_f.original, sol_f.trace,
+                    left = _dual_or_nothing(sol_f.left, partials, d_t),
+                    right = _dual_or_nothing(sol_f.right, partials, d_t)
+                )
+            end
+            return sol_f
+        end
         return _interval_secant_solve(primal, prob, d_t, t1, t2, d_t, args...; kwargs...)
     end
     d isa Dual || return nothing
@@ -2731,8 +2810,11 @@ function InternalAPI.forwarddiff_init(
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
         _supports_native_dual_stepping(alg_in)
     if native
+        inner_prob = alias_u0 && ad_prob.u0 isa AbstractArray &&
+            ArrayInterface.can_setindex(ad_prob.u0) ?
+            _replace_u0_p(ad_prob, copy(ad_prob.u0), ad_prob.p) : ad_prob
         cache = _call_primal_tols(
-            primal, ad_prob, args...; initializealg = SciMLBase.NoInit(), kwargs...
+            primal, inner_prob, args...; initializealg = SciMLBase.NoInit(), kwargs...
         )
         if cache isa NonlinearSolveBase.NonlinearSolveNoInitCache
             primal_cache = _run_primal(
