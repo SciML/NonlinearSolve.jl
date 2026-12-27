@@ -2399,19 +2399,18 @@ end
 @testset "Mixed-size allocatedinline immutable DAG memoization" begin
     NT = NamedTuple{(:flag, :l, :r), Tuple{Bool, Any, Any}}
     leaf_nt(w) = w isa NamedTuple ? leaf_nt(w.l) : w
-    ForwardDiff.derivative(4.0) do x
-        n = NT((true, x, x))
-        only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf_nt(p)], [one(x)], n), Broyden()).u)
-    end
-    t_nt = @elapsed begin
-        d_nt = ForwardDiff.derivative(4.0) do x
+    function run_nt_dag(depth)
+        return ForwardDiff.derivative(4.0) do x
             n = NT((true, x, x))
-            for i in 1:20
+            for i in 1:depth
                 n = NT((iseven(i), n, n))
             end
-            leaf(w) = w isa NamedTuple ? leaf(w.l) : w
-            only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf(p)], [one(x)], n), Broyden()).u)
+            only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf_nt(p)], [one(x)], n), Broyden()).u)
         end
+    end
+    @test run_nt_dag(1) ≈ 0.25 atol = 1.0e-10
+    t_nt = @elapsed begin
+        d_nt = run_nt_dag(20)
         @test d_nt ≈ 0.25 atol = 1.0e-10
     end
     @test t_nt < 5.0
@@ -2426,4 +2425,234 @@ end
         only(solve(NonlinearProblem((u, p) -> [u[1]^2 - leaf_o(p)], [one(x)], node), Broyden()).u)
     end
     @test d_outer ≈ 0.25 atol = 1.0e-10
+end
+
+
+struct InlineTagR8{T}
+    tag::Float64
+    x::T
+end
+
+struct GcArrayR8{T} <: AbstractVector{T}
+    data::Vector{T}
+end
+Base.size(v::GcArrayR8) = size(v.data)
+Base.getindex(v::GcArrayR8, i::Int) = (GC.gc(false); v.data[i])
+Base.setindex!(v::GcArrayR8, x, i::Int) = (v.data[i] = x)
+Base.similar(v::GcArrayR8, ::Type{S}, dims::Dims) where {S} = Vector{S}(undef, dims)
+
+struct SReinitR8{T}
+    x::T
+end
+SciMLStructures.isscimlstructure(::SReinitR8) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::SReinitR8) = (s.x, SReinitR8, true)
+SciMLStructures.replace(::SciMLStructures.Tunable, ::SReinitR8, v) = SReinitR8(v)
+
+@testset "Dual-free Tuple and NamedTuple holding Any/Union containers" begin
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:r8_f1, Float64}, Float64, 1}
+    for alg in (NewtonRaphson(), Broyden())
+        for extra in (
+                (Any[1.0],),
+                (; y = Any[1.0]),
+                (Dict{Symbol, Any}(:k => 1.0),),
+                (Union{D, Float64}[1.0],),
+                (; y = Union{D, Float64}[1.0]),
+            )
+            deriv = ForwardDiff.derivative(2.0) do x
+                prob = NonlinearProblem{false}((u, p) -> u .- p.a, [1.0], (; a = x, b = extra))
+                only(solve(prob, alg).u)
+            end
+            @test deriv ≈ 1.0 atol = 1.0e-10
+        end
+
+        d_id = ForwardDiff.derivative(2.0) do x
+            p = Base.ImmutableDict{Symbol, Any}(:a, x)
+            p = Base.ImmutableDict(p, :b => (Any[1.0],))
+            prob = NonlinearProblem{false}((u, p) -> u .- p[:a], [1.0], p)
+            only(solve(prob, alg).u)
+        end
+        @test d_id ≈ 1.0 atol = 1.0e-10
+    end
+end
+
+@testset "GC ABA safety on deeply nested allocatedinline immutables" begin
+    make_elem5(i, x) = (
+        InlineTagR8(
+            0.0,
+            InlineTagR8(
+                0.0,
+                InlineTagR8(0.0, InlineTagR8(0.0, InlineTagR8(Float64(i), Any[i]))),
+            ),
+        ),
+        x,
+    )
+    function solve_aba5(x)
+        p = GcArrayR8(Any[make_elem5(i, x) for i in 1:20])
+        prob = NonlinearProblem{false}(
+            (u, p) -> u .- sum(e -> e[1].x.x.x.x.tag * e[2], p), [0.0], p,
+        )
+        return only(solve(prob, NewtonRaphson()).u)
+    end
+    @test solve_aba5(1.0) ≈ 210.0 atol = 1.0e-10
+    @test ForwardDiff.derivative(solve_aba5, 1.0) ≈ 210.0 atol = 1.0e-10
+
+    d = ForwardDiff.Dual{:r8_aba}(4.0, 1.0)
+    arr5 = GcArrayR8(Any[make_elem5(i, d) for i in 1:200])
+    stripped5 = NonlinearSolveBase.nodual_value(arr5)
+    @test count(i -> stripped5[i][1].x.x.x.x.tag != Float64(i) || stripped5[i][2] !== 4.0, 1:200) == 0
+
+    function nest_inline(i, n)
+        obj = InlineTagR8(Float64(i), Any[i])
+        for _ in 1:n
+            obj = InlineTagR8(0.0, obj)
+        end
+        return obj
+    end
+    function get_tag(obj, n)
+        for _ in 1:n
+            obj = obj.x
+        end
+        return obj.tag
+    end
+    arr36 = GcArrayR8(Any[(nest_inline(i, 36), d) for i in 1:50])
+    stripped36 = NonlinearSolveBase.nodual_value(arr36)
+    @test count(i -> get_tag(stripped36[i][1], 36) != Float64(i) || stripped36[i][2] !== 4.0, 1:50) == 0
+
+    missed = 0
+    for _ in 1:50
+        items = Any[make_elem5(i, 1.0)[1] for i in 1:50]
+        push!(items, d)
+        GC.gc(false)
+        arr_d = GcArrayR8(items)
+        NonlinearSolveBase.nodual_value(arr_d) === arr_d && (missed += 1)
+    end
+    @test missed == 0
+end
+
+@testset "Nested-AD reinit! with outer-loop and nested Dual u0" begin
+    for alg in (NewtonRaphson(), Broyden())
+        d_outer_u0 = ForwardDiff.derivative(2.0) do a
+            ForwardDiff.derivative(3.0) do b
+                prob = NonlinearProblem{false}((u, p) -> u .- p.a .* p.b, [1.0], (; a, b))
+                cache = init(prob, alg)
+                solve!(cache)
+                reinit!(cache, [0.5 + zero(a)]; p = (; a = 3a, b = 2b))
+                only(solve!(cache).u)
+            end
+        end
+        @test d_outer_u0 ≈ 6.0 atol = 1.0e-10
+
+        d_nested_u0 = ForwardDiff.derivative(2.0) do a
+            ForwardDiff.derivative(3.0) do b
+                prob = NonlinearProblem{false}((u, p) -> u .- p.a .* p.b, [1.0], (; a, b))
+                cache = init(prob, alg)
+                solve!(cache)
+                reinit!(cache, [0.5 + zero(a + b)]; p = (; a = 3a, b = 2b))
+                only(solve!(cache).u)
+            end
+        end
+        @test d_nested_u0 ≈ 6.0 atol = 1.0e-10
+
+    end
+
+    for alg in (NewtonRaphson(), Broyden())
+        d_sym_inner = ForwardDiff.derivative(2.0) do a
+            ForwardDiff.derivative(3.0) do b
+                prob = NonlinearProblem{false}((u, p) -> u .- p.b, [a], (; b))
+                cache = init(prob, alg)
+                solve!(cache)
+                reinit!(cache, [0.5 + zero(b)])
+                only(solve!(cache).u)
+            end
+        end
+        @test d_sym_inner ≈ 0.0 atol = 1.0e-10
+
+        d_sym_nested = ForwardDiff.derivative(2.0) do a
+            ForwardDiff.derivative(3.0) do b
+                prob = NonlinearProblem{false}((u, p) -> u .- p.b, [a], (; b))
+                cache = init(prob, alg)
+                solve!(cache)
+                reinit!(cache, [0.5 + zero(a + b)])
+                only(solve!(cache).u)
+            end
+        end
+        @test d_sym_nested ≈ 0.0 atol = 1.0e-10
+
+        d_sym_rk = ForwardDiff.derivative(2.0) do a
+            ForwardDiff.derivative(3.0) do b
+                prob = NonlinearProblem{false}((u, p) -> [u[1] - p.b, zero(u[1])], [1.0, a], (; b))
+                cache = init(prob, alg)
+                solve!(cache)
+                reinit!(cache, [0.5 + zero(b), 2a + zero(b)])
+                s = solve!(cache)
+                s.u[1] * s.u[2]
+            end
+        end
+        @test d_sym_rk ≈ 2.0 atol = 1.0e-10
+    end
+end
+
+@testset "Core.SimpleVector carrying Duals alongside Dual parameters" begin
+    d_sv = ForwardDiff.derivative(2.0) do x
+        p = (; a = x, sv = Core.svec(x))
+        prob = NonlinearProblem{false}((u, p) -> u .- (p.a + p.sv[1]), [1.0], p)
+        only(solve(prob, NewtonRaphson()).u)
+    end
+    @test d_sv ≈ 2.0 atol = 1.0e-10
+
+    d_sv_primal = ForwardDiff.derivative(2.0) do x
+        p = (; a = x, sv = Core.svec(1, 2))
+        prob = NonlinearProblem{false}((u, p) -> u .- (p.a + p.sv[1]), [1.0], p)
+        only(solve(prob, Broyden()).u)
+    end
+    @test d_sv_primal ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "_lift_to_dual_p on Dict{SciMLStructures}, SubArray, PermutedDimsArray, and Vector{SciMLStructures}" begin
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:r8_f5, Float64}, Float64, 1}
+    d = D(2.0, ForwardDiff.Partials((1.0,)))
+
+    prob1 = NonlinearProblem{false}((u, p) -> u .- p[:s].x, [1.0], Dict(:s => SReinitR8([d])))
+    cache1 = init(prob1, Broyden())
+    solve!(cache1)
+    reinit!(cache1; p = Dict(:s => SReinitR8([4.0])))
+    sol1 = solve!(cache1)
+    @test ForwardDiff.value(only(sol1.u)) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol1.u), 1) == 0.0
+
+    prob1b = NonlinearProblem{false}(
+        (u, p) -> u .- first(values(p)).x, [1.0], Dict(:s => SReinitR8([d])),
+    )
+    cache1b = init(prob1b, Broyden())
+    solve!(cache1b)
+    reinit!(cache1b; p = Dict(:other => SReinitR8([4.0])))
+    sol1b = solve!(cache1b)
+    @test ForwardDiff.value(only(sol1b.u)) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol1b.u), 1) == 0.0
+
+    prob2 = NonlinearProblem{false}((u, p) -> u .- p.a[1], [1.0], (; a = view([d], 1:1)))
+    cache2 = init(prob2, Broyden())
+    solve!(cache2)
+    reinit!(cache2; p = (; a = view([4.0], 1:1)))
+    sol2 = solve!(cache2)
+    @test ForwardDiff.value(only(sol2.u)) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol2.u), 1) == 0.0
+
+    pm_d = PermutedDimsArray([d zero(d); zero(d) zero(d)], (2, 1))
+    pm_p = PermutedDimsArray([4.0 0.0; 0.0 0.0], (2, 1))
+    prob3 = NonlinearProblem{false}((u, p) -> u .- p.a[1, 1], [1.0], (; a = pm_d))
+    cache3 = init(prob3, Broyden())
+    solve!(cache3)
+    reinit!(cache3; p = (; a = pm_p))
+    sol3 = solve!(cache3)
+    @test ForwardDiff.value(only(sol3.u)) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol3.u), 1) == 0.0
+
+    prob4 = NonlinearProblem{false}((u, p) -> u .- p[1].x, [1.0], [SReinitR8([d])])
+    cache4 = init(prob4, Broyden())
+    solve!(cache4)
+    reinit!(cache4; p = [SReinitR8([4.0])])
+    sol4 = solve!(cache4)
+    @test ForwardDiff.value(only(sol4.u)) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol4.u), 1) == 0.0
 end

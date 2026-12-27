@@ -249,6 +249,7 @@ end
 function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
     # `Union{}`, the `eltype` of some empty arrays, is a subtype of `Dual`.
     T === Union{} && return Nothing
+    T === Core.SimpleVector && return Any
     T <: Dual && return isconcretetype(T) ? T : Any
     T <: Union{
         Type, Module, _StrippedIntervalF, ForwardDiff.AbstractConfig,
@@ -309,6 +310,8 @@ _combine_dual(a::Dual, _) = a
 _combine_dual(_, b) = b
 
 struct _UndefField end
+struct _NoImmKey end
+const _NO_IMM_KEY = _NoImmKey()
 struct _PtrKey
     addr::UInt
 end
@@ -325,8 +328,9 @@ function _field_val_key!(slot::R, @nospecialize(fv), @nospecialize(F), depth::In
     if isbitstype(TF)
         return isbitstype(F) ? fv : (TF, fv)
     end
-    if depth < 4 && isconcretetype(F) && isstructtype(F) && !ismutabletype(F) &&
+    if isconcretetype(F) && isstructtype(F) && !ismutabletype(F) &&
             fieldcount(F) > 0 && !(F <: Base.ImmutableDict)
+        depth < 32 || return _NO_IMM_KEY
         return _struct_field_key!(slot, fv, depth + 1)
     end
     return _PtrKey(_obj_ptr!(slot, fv))
@@ -338,36 +342,48 @@ function _struct_field_key!(slot::R, @nospecialize(u), depth::Int) where {R}
     if nf == 1
         k1 = isdefined(u, 1) ?
             _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        k1 === _NO_IMM_KEY && return _NO_IMM_KEY
         return (TU, k1)
     elseif nf == 2
         k1 = isdefined(u, 1) ?
             _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        k1 === _NO_IMM_KEY && return _NO_IMM_KEY
         k2 = isdefined(u, 2) ?
             _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        k2 === _NO_IMM_KEY && return _NO_IMM_KEY
         return (TU, k1, k2)
     elseif nf == 3
         k1 = isdefined(u, 1) ?
             _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        k1 === _NO_IMM_KEY && return _NO_IMM_KEY
         k2 = isdefined(u, 2) ?
             _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        k2 === _NO_IMM_KEY && return _NO_IMM_KEY
         k3 = isdefined(u, 3) ?
             _field_val_key!(slot, getfield(u, 3), fieldtype(TU, 3), depth) : _UndefField()
+        k3 === _NO_IMM_KEY && return _NO_IMM_KEY
         return (TU, k1, k2, k3)
     elseif nf == 4
         k1 = isdefined(u, 1) ?
             _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth) : _UndefField()
+        k1 === _NO_IMM_KEY && return _NO_IMM_KEY
         k2 = isdefined(u, 2) ?
             _field_val_key!(slot, getfield(u, 2), fieldtype(TU, 2), depth) : _UndefField()
+        k2 === _NO_IMM_KEY && return _NO_IMM_KEY
         k3 = isdefined(u, 3) ?
             _field_val_key!(slot, getfield(u, 3), fieldtype(TU, 3), depth) : _UndefField()
+        k3 === _NO_IMM_KEY && return _NO_IMM_KEY
         k4 = isdefined(u, 4) ?
             _field_val_key!(slot, getfield(u, 4), fieldtype(TU, 4), depth) : _UndefField()
+        k4 === _NO_IMM_KEY && return _NO_IMM_KEY
         return (TU, k1, k2, k3, k4)
     else
         ks = Vector{Any}(undef, nf)
         for i in 1:nf
-            ks[i] = isdefined(u, i) ?
+            ki = isdefined(u, i) ?
                 _field_val_key!(slot, getfield(u, i), fieldtype(TU, i), depth) : _UndefField()
+            ki === _NO_IMM_KEY && return _NO_IMM_KEY
+            ks[i] = ki
         end
         return (TU, ks)
     end
@@ -383,9 +399,10 @@ end
     isbitstype(TU) && return nothing
     if isconcretetype(TU) && isstructtype(TU) && !ismutabletype(TU) &&
             fieldcount(TU) > 0 && !(u isa Base.ImmutableDict)
-        key = (T, _struct_field_key!(slot, u, 0))
+        fk = _struct_field_key!(slot, u, 0)
+        fk === _NO_IMM_KEY && return nothing
         slot[] = u
-        return key
+        return (T, fk)
     end
     p = _obj_ptr!(slot, u)
     slot[] = u
@@ -431,6 +448,12 @@ function _dual_zero_runtime(x, seen, imm_seen, slot)
     elseif x isa AbstractDict
         for v in values(x)
             acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot))
+            acc isa _UnorderableDual && return acc
+        end
+    elseif x isa Core.SimpleVector
+        for i in 1:length(x)
+            isassigned(x, i) || continue
+            acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen, imm_seen, slot))
             acc isa _UnorderableDual && return acc
         end
     else
@@ -540,6 +563,18 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
     end
     return T
 end
+
+function _same_elements(a::Tuple, b::Tuple)
+    length(a) == length(b) || return false
+    for i in 1:length(a)
+        a[i] === b[i] || return false
+    end
+    return true
+end
+function _same_elements(a::NamedTuple{K}, b::NamedTuple{K}) where {K}
+    return _same_elements(Tuple(a), Tuple(b))
+end
+_same_elements(::NamedTuple, ::NamedTuple) = false
 
 function _same_elements(a, b)
     for i in eachindex(a, b)
@@ -1115,7 +1150,7 @@ function _finish_mutable_sciml!(x, out, st::_MapState)
         shell = st.memo[x]
         if typeof(shell) === typeof(out) && ismutable(shell) && shell !== out
             for i in 1:fieldcount(typeof(out))
-                isdefined(out, i) || continue
+                (isdefined(out, i) && !isconst(typeof(shell), i)) || continue
                 v = getfield(out, i)
                 if !isdefined(shell, i) || getfield(shell, i) !== v
                     setfield!(shell, i, v)
@@ -1800,6 +1835,8 @@ for algType in GENERAL_SOLVER_TYPES
     end
 end
 
+_permuted_dims_perm(::PermutedDimsArray{T, N, perm}) where {T, N, perm} = perm
+
 function _lift_to_dual_p(template::T, p) where {T}
     p isa T && return p
     if template isa Dual && p isa Real
@@ -1807,16 +1844,46 @@ function _lift_to_dual_p(template::T, p) where {T}
     elseif template isa Base.ImmutableDict && p isa Base.ImmutableDict
         K = keytype(template)
         V = valtype(template)
+        fallback = isempty(template) ? nothing : first(values(template))
         entries = [
-            (k, haskey(template, k) ? _lift_to_dual_p(template[k], v) : convert(V, v))
+            (
+                k,
+                haskey(template, k) ? _lift_to_dual_p(template[k], v) :
+                    (fallback === nothing ? convert(V, v) : _lift_to_dual_p(fallback, v)),
+            )
                 for (k, v) in p
         ]
         return _build_immutable_dict(K, V, entries)
+    elseif template isa AbstractDict && p isa AbstractDict
+        K = keytype(template)
+        V = valtype(template)
+        fallback = isempty(template) ? nothing : first(values(template))
+        out = empty(template, K, V)
+        for (k, v) in p
+            out[k] = haskey(template, k) ? _lift_to_dual_p(template[k], v) :
+                (fallback === nothing ? convert(V, v) : _lift_to_dual_p(fallback, v))
+        end
+        return out
     elseif template isa NamedTuple && p isa NamedTuple && keys(template) === keys(p)
         return NamedTuple{keys(template)}(map(_lift_to_dual_p, values(template), values(p)))
     elseif template isa Tuple && p isa Tuple && length(template) == length(p)
         return map(_lift_to_dual_p, template, p)
+    elseif template isa SubArray && p isa SubArray
+        return view(_lift_to_dual_p(parent(template), parent(p)), p.indices...)
+    elseif template isa PermutedDimsArray && p isa PermutedDimsArray
+        return PermutedDimsArray(
+            _lift_to_dual_p(parent(template), parent(p)), _permuted_dims_perm(p)
+        )
     elseif template isa AbstractArray
+        if eltype(T) <: Number
+            return convert(T, p)
+        elseif p isa AbstractArray && !isempty(template)
+            if size(template) == size(p)
+                return map(_lift_to_dual_p, template, p)
+            end
+            exemplar = first(template)
+            return map(v -> _lift_to_dual_p(exemplar, v), p)
+        end
         return convert(T, p)
     elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
         return _lift_portions(template, p, FD_PORTIONS)
@@ -1851,6 +1918,32 @@ function _lift_portion(template, p, portion::S) where {S}
         )
     ) && return p
     return repack(lifted)
+end
+
+function _coerce_prob_u0(target::T, u0) where {T}
+    u0 isa T && return u0
+    d_target = _dual_zero(target)
+    if d_target isa Dual
+        u0_clean = u0
+        while true
+            d_cur = _dual_zero(u0_clean)
+            d_cur isa Dual || break
+            _same_tag(d_target, d_cur) && break
+            D_prom = _safe_promote_dual(typeof(d_cur), typeof(d_target))
+            D_prom !== _UnorderableDual && _same_tag(zero(D_prom), d_target) && break
+            u0_next = _strip_duals(u0_clean)
+            u0_next === u0_clean && break
+            u0_clean = u0_next
+        end
+        return convert(T, u0_clean)
+    end
+    u0_clean = u0
+    while _has_duals(u0_clean)
+        u0_next = _strip_duals(u0_clean)
+        u0_next === u0_clean && break
+        u0_clean = u0_next
+    end
+    return convert(T, u0_clean)
 end
 
 function InternalAPI.reinit!(
@@ -1903,17 +1996,7 @@ function InternalAPI.reinit!(
     if !(cache.prob isa IntervalNonlinearProblem)
         prob_p = typeof(cache.prob.p) === typeof(dual_p) ? dual_p :
             (typeof(cache.prob.p) === typeof(values_p) ? values_p : cache.prob.p)
-        prob_u0 = if u0 === nothing
-            cache.prob.u0
-        elseif _has_duals(cache.prob.u0) ||
-                (cache.prob.u0 isa AbstractArray && eltype(cache.prob.u0) <: Dual) ||
-                cache.prob.u0 isa Dual
-            convert(typeof(cache.prob.u0), u0)
-        elseif _has_tag_in_container(cache.dual, u0)
-            convert(typeof(cache.prob.u0), _strip_duals(u0))
-        else
-            convert(typeof(cache.prob.u0), u0)
-        end
+        prob_u0 = u0 === nothing ? cache.prob.u0 : _coerce_prob_u0(cache.prob.u0, u0)
         cache.prob = _replace_u0_p(cache.prob, prob_u0, prob_p)
     end
     return cache
