@@ -518,6 +518,12 @@ function _is_sparse_csc(x)
         nameof(T) === :SparseMatrixCSC
 end
 
+function _is_sparse_vec(x)
+    T = typeof(x)
+    return hasfield(T, :nzval) && hasfield(T, :nzind) &&
+        nameof(T) === :SparseVector
+end
+
 function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
     D = _static_dual_type(x)
     D === Nothing && return false
@@ -949,7 +955,8 @@ function _map_readonly_array(g::G, arr, st::_MapState) where {G}
         return ro_changed ? out_arr : arr, ro_changed
     end
     out_m = map(v -> _map_duals(g, v, st), arr)
-    ro_changed = st.changes != c0 ||
+    narrowed = !(Real <: eltype(arr)) && _strip_type(g, eltype(arr)) !== eltype(arr)
+    ro_changed = narrowed || st.changes != c0 ||
         !(_static_dual_type(arr) === Any && _same_elements(out_m, arr))
     ro_changed && st.changes == c0 && (st.changes += 1)
     return ro_changed ? out_m : arr, ro_changed
@@ -983,6 +990,62 @@ function _map_sparse_csc(g::G, x, state) where {G}
     )
 end
 
+function _map_sym_herm(
+        g::G, x::Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}, state,
+    ) where {G}
+    st = state === nothing ? _MapState() : state
+    d_new = _map_duals(g, parent(x), st)
+    return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new, Symbol(x.uplo))
+end
+
+function _map_adj_trans(
+        g::G, x::Union{LinearAlgebra.Adjoint, LinearAlgebra.Transpose}, state,
+    ) where {G}
+    st = state === nothing ? _MapState() : state
+    d_new = _map_duals(g, parent(x), st)
+    d_new === parent(x) && return x
+    return x isa LinearAlgebra.Adjoint ? LinearAlgebra.Adjoint(d_new) :
+        LinearAlgebra.Transpose(d_new)
+end
+
+function _map_upper_hessenberg(g::G, x::LinearAlgebra.UpperHessenberg, state) where {G}
+    st = state === nothing ? _MapState() : state
+    d_new = _map_duals(g, parent(x), st)
+    return d_new === parent(x) ? x : LinearAlgebra.UpperHessenberg(d_new)
+end
+
+function _map_bidiagonal(g::G, x::LinearAlgebra.Bidiagonal, state) where {G}
+    st = state === nothing ? _MapState() : state
+    dv_new = _map_duals(g, x.dv, st)
+    ev_new = _map_duals(g, x.ev, st)
+    dv_new === x.dv && ev_new === x.ev && return x
+    return LinearAlgebra.Bidiagonal(dv_new, ev_new, Symbol(x.uplo))
+end
+
+function _map_tridiagonal(g::G, x::LinearAlgebra.Tridiagonal, state) where {G}
+    st = state === nothing ? _MapState() : state
+    dl_new = _map_duals(g, x.dl, st)
+    d_new = _map_duals(g, x.d, st)
+    du_new = _map_duals(g, x.du, st)
+    dl_new === x.dl && d_new === x.d && du_new === x.du && return x
+    return LinearAlgebra.Tridiagonal(dl_new, d_new, du_new)
+end
+
+function _map_symtridiagonal(g::G, x::LinearAlgebra.SymTridiagonal, state) where {G}
+    st = state === nothing ? _MapState() : state
+    dv_new = _map_duals(g, x.dv, st)
+    ev_new = _map_duals(g, x.ev, st)
+    dv_new === x.dv && ev_new === x.ev && return x
+    return LinearAlgebra.SymTridiagonal(dv_new, ev_new)
+end
+
+function _map_sparse_vec(g::G, x, state) where {G}
+    st = state === nothing ? _MapState() : state
+    nz_new = _map_duals(g, getfield(x, :nzval), st)
+    nz_new === getfield(x, :nzval) && return x
+    return typeof(x).name.wrapper(length(x), getfield(x, :nzind), nz_new)
+end
+
 function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     x isa LinearAlgebra.Diagonal && return _map_diagonal(g, x, state)
@@ -992,7 +1055,19 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
         }
         return _map_triangular(g, x, state)
     end
+    if x isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
+        return _map_sym_herm(g, x, state)
+    end
+    if x isa Union{LinearAlgebra.Adjoint, LinearAlgebra.Transpose}
+        return _map_adj_trans(g, x, state)
+    end
+    x isa LinearAlgebra.UpperHessenberg && return _map_upper_hessenberg(g, x, state)
+    x isa LinearAlgebra.Bidiagonal && return _map_bidiagonal(g, x, state)
+    x isa LinearAlgebra.Tridiagonal && return _map_tridiagonal(g, x, state)
+    x isa LinearAlgebra.SymTridiagonal && return _map_symtridiagonal(g, x, state)
     _is_sparse_csc(x) && return _map_sparse_csc(g, x, state)
+    _is_sparse_vec(x) && return _map_sparse_vec(g, x, state)
+    !_is_dense_indexable(x) && Real <: eltype(x) && !_has_duals(x) && return x
     if state !== nothing && ismutable(x)
         if haskey(state.memo, x)
             cached = state.memo[x]
@@ -1125,7 +1200,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
         end
     end
     if !changed
-        if isempty(x) && !(Real <: eltype(x)) && _static_dual_type(x) !== Nothing
+        if !(Real <: eltype(x)) && _strip_type(g, eltype(x)) !== eltype(x)
             st.changes += 1
         else
             if is_mut
@@ -1295,9 +1370,16 @@ function _map_immutable_dict(g::G, d::Base.ImmutableDict, st::_MapState) where {
         push!(entries, (k, nv))
         id_changed |= entry_changed
     end
-    id_changed || return d, false
-    st.changes == c0 && (st.changes += 1)
     V_out = _strip_type(g, V_in)
+    if !id_changed
+        if !(Real <: V_in) && V_out !== V_in
+            st.changes += 1
+        else
+            return d, false
+        end
+    else
+        st.changes == c0 && (st.changes += 1)
+    end
     if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
         V_out = mapreduce(e -> typeof(e[2]), promote_type, entries)
     end
@@ -1353,7 +1435,7 @@ function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     end
     V_in = valtype(x)
     if !changed
-        if isempty(x) && !(Real <: V_in) && _static_dual_type(x) !== Nothing
+        if !(Real <: V_in) && _strip_type(g, V_in) !== V_in
             st.changes += 1
         else
             st.memo[x] = x
@@ -2917,6 +2999,57 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         return _lift_permuted_dims(template, p, st)
     elseif template isa Base.ReshapedArray && p isa AbstractArray
         return _lift_reshaped_array(template, p, st)
+    elseif template isa LinearAlgebra.Diagonal && p isa LinearAlgebra.Diagonal
+        return LinearAlgebra.Diagonal(_lift_to_dual_p(parent(template), parent(p), st))
+    elseif template isa Union{
+            LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
+            LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
+        } && p isa AbstractArray
+        p_parent = p isa typeof(template).name.wrapper ? parent(p) : p
+        return typeof(template).name.wrapper(
+            _lift_to_dual_p(parent(template), p_parent, st)
+        )
+    elseif template isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian} &&
+            p isa AbstractArray
+        p_parent = p isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian} ?
+            parent(p) : p
+        return typeof(template).name.wrapper(
+            _lift_to_dual_p(parent(template), p_parent, st), Symbol(template.uplo)
+        )
+    elseif template isa LinearAlgebra.Adjoint && p isa AbstractArray
+        p_parent = p isa LinearAlgebra.Adjoint ? parent(p) : adjoint(p)
+        return LinearAlgebra.Adjoint(_lift_to_dual_p(parent(template), p_parent, st))
+    elseif template isa LinearAlgebra.Transpose && p isa AbstractArray
+        p_parent = p isa LinearAlgebra.Transpose ? parent(p) : transpose(p)
+        return LinearAlgebra.Transpose(_lift_to_dual_p(parent(template), p_parent, st))
+    elseif template isa LinearAlgebra.UpperHessenberg && p isa AbstractArray
+        p_parent = p isa LinearAlgebra.UpperHessenberg ? parent(p) : p
+        return LinearAlgebra.UpperHessenberg(_lift_to_dual_p(parent(template), p_parent, st))
+    elseif template isa LinearAlgebra.Bidiagonal && p isa LinearAlgebra.Bidiagonal
+        return LinearAlgebra.Bidiagonal(
+            _lift_to_dual_p(template.dv, p.dv, st),
+            _lift_to_dual_p(template.ev, p.ev, st),
+            Symbol(template.uplo),
+        )
+    elseif template isa LinearAlgebra.Tridiagonal && p isa LinearAlgebra.Tridiagonal
+        return LinearAlgebra.Tridiagonal(
+            _lift_to_dual_p(template.dl, p.dl, st),
+            _lift_to_dual_p(template.d, p.d, st),
+            _lift_to_dual_p(template.du, p.du, st),
+        )
+    elseif template isa LinearAlgebra.SymTridiagonal && p isa LinearAlgebra.SymTridiagonal
+        return LinearAlgebra.SymTridiagonal(
+            _lift_to_dual_p(template.dv, p.dv, st),
+            _lift_to_dual_p(template.ev, p.ev, st),
+        )
+    elseif _is_sparse_csc(template) && _is_sparse_csc(p)
+        nz_new = _lift_to_dual_p(getfield(template, :nzval), getfield(p, :nzval), st)
+        return typeof(template).name.wrapper(
+            size(p, 1), size(p, 2), getfield(p, :colptr), getfield(p, :rowval), nz_new
+        )
+    elseif _is_sparse_vec(template) && _is_sparse_vec(p)
+        nz_new = _lift_to_dual_p(getfield(template, :nzval), getfield(p, :nzval), st)
+        return typeof(template).name.wrapper(length(p), getfield(p, :nzind), nz_new)
     elseif template isa AbstractArray
         if eltype(T) <: Number
             return convert(T, p)
@@ -3061,12 +3194,18 @@ function InternalAPI.reinit!(
     # A Dual-free `p` lifts to the Dual container type with zero partials before stripping
     # so nested AD caches preserve the inner-Dual type of `cache.values_p`.
     dual_p = _lift_to_dual_p(cache.p, p)
-    values_p = if dual_p === p
+    values_p = if dual_p === p && has_p_tag
         raw_values_p
-    elseif _has_tag_in_container(cache.dual, dual_p)
-        _strip_duals(dual_p)
     else
-        dual_p
+        d_p = _dual_zero(dual_p)
+        d_strip = (d_p isa Dual && _same_tag(d_p, cache.dual)) ? d_p :
+            _combine_dual(cache.dual, d_p)
+        d_strip isa _UnorderableDual && throw(
+            ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
+        )
+        d_strip isa Dual ?
+            (GC.@preserve dual_p _map_duals(StripDual{typeof(d_strip)}(), dual_p)) :
+            dual_p
     end
     u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
     _dual_zero(u0_state) isa _UnorderableDual && throw(
@@ -3180,6 +3319,25 @@ end
     return _dual_zero_bounds(prob)
 end
 
+function _function_has_duals(f)
+    raw_f = is_fw_wrapped(f.f) ? NonlinearSolveBase.get_raw_f(f.f) : f.f
+    _has_duals(raw_f) && return true
+    T = typeof(f)
+    if hasfield(T, :jac) && (jac = getfield(f, :jac)) !== nothing && _has_duals(jac)
+        return true
+    end
+    if hasfield(T, :jvp) && (jvp = getfield(f, :jvp)) !== nothing && _has_duals(jvp)
+        return true
+    end
+    if hasfield(T, :vjp) && (vjp = getfield(f, :vjp)) !== nothing && _has_duals(vjp)
+        return true
+    end
+    if hasfield(T, :hess) && (hess = getfield(f, :hess)) !== nothing && _has_duals(hess)
+        return true
+    end
+    return false
+end
+
 function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
     u0 !== nothing && d isa Dual || return nothing
     if u0 === prob.u0
@@ -3190,7 +3348,7 @@ function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
         ForwardDiff.can_dual(eltype(prob.u0)) || return nothing
         (_dual_zero(prob.p) isa Dual || _dual_zero_bounds(prob) isa Dual) || return nothing
     end
-    _has_duals(_unwrap_f(prob).f.f) && return nothing
+    _function_has_duals(prob.f) && return nothing
     precond = get(
         kwargs, :precondition,
         has_kwargs(prob) ? get(prob.kwargs, :precondition, nothing) : nothing
@@ -3210,7 +3368,7 @@ function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
         success || return prob, nothing
     end
     ad_prob = NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
-    if _has_duals(_unwrap_f(ad_prob).f.f)
+    if _function_has_duals(ad_prob.f)
         return did_init ? _FallbackInitialized(prob) : nothing
     end
     newprob = _primal_problem(prob, d)
@@ -3573,6 +3731,9 @@ function InternalAPI.forwarddiff_solve(
     d_p = _dual_zero(prob.p)
     d_t = _combine_dual(_dual_zero(t1), _dual_zero(t2))
     d_f = _dual_zero(_unwrap_f(prob).f.f)
+    if SciMLBase.has_jac(prob.f)
+        d_f = _combine_dual(d_f, _dual_zero(prob.f.jac))
+    end
     input_d = _combine_dual(d_p, d_t)
     d = _combine_dual(input_d, d_f)
     if d isa _UnorderableDual && (d_t isa Dual || d_t isa _UnorderableDual) &&

@@ -4541,3 +4541,234 @@ end
     @test ForwardDiff.value(sol_deep.u[1]) == 2.0
     @test ForwardDiff.partials(sol_deep.u[1], 1) == 1.0
 end
+
+@testset "Callbacks jac and vjp capturing Duals" begin
+    r_vjp = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction{false}(
+            (u, p) -> [u[1] - p.b, u[1] - 1.0];
+            vjp = (v, u, p) -> [v[1] + v[2] + 0 * a],
+        )
+        prob = NonlinearLeastSquaresProblem(fn, [1.5 + zero(a)], (; b = a))
+        return only(solve(prob, GaussNewton()).u)
+    end
+    @test r_vjp isa Float64
+
+    r_iip = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction{true}(
+            (du, u, p) -> (du[1] = u[1]^2 - p.b * u[1] - 1.0; nothing);
+            jac = (J, u, p) -> (J[1, 1] = 2 * u[1] - a; nothing),
+        )
+        prob = NonlinearProblem(fn, [2.0 + zero(a)], (; b = a))
+        return only(solve(prob, NewtonRaphson()).u)
+    end
+    @test r_iip ≈ 0.5 + 0.5 / sqrt(2.0) atol = 1.0e-10
+
+    r_oop = ForwardDiff.derivative(2.0) do a
+        fn = NonlinearFunction{false}(
+            (u, p) -> [u[1]^2 - p.b * u[1] - 1.0];
+            jac = (u, p) -> reshape([2 * u[1] - a], 1, 1),
+        )
+        prob = NonlinearProblem(fn, [2.0 + zero(a)], (; b = a))
+        return only(solve(prob, NewtonRaphson()).u)
+    end
+    @test r_oop ≈ 0.5 + 0.5 / sqrt(2.0) atol = 1.0e-10
+end
+
+@testset "reinit! on Union{T, Dual} containers in both directions" begin
+    using SparseArrays: SparseMatrixCSC
+
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:reinit_union_r23, Float64}, Float64, 1}
+    d(x) = D(x, ForwardDiff.Partials((1.0,)))
+
+    prob1 = NonlinearProblem(
+        (u, p) -> [u[1]^2 - p.a[1] * p.a[2]], [1.0], (; a = Union{Float64, D}[d(2.0), 1.0]),
+    )
+    c1 = init(prob1, NewtonRaphson())
+    solve!(c1)
+    reinit!(c1; p = (; a = [4.0, 1.0]))
+    sol1a = solve!(c1)
+    @test ForwardDiff.value(sol1a.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol1a.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    reinit!(c1; p = (; a = Union{Float64, D}[4.0, 1.0]))
+    sol1b = solve!(c1)
+    @test ForwardDiff.value(sol1b.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol1b.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    prob2 = NonlinearProblem(
+        (u, p) -> [u[1]^2 - p[:a] * p[:b]], [1.0],
+        Dict{Symbol, Union{Float64, D}}(:a => d(2.0), :b => 1.0),
+    )
+    c2 = init(prob2, NewtonRaphson())
+    solve!(c2)
+    reinit!(c2; p = Dict{Symbol, Union{Float64, D}}(:a => 4.0, :b => 1.0))
+    sol2 = solve!(c2)
+    @test ForwardDiff.value(sol2.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol2.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    p_id = Base.ImmutableDict(
+        Base.ImmutableDict{Symbol, Union{Float64, D}}(:a, d(2.0)), :b => 1.0,
+    )
+    p_id2 = Base.ImmutableDict(
+        Base.ImmutableDict{Symbol, Union{Float64, D}}(:a, 4.0), :b => 1.0,
+    )
+    c_id = init(NonlinearProblem((u, p) -> [u[1]^2 - p[:a] * p[:b]], [1.0], p_id), NewtonRaphson())
+    solve!(c_id)
+    reinit!(c_id; p = p_id2)
+    sol_id = solve!(c_id)
+    @test ForwardDiff.value(sol_id.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_id.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    prob3 = NonlinearProblem(
+        (u, p) -> [u[1]^2 - p.a - p.b[1]], [2.0],
+        (; a = d(2.0), b = Union{Float64, D}[1.0, 2.0]),
+    )
+    c3 = init(prob3, NewtonRaphson())
+    solve!(c3)
+    reinit!(c3; p = (; a = 2.0, b = Union{Float64, D}[d(3.0), 2.0]))
+    sol3 = solve!(c3)
+    @test ForwardDiff.value(sol3.u[1]) ≈ sqrt(5.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol3.u[1], 1) ≈ 1 / (2 * sqrt(5.0)) atol = 1.0e-10
+
+    U_c = Union{ComplexF64, Complex{D}}
+    prob_c = NonlinearProblem(
+        (u, p) -> [u[1]^2 - real(p.a[1])], [1.0], (; a = U_c[complex(d(2.0), 0.0)]),
+    )
+    c_c = init(prob_c, NewtonRaphson())
+    solve!(c_c)
+    reinit!(c_c; p = (; a = U_c[complex(4.0, 0.0)]))
+    sol_c = solve!(c_c)
+    @test ForwardDiff.value(sol_c.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_c.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    U = Union{Float64, D}
+    c_diag = init(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.A[1, 1]], [1.0], (; A = Diagonal(U[d(2.0), 1.0]))),
+        NewtonRaphson(),
+    )
+    solve!(c_diag)
+    reinit!(c_diag; p = (; A = Diagonal([4.0, 1.0])))
+    sol_diag = solve!(c_diag)
+    @test ForwardDiff.value(sol_diag.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_diag.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    c_sp = init(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.A[1, 1]], [1.0],
+            (; A = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], U[d(2.0), 1.0])),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_sp)
+    reinit!(c_sp; p = (; A = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], [4.0, 1.0])))
+    sol_sp = solve!(c_sp)
+    @test ForwardDiff.value(sol_sp.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_sp.u[1], 1) ≈ 0.0 atol = 1.0e-10
+end
+
+@testset "Structured and sparse array wrappers in _map_duals and reinit!" begin
+    using SparseArrays: SparseVector
+
+    for A in (
+            Symmetric(Matrix{Real}([1.0 2.0; 2.0 3.0])),
+            Hermitian(Matrix{Real}([1.0 2.0; 2.0 3.0])),
+            SymTridiagonal(Real[1.0, 2.0], Real[3.0]),
+        )
+        r = ForwardDiff.derivative(2.0) do b
+            prob = NonlinearProblem(
+                (u, p) -> [u[1]^2 - p.b - 0 * p.A[1, 1]], [1.0 + zero(b)], (; A, b),
+            )
+            return only(solve(prob, NewtonRaphson()).u)
+        end
+        @test r ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+    end
+
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:struct_arr_r23, Float64}, Float64, 1}
+    d(x) = D(x, ForwardDiff.Partials((1.0,)))
+    U = Union{Float64, D}
+
+    sol_sv = solve(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.v[1]], [1.0],
+            (; v = SparseVector{U, Int}(3, [1], U[d(2.0)])),
+        ),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_sv.u[1]) ≈ sqrt(2.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_sv.u[1], 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+
+    sol_bi = solve(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.A[1, 1]], [1.0],
+            (; A = Bidiagonal(U[d(2.0), 1.0], U[1.0], :U)),
+        ),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_bi.u[1]) ≈ sqrt(2.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_bi.u[1], 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+
+    for A in (
+            Symmetric(Matrix{U}([d(2.0) 1.0; 1.0 1.0])),
+            Hermitian(Matrix{U}([d(2.0) 1.0; 1.0 1.0])),
+            Tridiagonal(Any[0.0], Any[d(2.0), 1.0], Any[0.0]),
+        )
+        sol_a = solve(
+            NonlinearProblem((u, p) -> [u[1]^2 - p.A[1, 1]], [1.0], (; A)),
+            NewtonRaphson(),
+        )
+        @test ForwardDiff.value(sol_a.u[1]) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.partials(sol_a.u[1], 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+    end
+
+    c_adj = init(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.A[1, 1]], [1.0],
+            (; A = adjoint(Matrix{Real}([d(2.0) 1.0; 0.0 1.0]))),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_adj)
+    reinit!(c_adj; p = (; A = adjoint([4.0 1.0; 0.0 1.0])))
+    sol_adj = solve!(c_adj)
+    @test ForwardDiff.value(sol_adj.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_adj.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    c_tr = init(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.A[1, 1]], [1.0],
+            (; A = transpose(Matrix{Real}([d(2.0) 1.0; 0.0 1.0]))),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_tr)
+    reinit!(c_tr; p = (; A = transpose([4.0 1.0; 0.0 1.0])))
+    sol_tr = solve!(c_tr)
+    @test ForwardDiff.value(sol_tr.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_tr.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    c_uh = init(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.A[1, 1]], [1.0],
+            (; A = UpperHessenberg(Matrix{U}([d(2.0) 1.0; 0.0 1.0]))),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_uh)
+    reinit!(c_uh; p = (; A = UpperHessenberg([4.0 1.0; 0.0 1.0])))
+    sol_uh = solve!(c_uh)
+    @test ForwardDiff.value(sol_uh.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_uh.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    c_tri = init(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.A[1, 1]], [1.0],
+            (; A = Tridiagonal(Any[0.0], Any[d(2.0), 1.0], Any[0.0])),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_tri)
+    reinit!(c_tri; p = (; A = Tridiagonal([0.0], [4.0, 1.0], [0.0])))
+    sol_tri = solve!(c_tri)
+    @test ForwardDiff.value(sol_tri.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_tri.u[1], 1) ≈ 0.0 atol = 1.0e-10
+end

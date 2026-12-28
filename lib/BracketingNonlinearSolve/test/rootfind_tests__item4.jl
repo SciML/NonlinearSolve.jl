@@ -570,9 +570,10 @@ end
     expected2 = ForwardDiff.derivative(
         a -> ForwardDiff.derivative(b -> u_exact2(a, b), 3.0), 2.0
     )
+    struct _Tspan3Tag end
     got2 = ForwardDiff.derivative(2.0) do a
         ForwardDiff.derivative(3.0) do b
-            Ts = typeof(ForwardDiff.Tag(:tspan3, Float64))
+            Ts = typeof(ForwardDiff.Tag(_Tspan3Tag(), Float64))
             tspan = (ForwardDiff.Dual{Ts}(0.0, 1.0), ForwardDiff.Dual{Ts}(10.0, 1.0))
             sol = solve(
                 IntervalNonlinearProblem{false}((u, _) -> u^2 + b * u - a, tspan),
@@ -771,4 +772,17 @@ end
     @test r isa Dual{:outer, Float64, 1}
     @test ForwardDiff.value(r) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
     @test partials(r, 1) ≈ -1 / (4 * 2.0^(3 / 2)) atol = 1.0e-10
+end
+
+@testset "NewtonBracket jac capturing Dual with structured p and Dual tspan" begin
+    r_iv = ForwardDiff.derivative(2.0) do a
+        fn = IntervalNonlinearFunction{false}(
+            (t, p) -> t^2 - p.b * t - 1.0;
+            jac = (t, p) -> 2 * t - a,
+        )
+        prob = IntervalNonlinearProblem(fn, (0.0 + zero(a), 5.0 + zero(a)), (; b = a))
+        return solve(prob, NewtonBracket(ModAB())).u
+    end
+    @test r_iv isa Float64
+    @test r_iv ≈ 0.5 + 0.5 / sqrt(2.0) atol = 1.0e-10
 end
