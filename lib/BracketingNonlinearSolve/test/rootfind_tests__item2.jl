@@ -49,3 +49,34 @@ end
     @test sol_loose.left ≤ sqrt(2) ≤ sol_loose.right
     @test nfe_loose[] < nfe_tight[]
 end
+
+function itp_solve_allocs(prob, alg; kwargs...)
+    solve(prob, alg; kwargs...)
+    return @allocated solve(prob, alg; kwargs...)
+end
+
+@testset "ITP Float32 working precision" begin
+    prob32 = IntervalNonlinearProblem(quadratic_f, (0.0f0, 2.0f0), 2.0f0)
+    sol = solve(prob32, ITP())
+    @test sol.retcode == ReturnCode.Success
+    @test sol.u isa Float32
+    @test sol.resid isa Float32
+    @test abs(sol.u - sqrt(prob32.p)) < 3.0f-6
+    @test itp_solve_allocs(prob32, ITP()) == 0
+
+    abstol = sqrt(eps(Float32))
+    sol = solve(prob32, ITP(); abstol)
+    @test sol.retcode == ReturnCode.Success
+    @test sol.u isa Float32
+    @test sol.resid isa Float32
+    @test abs(sol.u - sqrt(prob32.p)) < abstol
+    @test itp_solve_allocs(prob32, ITP(); abstol) == 0
+
+    @test solve(prob32, ITP(; scaled_k1 = 0.2); abstol).u isa Float64
+    @test solve(prob32, ITP(; k2 = 1.8); abstol).u isa Float64
+    @test_throws ErrorException ITP(; scaled_k1 = -0.2f0)
+
+    endpoint = solve(IntervalNonlinearProblem(quadratic_f, (0.0f0, 2.0f0), 0.0f0), ITP())
+    @test endpoint.retcode == ReturnCode.ExactSolutionLeft
+    @test endpoint.u === endpoint.resid === 0.0f0
+end
