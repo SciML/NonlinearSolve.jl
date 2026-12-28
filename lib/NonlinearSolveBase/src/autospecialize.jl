@@ -463,6 +463,6 @@ function maybe_opaque_wrap(prob::AbstractNonlinearProblem)
     opaque_f = RespecializeParams.OpaqueVoid(P, orig)
     fw = wrapfun_iip(opaque_f, (u0, u0, opaque_p))
     newprob = @set prob.f.f = AutoDePSpecializeCallable{typeof(fw)}(fw, orig, P)
-    @set! newprob.p = opaque_p
+    @reset newprob.p = opaque_p
     return newprob
 end

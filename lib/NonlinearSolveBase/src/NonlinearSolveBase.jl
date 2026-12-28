@@ -64,7 +64,7 @@ using PreallocationTools: FixedSizeDiffCache, get_tmp
 
 using SymbolicIndexingInterface: SymbolicIndexingInterface
 import SciMLStructures
-using Setfield: @set!, @set
+using Accessors: @reset, @set
 
 using LinearAlgebra: LinearAlgebra, BLAS, Diagonal, Symmetric, norm, ldiv!, diag,
     diagind, mul!

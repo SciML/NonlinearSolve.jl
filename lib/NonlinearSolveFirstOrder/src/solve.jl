@@ -179,9 +179,9 @@ function SciMLBase.__init(
         alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = kwargs[:alias_u0])
     end
     alias_u0 = alias.alias_u0
-    @set! alg.autodiff = NonlinearSolveBase.select_jacobian_autodiff(prob, alg.autodiff)
+    @reset alg.autodiff = NonlinearSolveBase.select_jacobian_autodiff(prob, alg.autodiff)
     provided_jvp_autodiff = alg.jvp_autodiff !== nothing
-    @set! alg.jvp_autodiff = if !provided_jvp_autodiff && alg.autodiff !== nothing &&
+    @reset alg.jvp_autodiff = if !provided_jvp_autodiff && alg.autodiff !== nothing &&
             (
             ADTypes.mode(alg.autodiff) isa ADTypes.ForwardMode ||
                 ADTypes.mode(alg.autodiff) isa
@@ -192,7 +192,7 @@ function SciMLBase.__init(
         NonlinearSolveBase.select_forward_mode_autodiff(prob, alg.jvp_autodiff)
     end
     provided_vjp_autodiff = alg.vjp_autodiff !== nothing
-    @set! alg.vjp_autodiff = if !provided_vjp_autodiff && alg.autodiff !== nothing &&
+    @reset alg.vjp_autodiff = if !provided_vjp_autodiff && alg.autodiff !== nothing &&
             (
             (SciMLBase.allowsbounds(alg) && _box_dense_ad(alg.autodiff) isa ADTypes.AutoFiniteDiff) ||
                 ADTypes.mode(alg.autodiff) isa ADTypes.ReverseMode ||

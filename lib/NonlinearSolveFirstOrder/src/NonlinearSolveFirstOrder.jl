@@ -23,7 +23,7 @@ using ConcreteStructs: @concrete
 using PrecompileTools: @compile_workload, @setup_workload
 using ReactantCore: ReactantCore
 using Reexport: @reexport
-using Setfield: @set!
+using Accessors: @reset
 
 using ADTypes: ADTypes
 using ArrayInterface: ArrayInterface

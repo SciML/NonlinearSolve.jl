@@ -6,7 +6,7 @@ using PETSc: PETSc
 using NonlinearSolveBase: NonlinearSolveBase, is_fw_wrapped, get_raw_f
 using NonlinearSolve: NonlinearSolve, PETScSNES
 using SciMLBase: SciMLBase, NonlinearProblem, ReturnCode
-using Setfield: @set
+using Accessors: @set
 
 using SparseArrays: AbstractSparseMatrix, SparseMatrixCSC, sparse, rowvals, nonzeros, nzrange
 
