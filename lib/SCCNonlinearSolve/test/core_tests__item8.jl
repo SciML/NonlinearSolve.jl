@@ -242,6 +242,26 @@ end
         step!(cache) # calls the first FunctionWrapper with an empty, but SV-typed, view
         @test solve!(cache).u == sol_direct.u # the remaining step! calls the second with a 1-element SV view
     end
+
+    @testset "tuple of callbacks, vector-form blocks" begin
+        makeprob() = SciMLBase.SCCNonlinearProblem(
+            [
+                NonlinearProblem((u, p) -> u .- p, [0.0], [2.0]),
+                NonlinearProblem((u, p) -> u .- p, [0.0], [0.0]),
+            ],
+            (Returns(nothing), (p, sols) -> (p[1] = 3sols[1].u[1]; nothing))
+        )
+
+        stepped = init(makeprob(), alg)
+        step!(stepped)
+
+        for sol in (
+                solve(makeprob(), alg), solve!(init(makeprob(), alg)), solve!(stepped),
+            )
+            @test sol.u == [2.0, 6.0]
+            @test SciMLBase.successful_retcode(sol)
+        end
+    end
 end
 
 # `store_original = Val(true)` records the per-block solutions on the final solution's

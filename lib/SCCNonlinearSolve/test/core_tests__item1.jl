@@ -1,6 +1,10 @@
 using SCCNonlinearSolve
 include("setup_corerootfindtesting.jl")
 
+if VERSION >= v"1.11"
+    @test Base.ispublic(SCCNonlinearSolve, :SCCAlg)
+end
+
 using NonlinearSolveFirstOrder
 function f(du, u, p)
     du[1] = cos(u[2]) - u[1]

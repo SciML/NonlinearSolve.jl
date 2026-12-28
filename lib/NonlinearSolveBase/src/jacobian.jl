@@ -65,11 +65,14 @@ function construct_jacobian_cache(
                 (_uses_enzyme_ad(autodiff) || _uses_ad_sparsity_detector(autodiff))
             f = @set f.f = get_raw_f(f.f)
         end
-        di_extras = if SciMLBase.isinplace(f)
-            fu_cache = Utils.safe_similar(fu)
-            DI.prepare_jacobian(f, fu_cache, autodiff, u, Constant(p), strict = Val(false))
+        fu_cache = SciMLBase.isinplace(f) ? Utils.safe_similar(fu) : fu
+        args = jacobian_residual_args(f, fu_cache)
+        di_extras = if needs_batched_forwarddiff(autodiff, u)
+            prepare_batched_jacobian(
+                jacobian_batch_width(autodiff, length(u)), f, fu_cache, autodiff, u
+            )
         else
-            DI.prepare_jacobian(f, autodiff, u, Constant(p), strict = Val(false))
+            DI.prepare_jacobian(args..., autodiff, u, Constant(p); strict = Val(false))
         end
     else
         di_extras = nothing
@@ -110,12 +113,11 @@ function construct_jacobian_cache(
                 Utils.safe_similar(
                     fu, promote_type(eltype(fu), eltype(u)), length(fu), length(u)
                 )
+            elseif di_extras isa BatchedJacobianPrep
+                J = similar(fu, promote_type(eltype(fu), eltype(u)), length(fu), length(u))
+                batched_jacobian!(J, di_extras, u, p)
             else
-                if SciMLBase.isinplace(f)
-                    DI.jacobian(f, fu_cache, di_extras, autodiff, u, Constant(p))
-                else
-                    DI.jacobian(f, di_extras, autodiff, u, Constant(p))
-                end
+                DI.jacobian(jacobian_residual_args(f, fu_cache)..., di_extras, autodiff, u, Constant(p))
             end
         else
             if eltype(f.jac_prototype) <: Bool
@@ -127,7 +129,13 @@ function construct_jacobian_cache(
     end
 
     J_destination = jacobian_destination(J, autodiff)
-    return JacobianCache(J, J_destination, f, fu_cache, p, stats, autodiff, di_extras)
+    computed_at_construction = op_jac === nothing && needs_jac &&
+        f.jac_prototype === nothing && !has_analytic_jac
+    construction_parameters = snapshot_construction_parameters(p, computed_at_construction)
+    return JacobianCache(
+        J, J_destination, f, fu_cache, p, stats, autodiff, di_extras,
+        computed_at_construction, construction_parameters
+    )
 end
 
 function construct_jacobian_cache(
@@ -136,7 +144,7 @@ function construct_jacobian_cache(
         linsolve = missing
     )
     if SciMLBase.has_jac(f) || SciMLBase.has_vjp(f) || SciMLBase.has_jvp(f)
-        return JacobianCache(fu, fu, f, fu, p, stats, autodiff, nothing)
+        return JacobianCache(fu, fu, f, fu, p, stats, autodiff, nothing, false, nothing)
     end
     if autodiff === nothing
         throw(ArgumentError("`autodiff` argument to `construct_jacobian_cache` must be \
@@ -147,7 +155,7 @@ function construct_jacobian_cache(
     @assert !(autodiff isa AutoSparse) "`autodiff` cannot be `AutoSparse` for scalar \
                                         nonlinear problems."
     di_extras = DI.prepare_derivative(f, autodiff, u, Constant(prob.p))
-    return JacobianCache(u, u, f, fu, p, stats, autodiff, di_extras)
+    return JacobianCache(u, u, f, fu, p, stats, autodiff, di_extras, false, nothing)
 end
 
 struct FixedShapeJacobianDestination{T, A <: Matrix{T}} <: AbstractMatrix{T}
@@ -180,6 +188,8 @@ jacobian_destination(J, autodiff) = J
     stats::NLStats
     autodiff
     di_extras
+    computed_at_construction::Bool
+    construction_parameters
 end
 
 function InternalAPI.reinit!(cache::JacobianCache; p = cache.p, kwargs...)
@@ -215,6 +225,73 @@ reused_jacobian(cache::JacobianCache, u) = cache.J
 reused_jacobian(cache::JacobianCache{<:JacobianOperator}, u) = StatefulJacobianOperator(cache.J, u, cache.p)
 # A reused operator Jacobian is returned as-is (the generic `reused_jacobian` returns
 # `cache.J`); no special method is needed.
+
+"""
+    jacobian_computed_at_construction(cache)
+    jacobian_computed_at_construction(cache, p)
+
+Whether constructing the Jacobian cache `cache` evaluated the Jacobian, so that
+[`reused_jacobian`](@ref)`(cache, u0)` already holds the Jacobian at the `u0` and `p` it was
+constructed with and a solver may use it in its first step instead of evaluating it again.
+
+This is `false` when construction only allocated the Jacobian (an analytic `jac`, a
+`jac_prototype`, a matrix-free operator Jacobian, or a scalar problem) and for any `cache`
+that is not from [`construct_jacobian_cache`](@ref). It describes construction only: once
+`u` or `p` change, or after `reinit!`, the solver must evaluate the Jacobian itself.
+
+The two-argument form also requires `p` to match a parameter value snapshot taken at
+construction. It returns `false` when the parameter representation does not support
+such a snapshot, and for array parameters that are too large to snapshot affordably, so
+the first Jacobian is recomputed instead of reused. The caller must still check the
+state and cache lifecycle.
+"""
+jacobian_computed_at_construction(cache) = false
+jacobian_computed_at_construction(cache::JacobianCache) = cache.computed_at_construction
+
+jacobian_computed_at_construction(cache, p) = false
+function jacobian_computed_at_construction(cache::JacobianCache, p)
+    return construction_parameters_match(p, cache.construction_parameters)
+end
+
+# A snapshot is only worth keeping when it is small: copying a large parameter
+# table at construction costs more than the first-step Jacobian reuse saves.
+const MAX_SNAPSHOT_BYTES = 1024
+
+# The snapshot type depends only on `typeof(p)`, so the `JacobianCache` type is inferable
+# and reading the snapshot in the first step neither boxes nor dispatches dynamically.
+struct ParameterSnapshot{P}
+    value::Union{Nothing, P}
+end
+
+function snapshot_construction_parameters(p::P, computed::Bool) where {P}
+    return ParameterSnapshot{P}(computed && is_parameter_value_type(P) ? p : nothing)
+end
+function snapshot_construction_parameters(p::P, computed::Bool) where {P <: Array}
+    keep = computed && is_parameter_value_type(eltype(p)) && sizeof(p) <= MAX_SNAPSHOT_BYTES
+    return ParameterSnapshot{P}(keep ? copy(p) : nothing)
+end
+
+function _is_parameter_value_type(T)
+    return isbitstype(T) && !(T <: Ptr) && all(_is_parameter_value_type, fieldtypes(T))
+end
+# Walking `fieldtypes` at runtime costs hundreds of nanoseconds for a struct parameter such
+# as an `SVector`, so the check is resolved once per type when the method is compiled.
+@generated function is_parameter_value_type(::Type{T}) where {T}
+    return _is_parameter_value_type(T)
+end
+
+construction_parameters_match(p, ::Nothing) = false
+function construction_parameters_match(p, snapshot::ParameterSnapshot)
+    original = snapshot.value
+    return original !== nothing && p === original
+end
+function construction_parameters_match(
+        p::Array{T, N}, snapshot::ParameterSnapshot{Array{T, N}}
+    ) where {T, N}
+    original = snapshot.value
+    original === nothing && return false
+    return size(p) == size(original) && all(i -> p[i] === original[i], eachindex(p))
+end
 
 # Core Computation
 ## Numbers
@@ -261,6 +338,9 @@ end
 function (cache::JacobianCache)(u)
     cache.stats.njacs += 1
     (; f, J, p) = cache
+    if cache.di_extras isa BatchedJacobianPrep
+        return batched_jacobian!(J, cache.di_extras, u, p)
+    end
     if SciMLBase.isinplace(f)
         if SciMLBase.has_jac(f)
             f.jac(J, u, p)
@@ -304,6 +384,55 @@ function (cache::JacobianCache{<:AbstractSciMLOperator})(u)
     # may be `NullParameters`. Its owner — e.g. the ODE integrator via `_update_nlsolvealg_W!`
     # — refreshes the operator's coefficients with the correct `t`/`gamma` between solves.
     return cache.J
+end
+
+struct BatchedJacobianPrep{D, S, P}
+    directions::D
+    output_workspace::S
+    pushforward::P
+end
+
+jacobian_residual_args(f, fu) = SciMLBase.isinplace(f) ? (f, fu) : (f,)
+
+needs_batched_forwarddiff(ad, u) = false
+# ForwardDiff.jacobian seeds duals with scalar writes. Pushforwards seed them by broadcast.
+needs_batched_forwarddiff(::Union{AutoForwardDiff, ADTypes.AutoPolyesterForwardDiff}, u) =
+    !ArrayInterface.fast_scalar_indexing(u)
+
+function jacobian_batch_width(
+        ::Union{AutoForwardDiff{C}, ADTypes.AutoPolyesterForwardDiff{C}}, n
+    ) where {C}
+    return Val(min(C, max(1, n)))
+end
+
+function prepare_forwarddiff_batch end
+
+function prepare_batched_jacobian(width::Val{B}, f, fu, autodiff, u) where {B}
+    seeds = similar(u, eltype(u), B, B)
+    seeds .= (1:B) .== transpose(1:B)
+    directions = ntuple(b -> view(seeds, :, b), width)
+    output_workspace = similar(fu, length(fu), B)
+    pushforward = prepare_forwarddiff_batch(width, f, fu, autodiff, u)
+    return BatchedJacobianPrep(directions, output_workspace, pushforward)
+end
+
+function batched_jacobian!(J, prep::BatchedJacobianPrep, u, p)
+    (; directions, output_workspace, pushforward) = prep
+    width = length(directions)
+    n = length(u)
+    m = size(J, 1)
+    direct = typeof(J) === typeof(output_workspace)
+    for start in 1:width:n
+        cols = min(width, n - start + 1)
+        columns = start:(start + cols - 1)
+        if direct && cols == width
+            pushforward(view(J, :, columns), u, columns, directions, p)
+        else
+            pushforward(output_workspace, u, columns, directions, p)
+            copyto!(J, (start - 1) * m + 1, output_workspace, 1, cols * m)
+        end
+    end
+    return J
 end
 
 # Sparse Automatic Differentiation

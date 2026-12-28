@@ -139,12 +139,15 @@ function InternalAPI.solve!(
     @bb @. cache.dfu = fu - cache.dfu
     @bb cache.J⁻¹dfu = J⁻¹ × vec(cache.dfu)
     if cache.rule isa GoodBroydenUpdateRule
-        @bb cache.u_cache = transpose(J⁻¹) × vec(du)
+        # `rmul` is the row `du' * J⁻¹`. It is formed with `transpose` since the limited
+        # memory operator has no complex `adjoint`.
+        @bb @. cache.du_cache = conj(du)
+        @bb cache.u_cache = transpose(J⁻¹) × vec(cache.du_cache)
         denom = dot(du, cache.J⁻¹dfu)
         rmul = transpose(Utils.safe_vec(cache.u_cache))
     else
         denom = cache.internalnorm(cache.dfu)^2
-        rmul = transpose(Utils.safe_vec(cache.dfu))
+        rmul = Utils.safe_vec(cache.dfu)'
     end
     @bb @. cache.du_cache = (du - cache.J⁻¹dfu) / ifelse(iszero(denom), T(1.0e-5), denom)
     @bb J⁻¹ += vec(cache.du_cache) × rmul
@@ -159,13 +162,13 @@ function InternalAPI.solve!(
     @bb @. cache.dfu = fu - cache.dfu
     J⁻¹_diag = Utils.restructure(cache.dfu, diag(J⁻¹))
     if cache.rule isa GoodBroydenUpdateRule
-        @bb @. cache.J⁻¹dfu = J⁻¹_diag * cache.dfu * du
-        denom = sum(cache.J⁻¹dfu)
-        @bb @. J⁻¹_diag += (du - cache.J⁻¹dfu) * du * J⁻¹_diag /
+        @bb @. cache.J⁻¹dfu = J⁻¹_diag * cache.dfu
+        denom = dot(du, cache.J⁻¹dfu)
+        @bb @. J⁻¹_diag += (du - cache.J⁻¹dfu) * conj(du) * J⁻¹_diag /
             ifelse(iszero(denom), T(1.0e-5), denom)
     else
         denom = cache.internalnorm(cache.dfu)^2
-        @bb @. J⁻¹_diag += (du - J⁻¹_diag * cache.dfu) * cache.dfu /
+        @bb @. J⁻¹_diag += (du - J⁻¹_diag * cache.dfu) * conj(cache.dfu) /
             ifelse(iszero(denom), T(1.0e-5), denom)
     end
     @bb copyto!(cache.dfu, fu)
