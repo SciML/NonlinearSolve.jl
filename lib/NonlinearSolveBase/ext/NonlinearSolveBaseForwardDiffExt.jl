@@ -266,10 +266,14 @@ function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
     isconcretetype(T) || return Any
     haskey(memo, T) && return memo[T]
     memo[T] = Nothing
-    fields = if T <: AbstractArray
+    fields = if T <: Array
         (eltype(T),)
-    elseif T <: AbstractDict
+    elseif T <: AbstractArray
+        (eltype(T), fieldtypes(T)...)
+    elseif T <: Union{Dict, Base.ImmutableDict}
         (keytype(T), valtype(T))
+    elseif T <: AbstractDict
+        (keytype(T), valtype(T), fieldtypes(T)...)
     else
         fieldtypes(T)
     end
@@ -668,6 +672,23 @@ _strip_leaf_type(g, ::Type{T}) where {T <: Dual} = typeof(g(zero(T)))
 
 # Strip Duals from a container element/value type without synthesizing arbitrarily deep
 # nested Dict/ImmutableDict types.
+function _abstract_super_param_bound(
+        @nospecialize(T), target_mod::Module, target_name::Symbol, idx::Int,
+    )
+    U = T
+    while U isa UnionAll
+        U = U.body
+    end
+    while U isa DataType && U !== Any
+        if nameof(U) === target_name && parentmodule(U) === target_mod
+            P = U.parameters[idx]
+            return P isa TypeVar ? P.ub : P
+        end
+        U = supertype(U)
+    end
+    return Any
+end
+
 function _strip_type(g::G, @nospecialize(T)) where {G}
     T === Union{} && return Union{}
     T === Any && return Any
@@ -682,7 +703,8 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
         return Union{_strip_type(g, T.a), _strip_type(g, T.b)}
     end
     if T <: AbstractArray
-        E = eltype(T)
+        E = (T isa DataType && isconcretetype(T)) ? eltype(T) :
+            _abstract_super_param_bound(T, Core, :AbstractArray, 1)
         (_dual_type(E) === Nothing || Real <: E) && return T
         if T isa DataType && T <: Array && isconcretetype(T)
             return Array{_strip_type(g, E), ndims(T)}
@@ -690,7 +712,8 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
         return AbstractArray
     end
     if T <: AbstractDict
-        V = valtype(T)
+        V = (T isa DataType && isconcretetype(T)) ? valtype(T) :
+            _abstract_super_param_bound(T, Base, :AbstractDict, 2)
         (_dual_type(V) === Nothing || Real <: V) && return T
         if T isa DataType && T <: Dict && isconcretetype(T)
             return Dict{keytype(T), _strip_type(g, V)}
@@ -699,7 +722,7 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
         end
         return AbstractDict
     end
-    if T <: Tuple && T isa DataType && isconcretetype(T)
+    if T <: Tuple && T isa DataType && all(S -> S isa Type, T.parameters)
         return Tuple{map(S -> _strip_type(g, S), T.parameters)...}
     end
     if T <: NamedTuple
@@ -1425,6 +1448,11 @@ function _map_nonbits_namedtuple(g::G, x::NamedTuple{names, T}, st::_MapState) w
             tv = Tuple(vals)
             if all(i -> vals[i] isa fieldtype(typeof(nt), i), 1:n)
                 return typeof(nt)(tv), true
+            end
+            NT_stripped = _strip_type(g, typeof(nt))
+            if NT_stripped isa DataType && isconcretetype(NT_stripped) &&
+                    all(i -> vals[i] isa fieldtype(NT_stripped, i), 1:n)
+                return NT_stripped(tv), true
             end
             return NamedTuple{names}(tv), true
         end
@@ -2829,7 +2857,8 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
     else
         _problem_outer_dual(prob)
     end
-    has_p_tag = d isa Dual && _has_tag_in_container(d, prob.p)
+    has_p_tag = d isa Dual && _has_tag_in_container(d, prob.p) &&
+        !(prob.p isa StepRange && _step_range_zero_partials(d, prob.p))
     has_bound_tag = d isa Dual && hasfield(typeof(prob), :lb) && (
         _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
     )
@@ -3085,11 +3114,47 @@ function _lift_compatible(tv, v)
     return (tv isa Dual && v isa Real) ||
         (tv isa Complex{<:Dual} && v isa Number) ||
         (SciMLStructures.isscimlstructure(tv) && SciMLStructures.isscimlstructure(v)) ||
-        (tv isa AbstractDict && v isa AbstractDict) ||
-        (tv isa AbstractArray && v isa AbstractArray) ||
+        (tv isa AbstractDict && v isa AbstractDict && (isempty(v) || keytype(v) <: keytype(tv))) ||
+        (tv isa AbstractArray && v isa AbstractArray && ndims(tv) == ndims(v) && _elem_branch_compat(eltype(tv), v)) ||
         (tv isa NamedTuple && v isa NamedTuple && keys(tv) === keys(v)) ||
         (tv isa Tuple && v isa Tuple && length(tv) == length(v)) ||
         (typeof(tv) === typeof(v) && !(v isa Number))
+end
+
+function _val_branch_compat(@nospecialize(EV), x)
+    isconcretetype(EV) || return true
+    if x isa Number
+        EV <: Number || return false
+        x isa Complex && !(EV <: Complex) && return false
+        if x isa Dual
+            if EV <: Complex{<:Dual}
+                return _safe_promote_dual(real(EV), typeof(x)) === real(EV)
+            end
+            return EV <: Dual && _safe_promote_dual(EV, typeof(x)) === EV
+        end
+        EV <: Integer && !(x isa Integer) && return false
+        return true
+    elseif x isa AbstractArray
+        return EV <: AbstractArray && ndims(EV) == ndims(x) && _elem_branch_compat(eltype(EV), x)
+    elseif x isa AbstractDict
+        return EV <: AbstractDict && (isempty(x) || keytype(x) <: keytype(EV)) &&
+            all(v -> _val_branch_compat(valtype(EV), v), values(x))
+    elseif x isa Tuple
+        EV <: Tuple || return false
+        fts = fieldtypes(EV)
+        length(fts) == length(x) || return false
+        return all(i -> _val_branch_compat(fts[i], x[i]), eachindex(x))
+    elseif x isa NamedTuple
+        EV <: NamedTuple && fieldnames(EV) === keys(x) || return false
+        fts = fieldtypes(EV)
+        return all(i -> _val_branch_compat(fts[i], getfield(x, i)), 1:length(fts))
+    end
+    return x isa EV
+end
+
+function _elem_branch_compat(@nospecialize(EV), v::AbstractArray)
+    isempty(v) && return true
+    return all(x -> _val_branch_compat(EV, x), v)
 end
 
 function _find_union_dual_target(::Type{V}, v) where {V}
@@ -3103,10 +3168,16 @@ function _find_union_dual_target(::Type{V}, v) where {V}
             v isa Complex && V <: Complex{<:Dual} && return V
             v isa Dual && V <: Dual && _safe_promote_dual(V, typeof(v)) === V && return V
             v isa Real && !(v isa Dual) && V <: Dual && return V
-        elseif (v isa AbstractArray && V <: AbstractArray && ndims(V) == ndims(v)) ||
-                (v isa AbstractDict && V <: AbstractDict) ||
-                (v isa Tuple && V <: Tuple && length(fieldtypes(V)) == length(v)) ||
-                (v isa NamedTuple && V <: NamedTuple && fieldnames(V) === keys(v))
+        elseif v isa AbstractArray && V <: AbstractArray && ndims(V) == ndims(v) &&
+                _elem_branch_compat(eltype(V), v)
+            return V
+        elseif v isa AbstractDict && V <: AbstractDict &&
+                (isempty(v) || keytype(v) <: keytype(V)) &&
+                all(val -> _val_branch_compat(valtype(V), val), values(v))
+            return V
+        elseif v isa Tuple && V <: Tuple && _val_branch_compat(V, v)
+            return V
+        elseif v isa NamedTuple && V <: NamedTuple && _val_branch_compat(V, v)
             return V
         end
     end
@@ -3203,6 +3274,20 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         end
         return out
     elseif template isa NamedTuple && p isa NamedTuple && keys(template) === keys(p)
+        if T isa DataType && !isconcretetype(T.parameters[2])
+            vals = ntuple(length(keys(template))) do i
+                tv = getfield(template, i)
+                pv = getfield(p, i)
+                F = fieldtype(T, i)
+                (pv isa typeof(tv) || _lift_compatible(tv, pv)) &&
+                    return _lift_to_dual_p(tv, pv, st)
+                if pv isa F && (!(pv isa Number) || pv isa Integer || _dual_type(F) === Nothing)
+                    return pv
+                end
+                return _convert_leaf_target(F, pv)
+            end
+            return T(vals)
+        end
         return NamedTuple{keys(template)}(
             map((tv, pv) -> _lift_to_dual_p(tv, pv, st), values(template), values(p))
         )
@@ -3494,7 +3579,7 @@ function InternalAPI.reinit!(
     dual_p = _lift_to_dual_p(cache.p, p)
     values_p = if dual_p === p && has_p_tag
         raw_values_p
-    elseif !has_p_tag
+    elseif !has_p_tag && cache.p isa StepRange
         _lift_to_dual_p(cache.values_p, raw_values_p)
     else
         d_p = _dual_zero(dual_p)

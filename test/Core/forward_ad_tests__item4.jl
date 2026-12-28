@@ -5244,6 +5244,7 @@ end
 end
 
 @testset "Wrapped sparse/structured arrays, AbstractRange, and UniformScaling" begin
+    using SparseArrays: sparsevec
     # P1-1: SubArray / ReshapedArray / PermutedDimsArray over Union{Float64, Dual} sparse/structured arrays
     d_sv = ForwardDiff.derivative(4.0) do x
         S = sparse([1], [1], Union{Float64, typeof(x)}[x], 2, 2)
@@ -5581,4 +5582,117 @@ end
     s_uv = solve!(c_uv)
     @test ForwardDiff.value(s_uv.u) ≈ 3.0 atol = 1.0e-10
     @test ForwardDiff.partials(s_uv.u, 1) ≈ 0.0 atol = 1.0e-10
+end
+
+struct _R32MetaVec{T, M} <: AbstractVector{T}
+    data::Vector{T}
+    meta::M
+end
+Base.size(v::_R32MetaVec) = size(v.data)
+Base.getindex(v::_R32MetaVec, i::Int) = v.data[i]
+
+@testset "UnionAll Dict/Array _strip_type, Union NamedTuple/container reinit!, and custom Array meta" begin
+    T1 = typeof(ForwardDiff.Tag(:r32_t1, Float64))
+    D1 = ForwardDiff.Dual{T1, Float64, 1}
+    d1(x, dx = 1.0) = D1(x, ForwardDiff.Partials((dx,)))
+
+    # P0-1: non-cyclic Dict with UnionAll valtype
+    p_d = Dict{Symbol, Union{D1, Dict}}(
+        :a => d1(3.0, 1.0), :sub => Dict(:b => d1(1.0, 1.0))
+    )
+    s_d = solve(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[:a] - p[:sub][:b]], [2.0], p_d),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(s_d.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_d.u[1], 1) ≈ 0.5 atol = 1.0e-10
+
+    # P1-2: UnionAll Vector{<:Dual} in cyclic container
+    vc = Vector{Union{Vector{<:ForwardDiff.Dual}, Vector{Any}}}(undef, 2)
+    vc[1] = [d1(4.0, 1.0)]
+    vc[2] = Any[vc]
+    vc_stripped = NonlinearSolveBase.nodual_value(vc)
+    @test vc_stripped[1] == [4.0]
+    @test vc_stripped[2][1] === vc_stripped
+
+    # P1-3: NamedTuple with Union field types on reinit!
+    NT_u = NamedTuple{(:a, :b), Tuple{Union{Nothing, D1}, D1}}
+    f_nt(u, p) = [u[1]^2 - (p.a === nothing ? p.b : p.a + p.b)]
+    c_nt1 = init(
+        NonlinearProblem{false}(f_nt, [2.0], NT_u((d1(3.0, 1.0), d1(1.0, 0.0)))),
+        NewtonRaphson(),
+    )
+    solve!(c_nt1)
+    reinit!(c_nt1; p = (; a = nothing, b = 9.0))
+    s_nt1 = solve!(c_nt1)
+    @test ForwardDiff.value(s_nt1.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_nt1.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    c_nt2 = init(
+        NonlinearProblem{false}(f_nt, [2.0], NT_u((nothing, d1(4.0, 1.0)))),
+        NewtonRaphson(),
+    )
+    solve!(c_nt2)
+    reinit!(c_nt2; p = (; a = 5.0, b = 4.0))
+    s_nt2 = solve!(c_nt2)
+    @test ForwardDiff.value(s_nt2.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_nt2.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    # P1-4: disambiguating multiple non-Number Union branches on reinit!
+    p1 = Dict{Symbol, Union{Vector{D1}, Vector{Vector{D1}}}}(:a => [d1(4.0, 1.0)])
+    f1(u, p) = [u[1]^2 - (first(values(p))[1] isa AbstractVector ? first(values(p))[1][1] : first(values(p))[1])]
+    c1 = init(NonlinearProblem{false}(f1, [2.0], p1), NewtonRaphson())
+    solve!(c1)
+    reinit!(c1; p = Dict(:b => [[9.0]]))
+    s1 = solve!(c1)
+    @test ForwardDiff.value(s1.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s1.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    p2 = Dict{Symbol, Union{D1, Vector{Int}, Vector{D1}}}(:a => d1(4.0, 1.0))
+    c2 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (haskey(p, :b) ? sum(p[:b]) : p[:a])], [2.0], p2
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c2)
+    reinit!(c2; p = Dict(:a => 4.0, :b => [3.5, 5.5]))
+    s2 = solve!(c2)
+    @test ForwardDiff.value(s2.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s2.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    p3 = Dict{Symbol, Union{D1, Dict{Int, Float64}, Dict{Symbol, D1}}}(:a => d1(4.0, 1.0))
+    c3 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (haskey(p, :b) ? p[:b][:x] : p[:a])], [2.0], p3
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c3)
+    reinit!(c3; p = Dict(:a => 4.0, :b => Dict(:x => 9.0)))
+    s3 = solve!(c3)
+    @test ForwardDiff.value(s3.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s3.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    # P1-5: custom AbstractArray subtype with Dual metadata field
+    d_mv = ForwardDiff.derivative(3.0) do x
+        return solve(
+            IntervalNonlinearProblem{false}(
+                (u, p) -> u^2 - p[1] - p.meta, (0.0, 5.0), _R32MetaVec([1.0], x)
+            ),
+            Brent(),
+        ).u
+    end
+    @test d_mv ≈ 0.25 atol = 1.0e-10
+
+    d_mv2 = ForwardDiff.derivative(2.0) do x
+        mv = _R32MetaVec([1.0], x)
+        return only(
+            solve(
+                NonlinearProblem{false}((u, p) -> [u[1]^2 - p.a - mv.meta], [1.5], (; a = x)),
+                NewtonRaphson(),
+            ).u,
+        )
+    end
+    @test d_mv2 ≈ 0.5 atol = 1.0e-10
 end
