@@ -129,6 +129,7 @@ end
     alg = NonlinearSolvePolyAlgorithm((NewtonRaphson(), Broyden()))
     prob = NonlinearProblem(fcubic, [0.0])
     cache = init(prob, alg; abstol = 0.0)
+    @test SciMLBase.successful_retcode(solve!(cache))
     cache.best = 2
 
     NF[] = 0
