@@ -5,7 +5,7 @@ using LeastSquaresOptim: LeastSquaresOptim
 using NonlinearSolveBase: NonlinearSolveBase, TraceMinimal, is_fw_wrapped, get_raw_f
 using NonlinearSolve: NonlinearSolve, LeastSquaresOptimJL
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, ReturnCode
-using Setfield: @set
+using Accessors: @set
 
 const LSO = LeastSquaresOptim
 

@@ -418,10 +418,10 @@ function _solution_from_cache(cache::AbstractNonlinearSolveCache; transform_boun
         u, u0 = sol.u, sol.prob.u0
         @bb @. u = _from_unbounded(u, bw.lb, bw.ub)
         @bb @. u0 = _from_unbounded(u0, bw.lb, bw.ub)
-        @set! sol.u = u
+        @reset sol.u = u
 
         # Reset the problem to the original fields that were overwritten
-        @set! sol.prob = remake(sol.prob; bw.f, bw.lb, bw.ub, u0)
+        @reset sol.prob = remake(sol.prob; bw.f, bw.lb, bw.ub, u0)
     end
 
     return sol
@@ -1008,7 +1008,7 @@ function _solve_adjoint(
     elseif originator isa SciMLBase.EnzymeOriginator
         # Match the unwrapped callable used by Enzyme's traced forward solve.
         if is_fw_wrapped(_prob.f.f)
-            @set! _prob.f.f = get_raw_f(_prob.f.f)
+            @reset _prob.f.f = get_raw_f(_prob.f.f)
         end
     end
 
@@ -1179,7 +1179,7 @@ function hack_null_solution_init(prob::Union{NonlinearProblem, NonlinearLeastSqu
         nlsol = solve(initializeprob)
         success = SciMLBase.successful_retcode(nlsol)
         if prob.f.initialization_data.initializeprobpmap !== nothing
-            @set! prob.p = prob.f.initializeprobpmap(prob, nlsol)
+            @reset prob.p = prob.f.initializeprobpmap(prob, nlsol)
         end
     else
         success = true
