@@ -32,7 +32,7 @@ using Test
     end
 end
 
-@testset "Zero-step re-probe records the winner" begin
+@testset "Successful re-probe records the winner" for u0 in ([1.0], [2.0])
     cache = init(
         NonlinearProblem((u, p) -> u .- 1, [1.0]),
         NonlinearSolvePolyAlgorithm((NewtonRaphson(), NewtonRaphson()));
@@ -40,14 +40,14 @@ end
     )
     cache.best = 2
     for _ in 1:8
-        reinit!(cache, [1.0]; retain_best = true)
+        reinit!(cache, u0; retain_best = true)
     end
     @test cache.current == 1
     NonlinearSolveBase.solve_cache!(cache)
     @test cache.best == 1
     @test cache.caches[1].retcode == ReturnCode.Success
     @test cache.caches[1].force_stop
-    @test cache.nsteps == 0
+    @test cache.nsteps == (u0 == [1.0] ? 0 : 1)
     reinit!(cache, [1.0]; retain_best = true)
     @test cache.current == 1
 end

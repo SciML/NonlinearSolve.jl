@@ -119,8 +119,8 @@ The iterate corrector in effect for an initialized solver cache, read from the k
 the cache was built with. Caches without keyword storage have no corrector.
 """
 function get_postcondition(cache)
-    return hasfield(typeof(cache), :kwargs) ?
-        get(getfield(cache, :kwargs), :postcondition, nothing) : nothing
+    return hasproperty(cache, :kwargs) ?
+        get(cache.kwargs, :postcondition, nothing) : nothing
 end
 
 """

@@ -373,12 +373,17 @@ end
 function _record_initial_convergence!(cache::NonlinearSolvePolyAlgorithmCache, tc, fu, u)
     sub = cache.caches[cache.current]
     _record_initial_convergence!(sub, tc, fu, u)
-    if SciMLBase.successful_retcode(sub.retcode) && sub.retcode != ReturnCode.StalledSuccess
-        cache.best = cache.current
-        cache.retcode = sub.retcode
-        cache.force_stop = true
-    end
+    _record_polyalgorithm_success!(cache, sub)
     return nothing
+end
+
+# Custom modes keep the callable termination-cache path used after a step. The
+# residual-only trait does not require them to implement check_convergence.
+_initial_convergence_candidate(::AbstractNonlinearTerminationMode, fu, u, abstol, reltol) = false
+function _initial_convergence_candidate(
+        mode::Union{AbsTerminationMode, AbsNormTerminationMode}, fu, u, abstol, reltol
+    )
+    return check_convergence(mode, fu, u, u, abstol, reltol)
 end
 
 function _run_cache_to_completion!(
@@ -393,7 +398,7 @@ function _run_cache_to_completion!(
             # Correctors may still be pending after reinit! or a bounds transform.
             # Conservatively skip the zero-step shortcut whenever any postcondition
             # is configured, letting the step path apply it before convergence.
-            if check_convergence(tc.mode, get_fu(cache), u, u, tc.abstol, tc.reltol) &&
+            if _initial_convergence_candidate(tc.mode, get_fu(cache), u, tc.abstol, tc.reltol) &&
                     get_postcondition(leaf) === nothing
                 # State/parameter writes can invalidate the cached residual. Only
                 # refresh candidates, preserving evaluation counts on non-root solves.

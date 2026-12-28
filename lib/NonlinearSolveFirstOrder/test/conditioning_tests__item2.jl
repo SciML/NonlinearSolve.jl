@@ -1,5 +1,37 @@
 using NonlinearSolveFirstOrder, NonlinearSolveBase, SciMLBase, StaticArrays
 
+struct ForwardingCorrectorCache{C} <: NonlinearSolveBase.AbstractNonlinearSolveCache
+    inner::C
+end
+Base.getproperty(cache::ForwardingCorrectorCache, name::Symbol) =
+    getproperty(getfield(cache, :inner), name)
+Base.propertynames(cache::ForwardingCorrectorCache, private::Bool = false) =
+    propertynames(getfield(cache, :inner), private)
+Base.setproperty!(cache::ForwardingCorrectorCache, name::Symbol, value) =
+    setproperty!(getfield(cache, :inner), name, value)
+NonlinearSolveBase.InternalAPI.step!(cache::ForwardingCorrectorCache; kwargs...) =
+    NonlinearSolveBase.InternalAPI.step!(getfield(cache, :inner); kwargs...)
+
+@testset "Forwarded corrector property" begin
+    calls = Ref(0)
+    pin! = (u, prev, p, c) -> (calls[] += 1; u[1] = 1.0; nothing)
+    f! = (du, u, p) -> (du[1] = 1.0e-7 * (u[1] - 1.0); nothing)
+    inner = init(
+        NonlinearProblem(f!, [0.0]), NewtonRaphson(); postcondition = pin!,
+        abstol = 1.0e-6, termination_condition = AbsTerminationMode()
+    )
+    reinit!(inner, [0.0])
+    cache = ForwardingCorrectorCache(inner)
+    calls[] = 0
+    @test hasproperty(cache, :kwargs)
+    @test !hasfield(typeof(cache), :kwargs)
+    @test NonlinearSolveBase.get_postcondition(cache) === pin!
+    @test NonlinearSolveBase.solve_cache!(cache) == ReturnCode.Success
+    @test calls[] == 1
+    @test NonlinearSolveBase.get_u(cache) == [1.0]
+    @test iszero(NonlinearSolveBase.get_fu(cache))
+end
+
 @testset "Initial convergence honors correctors" begin
     calls = Ref(0)
     pin! = (u, prev, p, c) -> (calls[] += 1; u[1] = 1.0; nothing)

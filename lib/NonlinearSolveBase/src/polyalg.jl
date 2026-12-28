@@ -338,6 +338,18 @@ function SciMLBase.__init(
     return cache
 end
 
+function _record_polyalgorithm_success!(cache::NonlinearSolvePolyAlgorithmCache, subcache)
+    # StalledSuccess in least squares still escalates to seek a lower residual.
+    if SciMLBase.successful_retcode(subcache.retcode) &&
+            subcache.retcode != ReturnCode.StalledSuccess
+        cache.best = cache.current
+        cache.force_stop = true
+        cache.retcode = subcache.retcode
+        return true
+    end
+    return false
+end
+
 @generated function InternalAPI.step!(
         cache::NonlinearSolvePolyAlgorithmCache{Val{N}}, args...; kwargs...
     ) where {N}
@@ -352,14 +364,8 @@ end
                     InternalAPI.step!($(cache_syms[i]), args...; kwargs...)
                     $(cache_syms[i]).nsteps += 1
                     if !NonlinearSolveBase.not_terminated($(cache_syms[i]))
-                        # If a NonlinearLeastSquaresProblem StalledSuccess, try the next
-                        # solver to see if you get a lower residual
-                        if SciMLBase.successful_retcode($(cache_syms[i]).retcode) &&
-                                $(cache_syms[i]).retcode != ReturnCode.StalledSuccess
-                            cache.best = $(i)
-                            cache.force_stop = true
-                            cache.retcode = $(cache_syms[i]).retcode
-                        elseif cache.wrapped && $(i + 1) ≥ cache.start_current
+                        _record_polyalgorithm_success!(cache, $(cache_syms[i])) && return
+                        if cache.wrapped && $(i + 1) ≥ cache.start_current
                             # a wrapped-around ladder stops where the original
                             # (retained) start already ran; every subalgorithm has
                             # now been attempted

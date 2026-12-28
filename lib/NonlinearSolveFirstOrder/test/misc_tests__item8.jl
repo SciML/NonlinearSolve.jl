@@ -9,6 +9,31 @@ import NonlinearSolveBase, SciMLBase
 
 const linf = Base.Fix1(maximum, abs)
 
+struct CallableOnlyTerminationMode <: NonlinearSolveBase.AbstractNonlinearTerminationMode end
+NonlinearSolveBase.residual_only_termination_mode(::CallableOnlyTerminationMode) = true
+function (tc::NonlinearSolveBase.NonlinearTerminationModeCache)(
+        ::CallableOnlyTerminationMode, r, u, uprev, abstol, reltol, args...
+    )
+    maximum(abs, r) ≤ abstol || return false
+    tc.retcode = ReturnCode.Success
+    return true
+end
+
+@testset "Callable-only residual termination mode" begin
+    for driver in (SciMLBase.solve!, NonlinearSolveBase.solve_cache!), u0 in ([1.0], [2.0])
+        cache = SciMLBase.init(
+            NonlinearProblem((u, p) -> u .- 1.0, u0), NewtonRaphson();
+            termination_condition = CallableOnlyTerminationMode(), abstol = 1.0e-8
+        )
+        result = driver(cache)
+        @test (driver === SciMLBase.solve! ? result.retcode : result) == ReturnCode.Success
+        @test NonlinearSolveBase.get_u(cache) ≈ [1.0] atol = 1.0e-8
+        @test maximum(abs, NonlinearSolveBase.get_u(cache) .- 1.0) ≤ 1.0e-8
+        @test iszero(NonlinearSolveBase.get_fu(cache))
+        @test cache.nsteps == 1
+    end
+end
+
 # Analytic Jacobian, so every call to `f` is a residual evaluation.
 sq(u, p) = u .* u .- 2.0
 dsq(u, p) = 2 .* Diagonal(u)
