@@ -533,7 +533,10 @@ end
     LinearAlgebra.Adjoint, LinearAlgebra.Transpose,
     LinearAlgebra.UpperHessenberg, LinearAlgebra.Bidiagonal,
     LinearAlgebra.Tridiagonal, LinearAlgebra.SymTridiagonal,
+    Base.ReshapedArray, PermutedDimsArray,
+    LinRange, UnitRange, StepRangeLen, StepRange,
 } ||
+    (x isa SubArray && (_is_structured_array(parent(x)) || eltype(x) <: Union{Dual, Complex{<:Dual}})) ||
     _is_sparse_csc(x) ||
     _is_sparse_vec(x)
 
@@ -905,6 +908,65 @@ function _map_sparse_vec(g::G, x, state) where {G}
     return typeof(x).name.wrapper(length(x), copy(getfield(x, :nzind)), nz_new)
 end
 
+function _map_reshaped(g::G, x::Base.ReshapedArray, state) where {G}
+    p = parent(x)
+    p_new = _map_duals(g, p, state)
+    return p_new === p ? x : reshape(p_new, size(x))
+end
+
+function _map_permuted_dims(g::G, x::PermutedDimsArray, state) where {G}
+    p = parent(x)
+    p_new = _map_duals(g, p, state)
+    return p_new === p ? x : PermutedDimsArray(p_new, _permuted_dims_perm(x))
+end
+
+function _map_subarray(g::G, x::SubArray, state) where {G}
+    p = parent(x)
+    p_new = _map_duals(g, p, state)
+    return p_new === p ? x : view(p_new, x.indices...)
+end
+
+@inline function _is_twice_precision_type(::Type{T}) where {T}
+    return hasfield(T, :hi) && hasfield(T, :lo) && nameof(T) === :TwicePrecision
+end
+
+function _map_twice_precision(g::G, r, state) where {G}
+    hi = getfield(r, :hi)
+    lo = getfield(r, :lo)
+    hi_new = _map_duals(g, hi, state)
+    lo_new = _map_duals(g, lo, state)
+    return (hi_new === hi && lo_new === lo) ? r : typeof(r).name.wrapper(hi_new, lo_new)
+end
+
+function _map_range(g::G, x::LinRange, state) where {G}
+    s_new = _map_duals(g, x.start, state)
+    e_new = _map_duals(g, x.stop, state)
+    return (s_new === x.start && e_new === x.stop) ? x : LinRange(s_new, e_new, x.len)
+end
+
+function _map_range(g::G, x::UnitRange, state) where {G}
+    s_new = _map_duals(g, x.start, state)
+    e_new = _map_duals(g, x.stop, state)
+    return (s_new === x.start && e_new === x.stop) ? x : UnitRange(s_new, e_new)
+end
+
+function _map_range(g::G, x::StepRangeLen, state) where {G}
+    r_new = _is_twice_precision_type(typeof(x.ref)) ?
+        _map_twice_precision(g, x.ref, state) : _map_duals(g, x.ref, state)
+    st_new = _is_twice_precision_type(typeof(x.step)) ?
+        _map_twice_precision(g, x.step, state) : _map_duals(g, x.step, state)
+    return (r_new === x.ref && st_new === x.step) ? x :
+        StepRangeLen(r_new, st_new, x.len, x.offset)
+end
+
+function _map_range(g::G, x::StepRange, state) where {G}
+    s_new = _map_duals(g, x.start, state)
+    st_new = _map_duals(g, x.step, state)
+    e_new = _map_duals(g, x.stop, state)
+    return (s_new === x.start && st_new === x.step && e_new === x.stop) ? x :
+        StepRange(s_new, st_new, e_new)
+end
+
 function _map_structured_array(g::G, x, state) where {G}
     x isa LinearAlgebra.Diagonal && return _map_diagonal(g, x, state)
     if x isa Union{
@@ -923,6 +985,10 @@ function _map_structured_array(g::G, x, state) where {G}
     x isa LinearAlgebra.Bidiagonal && return _map_bidiagonal(g, x, state)
     x isa LinearAlgebra.Tridiagonal && return _map_tridiagonal(g, x, state)
     x isa LinearAlgebra.SymTridiagonal && return _map_symtridiagonal(g, x, state)
+    x isa Base.ReshapedArray && return _map_reshaped(g, x, state)
+    x isa PermutedDimsArray && return _map_permuted_dims(g, x, state)
+    x isa SubArray && return _map_subarray(g, x, state)
+    x isa Union{LinRange, UnitRange, StepRangeLen, StepRange} && return _map_range(g, x, state)
     _is_sparse_csc(x) && return _map_sparse_csc(g, x, state)
     return _map_sparse_vec(g, x, state)
 end
@@ -1621,6 +1687,11 @@ function _map_imm_sciml(g::G, x, st::_MapState, ::Val{top}) where {G, top}
         st.imm_memo[imm_key] = (out, changed)
     end
     return out
+end
+
+function _map_duals(g::G, x::LinearAlgebra.UniformScaling, state = nothing) where {G}
+    λ_new = _map_duals(g, x.λ, state)
+    return λ_new === x.λ ? x : LinearAlgebra.UniformScaling(λ_new)
 end
 
 function _map_duals(g::G, x, state = nothing) where {G}
@@ -3137,6 +3208,29 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         nzind = convert(typeof(getfield(template, :nzind)), getfield(p, :nzind))
         nz_new = _lift_to_dual_p(getfield(template, :nzval), getfield(p, :nzval), st)
         return typeof(template).name.wrapper(length(p), nzind, nz_new)
+    elseif template isa UnitRange && p isa AbstractRange
+        E = eltype(T)
+        return UnitRange{E}(convert(E, first(p)), convert(E, last(p)))
+    elseif template isa LinRange && p isa AbstractRange
+        E = eltype(T)
+        return LinRange{E, typeof(template.len)}(
+            convert(E, first(p)), convert(E, last(p)), length(p)
+        )
+    elseif template isa StepRangeLen && p isa AbstractRange
+        E = eltype(T)
+        R = typeof(template.ref)
+        S = typeof(template.step)
+        ref_v = _is_twice_precision_type(R) ?
+            R(convert(E, first(p))) : convert(R, convert(E, first(p)))
+        step_v = _is_twice_precision_type(S) ?
+            S(convert(E, step(p))) : convert(S, convert(E, step(p)))
+        return StepRangeLen{E, R, S, typeof(template.len)}(ref_v, step_v, length(p), 1)
+    elseif template isa StepRange && p isa AbstractRange
+        E = eltype(T)
+        S = typeof(template.step)
+        return StepRange{E, S}(
+            convert(E, first(p)), convert(S, convert(E, step(p))), convert(E, last(p))
+        )
     elseif template isa AbstractArray
         if eltype(T) <: Number
             out = convert(T, p)
@@ -3168,6 +3262,8 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             )
         end
         return convert(T, p)
+    elseif template isa LinearAlgebra.UniformScaling && p isa LinearAlgebra.UniformScaling
+        return LinearAlgebra.UniformScaling(_lift_to_dual_p(template.λ, p.λ, st))
     elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
         if ismutable(p)
             mkey = (T, p)

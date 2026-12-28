@@ -5242,3 +5242,101 @@ end
     @test s_primal_p.resid ≈ [-10.0] atol = 1.0e-10
     @test s_dual_p.resid ≈ s_primal_p.resid atol = 1.0e-10
 end
+
+@testset "Wrapped sparse/structured arrays, AbstractRange, and UniformScaling" begin
+    # P1-1: SubArray / ReshapedArray / PermutedDimsArray over Union{Float64, Dual} sparse/structured arrays
+    d_sv = ForwardDiff.derivative(4.0) do x
+        S = sparse([1], [1], Union{Float64, typeof(x)}[x], 2, 2)
+        prob = NonlinearProblem{false}((u, p) -> [u[1]^2 - p.v[1]], [1.5], (; v = view(S, :, 1)))
+        return solve(prob, NewtonRaphson()).u[1]
+    end
+    @test d_sv ≈ 0.25 atol = 1.0e-10
+
+    d_sr = ForwardDiff.derivative(4.0) do x
+        S = sparse([1], [1], Union{Float64, typeof(x)}[x], 2, 2)
+        prob = NonlinearProblem{false}((u, p) -> [u[1]^2 - p.r[1]], [1.5], (; r = reshape(S, 4)))
+        return solve(prob, NewtonRaphson()).u[1]
+    end
+    @test d_sr ≈ 0.25 atol = 1.0e-10
+
+    d_sp = ForwardDiff.derivative(4.0) do x
+        S = sparse([1], [1], Union{Float64, typeof(x)}[x], 2, 2)
+        prob = NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p.p[1, 1]], [1.5], (; p = PermutedDimsArray(S, (2, 1)))
+        )
+        return solve(prob, NewtonRaphson()).u[1]
+    end
+    @test d_sp ≈ 0.25 atol = 1.0e-10
+
+    d_dv = ForwardDiff.derivative(4.0) do x
+        D = Diagonal(Union{Float64, typeof(x)}[x, 2.0])
+        prob = NonlinearProblem{false}((u, p) -> [u[1]^2 - p.v[1]], [1.5], (; v = view(D, :, 1)))
+        return solve(prob, NewtonRaphson()).u[1]
+    end
+    @test d_dv ≈ 0.25 atol = 1.0e-10
+
+    d_uv = ForwardDiff.derivative(4.0) do x
+        U = UpperTriangular(Union{Float64, typeof(x)}[x 1.0; 0.0 2.0])
+        prob = NonlinearProblem{false}((u, p) -> [u[1]^2 - p.v[1]], [1.5], (; v = view(U, :, 1)))
+        return solve(prob, NewtonRaphson()).u[1]
+    end
+    @test d_uv ≈ 0.25 atol = 1.0e-10
+
+    d_svv = ForwardDiff.derivative(4.0) do x
+        sv = sparsevec([1], Union{Float64, typeof(x)}[x], 2)
+        prob = NonlinearProblem{false}((u, p) -> [u[1]^2 - p.v[1]], [1.5], (; v = view(sv, 1:2)))
+        return solve(prob, NewtonRaphson()).u[1]
+    end
+    @test d_svv ≈ 0.25 atol = 1.0e-10
+
+    # P1-1: concrete sparse wrappers preserve type and avoid O(m*n) allocation
+    D_sp = ForwardDiff.Dual{ForwardDiff.Tag{:r29_sp, Float64}, Float64, 1}
+    S_big = sparse([1], [1], [D_sp(4.0, ForwardDiff.Partials((1.0,)))], 2000, 2000)
+    for w in (PermutedDimsArray(S_big, (2, 1)), reshape(S_big, :), view(S_big, :, :))
+        w_out = NonlinearSolveBase.nodual_value(w)
+        @test typeof(w_out) <: typeof(w).name.wrapper
+        @test @allocated(NonlinearSolveBase.nodual_value(w)) < 100_000
+    end
+
+    # P1-2: AbstractRange parameters stay ranges and lift cleanly on reinit!
+    for mk in (x -> range(x, x + 4.0; length = 5), x -> LinRange(x, x + 4.0, 5))
+        dr = ForwardDiff.derivative(1.0) do x
+            prob = NonlinearProblem{false}(
+                (u, p) -> [u[1]^2 - step(p.r) - first(p.r)], [1.5], (; r = mk(x))
+            )
+            return solve(prob, NewtonRaphson()).u[1]
+        end
+        @test dr ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+    end
+
+    T_rng = ForwardDiff.Tag{:r29_rng, Float64}
+    d_rng(x, p = 1.0) = ForwardDiff.Dual{T_rng}(x, p)
+    prob_ur = NonlinearProblem{false}(
+        (u, p) -> [u[1]^2 - p.r[1] - p.r[end]], [2.0], (; r = d_rng(1.0):d_rng(5.0))
+    )
+    cache_ur = init(prob_ur, NewtonRaphson())
+    solve!(cache_ur)
+    reinit!(cache_ur; p = (; r = 2.0:6.0))
+    sol_ur = solve!(cache_ur)
+    @test ForwardDiff.value(sol_ur.u[1]) ≈ sqrt(8.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_ur.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    prob_sr = NonlinearProblem{false}(
+        (u, p) -> [u[1]^2 - p.r[1] - p.r[end]], [2.0], (; r = d_rng(1.0):d_rng(0.5, 0.0):d_rng(5.0))
+    )
+    cache_sr = init(prob_sr, NewtonRaphson())
+    solve!(cache_sr)
+    reinit!(cache_sr; p = (; r = 2.0:0.5:6.0))
+    sol_sr = solve!(cache_sr)
+    @test ForwardDiff.value(sol_sr.u[1]) ≈ sqrt(8.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_sr.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    # P2-2: UniformScaling{<:Dual} stripped and lifted cleanly
+    d_us = ForwardDiff.derivative(4.0) do x
+        prob = NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (p.M * ones(1))[1]], [1.5], (; M = x * I)
+        )
+        return solve(prob, Broyden()).u[1]
+    end
+    @test d_us ≈ 0.25 atol = 1.0e-10
+end
