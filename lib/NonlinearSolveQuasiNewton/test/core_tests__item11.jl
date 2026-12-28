@@ -17,7 +17,17 @@ end
 
 @testset "LimitedMemoryBroyden rank reduction" begin
     @test LimitedMemoryBroyden() === LimitedMemoryBroyden(; reduction_method = Val(:simple))
-    @test_throws ArgumentError LimitedMemoryBroyden(; threshold = 0)
+    @testset "Scalar fallback with threshold = $m" for m in (1, 0, Val(Int32(2)))
+        prob = NonlinearProblem((u, p) -> u^2 - p, 1.5, 2.0)
+        sol = solve(prob, LimitedMemoryBroyden(; threshold = m))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ sqrt(2.0)
+    end
+    for method in (:restart, :svd)
+        @test_throws ArgumentError LimitedMemoryBroyden(;
+            threshold = 0, reduction_method = Val(method)
+        )
+    end
     @test_throws ArgumentError LimitedMemoryBroyden(; reduction_method = Val(:unknown))
     @test_throws ArgumentError LimitedMemoryBroyden(; to_retain = 1)
     for r in (-1, 3)

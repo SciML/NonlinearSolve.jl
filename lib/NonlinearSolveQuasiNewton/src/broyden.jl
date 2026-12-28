@@ -141,11 +141,12 @@ function InternalAPI.solve!(
     T = eltype(u)
     @bb @. cache.dfu = fu - cache.dfu
     # Both factors of the new secant update must use the same reduced inverse.
-    if J⁻¹ isa BroydenLowRankJacobian && cache.rule isa GoodBroydenUpdateRule
-        reduce_rank!(J⁻¹, cache.rule.reduction)
+    rule = cache.rule
+    if J⁻¹ isa BroydenLowRankJacobian && rule isa GoodBroydenUpdateRule
+        reduce_rank!(J⁻¹, rule.reduction)
     end
     @bb cache.J⁻¹dfu = J⁻¹ × vec(cache.dfu)
-    if cache.rule isa GoodBroydenUpdateRule
+    if rule isa GoodBroydenUpdateRule
         # `rmul` is the row `du' * J⁻¹`. It is formed with `transpose` since the limited
         # memory operator has no complex `adjoint`.
         @bb @. cache.du_cache = conj(du)

@@ -13,8 +13,9 @@ and line search.
   - `max_resets`: the maximum number of resets to perform. Defaults to `3`.
   - `reset_tolerance`: the tolerance for the reset check. Defaults to
     `sqrt(eps(real(eltype(u))))`.
-  - `threshold`: maximum number of rank-one corrections, as a positive integer or
-    its `Val`. Defaults to `Val(10)`.
+  - `threshold`: maximum number of rank-one corrections. Defaults to `Val(10)`.
+    The `Val(:restart)` and `Val(:svd)` methods require a positive `Int` or its `Val`.
+    Scalar problems use standard Broyden without storing or reducing corrections.
   - `reduction_method`: how to make room for a new correction when storage is full.
     This preserves the initial scaling and does not count against `max_resets`.
 
@@ -24,7 +25,8 @@ and line search.
         correction before computing the new one. Requires QR and SVD support for
         the array and element types.
   - `to_retain`: number of components to keep for `Val(:svd)`, from zero to
-    `threshold - 1`. Defaults to `max(threshold - 2, 0)`.
+    `threshold - 1`. Defaults to `max(threshold - 2, 0)`. The number retained is
+    capped at the state dimension and one less than the effective storage capacity.
   - `alpha`: The initial Jacobian inverse is set to be `(αI)⁻¹`. Defaults to `nothing`
     which implies `α = max(norm(u), 1) / (2 * norm(fu))`.
 """
@@ -48,7 +50,9 @@ function LimitedMemoryBroyden(;
 end
 
 function broyden_reduction(::Val{m}, method, to_retain) where {m}
-    m isa Int && m > 0 || throw(ArgumentError(lazy"`threshold` must be a positive integer"))
+    if method isa Union{Val{:restart}, Val{:svd}} && !(m isa Int && m > 0)
+        throw(ArgumentError(lazy"`threshold` must be a positive Int"))
+    end
     if method isa Val{:svd}
         r = something(to_retain, max(m - 2, 0))
         0 ≤ r < m || throw(ArgumentError(lazy"`to_retain` must be in 0:$(m - 1)"))
