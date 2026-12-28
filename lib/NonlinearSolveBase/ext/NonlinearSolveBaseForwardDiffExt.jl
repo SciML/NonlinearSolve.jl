@@ -635,12 +635,14 @@ end
 # leaves apart.
 struct StripDual{D} end
 (::StripDual{D})(x::Dual) where {D} = ForwardDiff.value(convert(D, x))
+(::StripDual)(x) = x
 
 struct RetagDual{T, D} end
 function (::RetagDual{T, D})(x::Dual) where {T, D}
     d = convert(D, x)
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
+(::RetagDual)(x) = x
 
 function _strip_leaf_type(
         g::StripDual{Dual{Td, Vd, N_d}}, ::Type{Dual{T_t, V_t, N_t}},
@@ -789,6 +791,8 @@ struct _MapComplex{G}
     g::G
 end
 @inline (m::_MapComplex)(x::Complex{<:Dual}) = Complex(m.g(real(x)), m.g(imag(x)))
+@inline (m::_MapComplex)(x::Dual) = m.g(x)
+@inline (m::_MapComplex)(x::Number) = x
 
 function _map_duals(g::G, x::Dual, state = nothing) where {G}
     state !== nothing && (state.changes += 1)
@@ -1911,6 +1915,7 @@ function (r::_SanitizeAndRetag{T, D})(x::Dual) where {T, D}
     d = r.san(convert(D, x))
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
+(::_SanitizeAndRetag)(x) = x
 _strip_leaf_type(g::_SanitizeAndRetag{T_new, D}, ::Type{T}) where {T_new, D <: Dual, T <: Dual} =
     _retag_leaf_type(g, D, T)
 
@@ -3449,7 +3454,7 @@ function _prepare_dual_problem(prob, u0, p, d, initializealg, kwargs)
         )
         prob = _without_initialization(prob)
         did_init = true
-        success || return prob, nothing
+        success || return NonlinearSolveBase.transform_conditioned_problem(prob, kwargs), nothing
     end
     ad_prob = NonlinearSolveBase.transform_conditioned_problem(prob, kwargs)
     if _function_has_duals(ad_prob.f)
@@ -3471,6 +3476,13 @@ function _without_initialization(prob::ImmutableNonlinearProblem)
         prob.kwargs...
     )
 end
+
+@inline _can_dual_type(::Type{T}) where {T} =
+    isconcretetype(T) ? ForwardDiff.can_dual(T) : true
+@inline _can_dual_type(::Type{Dual{T, V, N}}) where {T, V, N} = _can_dual_type(V)
+@inline _can_dual_state(u::Number) = _can_dual_type(typeof(u))
+@inline _can_dual_state(u::AbstractArray) = _can_dual_type(eltype(u))
+@inline _can_dual_state(::Any) = true
 
 function InternalAPI.forwarddiff_solve(
         prob::InterceptedProblem, args...; primal::F = solve, u0 = prob.u0, p = prob.p,
@@ -3521,6 +3533,14 @@ function InternalAPI.forwarddiff_solve(
         )
     end
     sol = _run_primal(primal, solve, newprob, args...; initializealg = SciMLBase.NoInit(), kwargs...)
+    if !_can_dual_state(sol.u)
+        SciMLBase.has_initialization_data(prob.f) || return nothing
+        kw_no_pre = haskey(kwargs, :precondition) ? (; kwargs..., precondition = nothing) : kwargs
+        return _call_primal_tols(
+            primal, ad_prob, args...;
+            initializealg = SciMLBase.NoInit(), kw_no_pre...
+        )
+    end
     alg = alg_in === nothing ? sol.alg : alg_in
     return _build_dual_solution(
         ad_prob, alg, sol, ad_prob.p, newprob.p, d;
@@ -3759,6 +3779,7 @@ function _interval_secant_solve(
     else
         _run_primal(primal, solve, newprob, args...; kwargs...)
     end
+    (sol === nothing || !_can_dual_state(sol.u)) && return nothing
     u = sol.u
     u_stripped = u
     u_eval = u
@@ -3852,6 +3873,7 @@ function InternalAPI.forwarddiff_solve(
                 newprob = _primal_problem(prob_st)
                 if newprob !== nothing
                     sol = _run_primal(primal, solve, newprob, args...; kwargs...)
+                    _can_dual_state(sol.u) || return nothing
                     alg_in = extract_alg(
                         args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs
                     )
@@ -3862,6 +3884,7 @@ function InternalAPI.forwarddiff_solve(
             sol_pf = _interval_secant_solve(
                 primal, prob, d_pf, st1, st2, d_p, args...; kwargs...
             )
+            sol_pf === nothing && return nothing
             if d_t isa Dual && !(sol_pf.u isa Dual)
                 partials = zero(ForwardDiff.partials(d_t))
                 return SciMLBase.build_solution(
@@ -3895,6 +3918,7 @@ function InternalAPI.forwarddiff_solve(
     newprob === nothing &&
         return _interval_secant_solve(primal, prob, d, t1, t2, input_d, args...; kwargs...)
     sol = _run_primal(primal, solve, newprob, args...; kwargs...)
+    _can_dual_state(sol.u) || return nothing
     alg_in = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
     alg = alg_in === nothing ? sol.alg : alg_in
     return _build_dual_solution(prob, alg, sol, prob.p, newprob.p, d)

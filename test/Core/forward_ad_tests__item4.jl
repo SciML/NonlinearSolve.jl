@@ -2414,11 +2414,17 @@ end
         end
     end
     @test run_nt_dag(1) ≈ 0.25 atol = 1.0e-10
-    t_nt = @elapsed begin
-        d_nt = run_nt_dag(20)
-        @test d_nt ≈ 0.25 atol = 1.0e-10
+    @test run_nt_dag(12) ≈ 0.25 atol = 1.0e-10
+    d_dag = ForwardDiff.Dual{ForwardDiff.Tag{:dag_strip, Float64}, Float64, 1}(4.0, ForwardDiff.Partials((1.0,)))
+    n_warm = NT((true, d_dag, d_dag))
+    @test leaf_nt(NonlinearSolveBase.nodual_value(n_warm)) === 4.0
+    n_deep = NT((true, d_dag, d_dag))
+    for i in 1:25
+        n_deep = NT((iseven(i), n_deep, n_deep))
     end
-    @test t_nt < 5.0
+    t_strip = @elapsed stripped_deep = NonlinearSolveBase.nodual_value(n_deep)
+    @test leaf_nt(stripped_deep) === 4.0
+    @test t_strip < 1.0
 
     d_outer = ForwardDiff.derivative(4.0) do x
         leaf_v = Any[x]
@@ -5162,4 +5168,77 @@ end
     reinit!(cache_m; p = (v1, v1))
     @test cache_m.p[1] === cache_m.p[2]
     @test cache_m.values_p[1] === cache_m.values_p[2]
+end
+
+@testset "Mixed ArrayPartition, Complex{Dual} SimpleNewtonRaphson, and preconditioned InitialFailure" begin
+    # P1-1: mixed-eltype ArrayPartition leaf map pass-through
+    AP = NonlinearSolveBase.RecursiveArrayTools.ArrayPartition
+    d_ap = ForwardDiff.Dual{ForwardDiff.Tag{:r28_ap, Float64}, Float64, 1}(
+        2.0, ForwardDiff.Partials((1.0,))
+    )
+    ap = AP([d_ap], [3.0])
+    ap_nodual = NonlinearSolveBase.nodual_value(ap)
+    @test ap_nodual == AP([2.0], [3.0])
+
+    d_ap_nl = ForwardDiff.derivative(2.0) do x
+        p = AP([x], [3.0])
+        return solve(
+            NonlinearProblem((u, p) -> [u[1]^2 - p.x[1][1] - p.x[2][1]], [2.0], p),
+            NewtonRaphson(),
+        ).u[1]
+    end
+    @test d_ap_nl ≈ 1 / (2 * sqrt(5.0)) atol = 1.0e-10
+
+    s_ap_iv = solve(
+        IntervalNonlinearProblem((t, p) -> t^2 - p.x[1][1] - p.x[2][1], (0.0, 5.0), ap),
+        Brent(),
+    )
+    @test ForwardDiff.value(s_ap_iv.u) ≈ sqrt(5.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_ap_iv.u, 1) ≈ 1 / (2 * sqrt(5.0)) atol = 1.0e-10
+
+    dc_ap = Complex(d_ap, zero(d_ap))
+    s_ap_c = solve(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - real(p.x[1][1]) - real(p.x[2][1])],
+            [2.0],
+            AP([dc_ap], [3.0 + 0im]),
+        ),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(s_ap_c.u[1]) ≈ sqrt(5.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_ap_c.u[1], 1) ≈ 1 / (2 * sqrt(5.0)) atol = 1.0e-10
+
+    ap_mix_c = AP([dc_ap], [d_ap])
+    @test NonlinearSolveBase.nodual_value(ap_mix_c) == AP([2.0 + 0im], [2.0])
+
+    # P1-3: SimpleNewtonRaphson(autodiff = AutoFiniteDiff()) with real u0 and Complex{Dual} p
+    d_c = ForwardDiff.Dual{ForwardDiff.Tag{:r28_c, Float64}, Float64, 1}(
+        2.0, ForwardDiff.Partials((1.0,))
+    )
+    dc = Complex(d_c, zero(d_c))
+    prob_c = NonlinearProblem((u, p) -> u^2 - p, 1.0, dc)
+    sol_c = solve(prob_c, SimpleNewtonRaphson(; autodiff = NonlinearSolveBase.ADTypes.AutoFiniteDiff()))
+    @test sol_c.retcode == SciMLBase.ReturnCode.Success
+    @test ForwardDiff.value(real(sol_c.u)) ≈ sqrt(2.0) atol = 1.0e-8
+    @test ForwardDiff.value(imag(sol_c.u)) ≈ 0.0 atol = 1.0e-8
+    @test ForwardDiff.partials(real(sol_c.u), 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-8
+    @test ForwardDiff.partials(imag(sol_c.u), 1) ≈ 0.0 atol = 1.0e-8
+
+    # P2-1: InitialFailure with precondition evaluates preconditioned residual
+    initprob_p = NonlinearProblem((u, _) -> [u[1]^2 + 1.0], [1.0])
+    data_p = SciMLBase.OverrideInitData(initprob_p, nothing, nothing, nothing)
+    fn_p = NonlinearFunction((u, p) -> [u[1]^2 - p.a]; initialization_data = data_p)
+    pre_p(fu, u, p) = 10.0 .* fu
+    s_primal_p = solve(
+        NonlinearProblem(fn_p, [1.0], (; a = 2.0)),
+        NewtonRaphson(); precondition = pre_p, maxiters = 5,
+    )
+    s_dual_p = solve(
+        NonlinearProblem(fn_p, [1.0], (; a = d_c)),
+        NewtonRaphson(); precondition = pre_p, maxiters = 5,
+    )
+    @test s_primal_p.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test s_dual_p.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test s_primal_p.resid ≈ [-10.0] atol = 1.0e-10
+    @test s_dual_p.resid ≈ s_primal_p.resid atol = 1.0e-10
 end

@@ -866,3 +866,41 @@ end
     @test ds isa Float64
     @test ds ≈ 0.25 atol = 1.0e-8
 end
+
+@testset "Muller complex root from real tspan or Complex{Dual} p" begin
+    d = ForwardDiff.Dual{ForwardDiff.Tag{:r28_muller, Float64}, Float64, 1}(
+        1.0, ForwardDiff.Partials((1.0,))
+    )
+    dc = Complex(d, zero(d))
+
+    for alg in (Muller(), Muller(0.2))
+        s1 = solve(IntervalNonlinearProblem((t, p) -> t^2 + p + 0im, (-1.0, 1.0), d), alg)
+        @test s1.retcode == SciMLBase.ReturnCode.Success
+        @test ForwardDiff.value(real(s1.u)) ≈ 0.0 atol = 1.0e-8
+        @test ForwardDiff.value(imag(s1.u)) ≈ 1.0 atol = 1.0e-8
+        @test ForwardDiff.partials(imag(s1.u), 1) ≈ 0.5 atol = 1.0e-8
+    end
+
+    for p in (dc, (; a = dc))
+        fn = p isa NamedTuple ? ((t, q) -> t^2 + q.a) : ((t, q) -> t^2 + q)
+        s2 = solve(IntervalNonlinearProblem(fn, (-1.0, 1.0), p), Muller())
+        @test s2.retcode == SciMLBase.ReturnCode.Success
+        @test ForwardDiff.value(real(s2.u)) ≈ 0.0 atol = 1.0e-8
+        @test ForwardDiff.value(imag(s2.u)) ≈ 1.0 atol = 1.0e-8
+        @test ForwardDiff.partials(imag(s2.u), 1) ≈ 0.5 atol = 1.0e-8
+    end
+
+    dt_lo = ForwardDiff.Dual{ForwardDiff.Tag{:r28_muller, Float64}, Float64, 1}(
+        -1.0, ForwardDiff.Partials((0.0,))
+    )
+    dt_hi = ForwardDiff.Dual{ForwardDiff.Tag{:r28_muller, Float64}, Float64, 1}(
+        1.0, ForwardDiff.Partials((0.0,))
+    )
+    s3 = solve(
+        IntervalNonlinearProblem((t, _) -> t^2 + d + 0im, (dt_lo, dt_hi)), Muller()
+    )
+    @test s3.retcode == SciMLBase.ReturnCode.Success
+    @test ForwardDiff.value(real(s3.u)) ≈ 0.0 atol = 1.0e-8
+    @test ForwardDiff.value(imag(s3.u)) ≈ 1.0 atol = 1.0e-8
+    @test ForwardDiff.partials(imag(s3.u), 1) ≈ 0.5 atol = 1.0e-8
+end
