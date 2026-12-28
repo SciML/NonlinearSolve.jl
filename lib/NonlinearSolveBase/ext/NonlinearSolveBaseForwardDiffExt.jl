@@ -549,7 +549,7 @@ end
     Base.ReshapedArray, PermutedDimsArray,
     LinRange, UnitRange, StepRangeLen, StepRange,
 } ||
-    (x isa SubArray && (_is_structured_array(parent(x)) || eltype(x) <: Union{Dual, Complex{<:Dual}})) ||
+    x isa SubArray ||
     _is_sparse_csc(x) ||
     _is_sparse_vec(x)
 
@@ -974,7 +974,29 @@ function _map_permuted_dims(g::G, x::PermutedDimsArray, state) where {G}
 end
 
 function _map_subarray(g::G, x::SubArray, state) where {G}
+    _static_dual_type(x) === Any && !_has_duals(x) && return x
     p = parent(x)
+    if g isa StripDual
+        D = typeof(g).parameters[1]
+        d_p = _dual_zero(p)
+        if d_p isa _UnorderableDual || (d_p isa Dual && !_same_tag(zero(D), d_p))
+            st = state === nothing ? _MapState() : state
+            tmp = similar(Array{Real <: eltype(x) ? eltype(x) : Any}, axes(x))
+            changed = false
+            for i in eachindex(x)
+                isassigned(x, i) || continue
+                v = x[i]
+                nv = _map_duals(g, v, st)
+                tmp[i] = nv
+                changed |= nv !== v
+            end
+            !changed && !(
+                !(Real <: eltype(x)) && _strip_type(g, eltype(x)) !== eltype(x)
+            ) && return x
+            out = Real <: eltype(x) ? tmp : _narrow_array(tmp, tmp, _strip_type(g, eltype(x)))
+            return view(out, ntuple(_ -> (:), ndims(out))...)
+        end
+    end
     p_new = _map_duals(g, p, state)
     return p_new === p ? x : view(p_new, x.indices...)
 end
@@ -1071,17 +1093,46 @@ function _strip_tag_cleared(g, out)
     return !(d_out isa Dual && _same_tag(zero(D), d_out))
 end
 
+function _has_non_elem_fields(@nospecialize(x::AbstractArray))
+    T = typeof(x)
+    nf = fieldcount(T)
+    nf <= 1 && return false
+    E = eltype(x)
+    for i in 1:nf
+        fieldtype(T, i) === E || return true
+    end
+    return false
+end
+
+function _is_array_partition(x)
+    return nameof(typeof(x)) === :ArrayPartition && hasfield(typeof(x), :x)
+end
+
+function _is_vector_of_array(x)
+    return nameof(typeof(x)) === :VectorOfArray && hasfield(typeof(x), :u)
+end
+
+function _is_self_aliasing_portion_buf(x, buf)
+    buf === x && return true
+    buf isa Base.ReshapedArray && parent(buf) === x && return true
+    buf isa SubArray && parent(buf) === x && return true
+    return false
+end
+
 function _accept_custom_mapped(g, x, out)
-    return typeof(out).name.wrapper === typeof(x).name.wrapper && _strip_tag_cleared(g, out)
+    _strip_tag_cleared(g, out) || return false
+    typeof(out).name.wrapper === typeof(x).name.wrapper && return true
+    x isa AbstractArray && !_has_non_elem_fields(x) && return true
+    return false
 end
 
 function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     if !_is_builtin_array(x)
-        if SciMLStructures.isscimlstructure(x)
+        if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
             sciml_out = _map_sciml(g, x, state)
-            if sciml_out !== x
-                return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
+            if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
+                return sciml_out
             end
         end
         if state !== nothing && ismutable(x) && haskey(state.memo, x)
@@ -1090,6 +1141,15 @@ function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
             return cached
         end
         out = isbitstype(eltype(x)) ? map(g, x) : _map_nonbits_dual_array(g, x)
+        if typeof(out).name.wrapper !== typeof(x).name.wrapper &&
+                isbitstype(eltype(x)) && ismutable(x) && ArrayInterface.can_setindex(x)
+            R = typeof(g(zero(eltype(x))))
+            sim = similar(x, R)
+            if typeof(sim).name.wrapper === typeof(x).name.wrapper && size(sim) == size(x)
+                map!(g, sim, x)
+                out = sim
+            end
+        end
         if !_accept_custom_mapped(g, x, out)
             state !== nothing && ismutable(x) && (state.memo[x] = x)
             return x
@@ -1174,10 +1234,10 @@ function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     mg = _MapComplex(g)
     if !_is_builtin_array(x)
-        if SciMLStructures.isscimlstructure(x)
+        if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
             sciml_out = _map_sciml(g, x, state)
-            if sciml_out !== x
-                return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
+            if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
+                return sciml_out
             end
         end
         if state !== nothing && ismutable(x) && haskey(state.memo, x)
@@ -1186,6 +1246,15 @@ function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {
             return cached
         end
         out = isbitstype(D) ? map(mg, x) : _map_nonbits_complex_dual_array(g, x)
+        if typeof(out).name.wrapper !== typeof(x).name.wrapper &&
+                isbitstype(D) && ismutable(x) && ArrayInterface.can_setindex(x)
+            R = Complex{typeof(g(zero(D)))}
+            sim = similar(x, R)
+            if typeof(sim).name.wrapper === typeof(x).name.wrapper && size(sim) == size(x)
+                map!(mg, sim, x)
+                out = sim
+            end
+        end
         if !_accept_custom_mapped(g, x, out)
             state !== nothing && ismutable(x) && (state.memo[x] = x)
             return x
@@ -1276,10 +1345,10 @@ end
 function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     _is_structured_array(x) && return _map_structured_array(g, x, state)
-    if !_is_builtin_array(x) && SciMLStructures.isscimlstructure(x)
+    if !_is_builtin_array(x) && !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
         sciml_out = _map_sciml(g, x, state)
-        if sciml_out !== x
-            return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
+        if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
+            return sciml_out
         end
     end
     !_is_dense_indexable(x) && Real <: eltype(x) && !_has_duals(x) && return x
@@ -1908,7 +1977,8 @@ end
 function _map_portion(g::G, x, portion::S, state) where {G, S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(x)}) || return x
     buf, repack, _ = SciMLStructures.canonicalize(portion, x)
-    (buf === nothing || buf === x || !_has_duals(buf)) && return x
+    (buf === nothing || _is_self_aliasing_portion_buf(x, buf) || !_has_duals(buf)) &&
+        return x
     mapped = _map_duals(g, buf, state)
     if hasmethod(SciMLStructures.replace, Tuple{S, typeof(x), typeof(mapped)})
         return SciMLStructures.replace(portion, x, mapped)
@@ -3190,8 +3260,15 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
             end
         end
     end
-    arr = reshape(collect(p), parent_dims...)
-    lifted_parent = _lift_to_dual_p(parent(template), arr, st)
+    pt = parent(template)
+    arr = if pt isa StaticArray && Tuple(parent_dims) != size(pt)
+        buf = zeros(eltype(p), size(pt)...)
+        copyto!(view(buf, new_inds...), p)
+        buf
+    else
+        reshape(collect(p), parent_dims...)
+    end
+    lifted_parent = _lift_to_dual_p(pt, arr, st)
     return view(lifted_parent, new_inds...)
 end
 
@@ -3466,6 +3543,10 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         return convert(T, p)
     elseif template isa Complex{<:Dual} && p isa Number
         return convert(T, p)
+    elseif _is_array_partition(template) && _is_array_partition(p)
+        return T.name.wrapper(_lift_to_dual_p(getfield(template, :x), getfield(p, :x), st))
+    elseif _is_vector_of_array(template) && _is_vector_of_array(p)
+        return T.name.wrapper(_lift_to_dual_p(getfield(template, :u), getfield(p, :u), st))
     elseif !_is_builtin_dict(template) && !_is_builtin_array(template) &&
             !_is_structured_array(template) &&
             SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
@@ -3713,7 +3794,10 @@ function _lift_portion(template, p, portion::S, st::_LiftState) where {S}
     tbuf = SciMLStructures.canonicalize(portion, template)[1]
     pbuf, repack, _ = SciMLStructures.canonicalize(portion, p)
     (tbuf === nothing || pbuf === nothing) && return p
-    (tbuf === template && pbuf === p) && return p
+    (
+        _is_self_aliasing_portion_buf(template, tbuf) ||
+            _is_self_aliasing_portion_buf(p, pbuf)
+    ) && return p
     typeof(pbuf) === typeof(tbuf) && return p
     _has_duals(tbuf) || return p
     lifted = _lift_to_dual_p(tbuf, pbuf, st)
@@ -4442,30 +4526,35 @@ _native_parameter_tag(::Dual{ForwardDiff.Tag{F, V}, V}) where {F, V <: AbstractF
 
 _supports_native_dual_stepping(::Nothing) = false
 _supports_native_dual_stepping(::NonlinearSolvePolyAlgorithm) = false
-_supports_native_dual_stepping(alg) = !hasfield(typeof(alg), :update_rule)
+@generated _supports_native_dual_stepping(alg) = !hasfield(alg, :update_rule)
 
-function _has_custom_linsolve(alg)
-    alg === nothing && return false
-    T = typeof(alg)
-    hasfield(T, :linsolve) && getfield(alg, :linsolve) !== nothing && return true
-    hasfield(T, :descent) && _has_custom_linsolve(getfield(alg, :descent)) && return true
-    hasfield(T, :newton_descent) && _has_custom_linsolve(getfield(alg, :newton_descent)) && return true
-    hasfield(T, :alg) && _has_custom_linsolve(getfield(alg, :alg)) && return true
-    return false
+_has_custom_linsolve(::Nothing) = false
+@generated function _has_custom_linsolve(alg)
+    checks = Expr[]
+    hasfield(alg, :linsolve) && push!(checks, :(getfield(alg, :linsolve) !== nothing))
+    for fname in (:descent, :newton_descent, :alg)
+        hasfield(alg, fname) &&
+            push!(checks, :(_has_custom_linsolve(getfield(alg, $(QuoteNode(fname))))))
+    end
+    return isempty(checks) ? false : foldr((a, b) -> :($a || $b), checks)
 end
 
-function _has_custom_ad_tag(alg)
-    alg === nothing && return false
-    T = typeof(alg)
-    if hasfield(T, :autodiff)
-        ad = getfield(alg, :autodiff)
-        ad isa AutoForwardDiff && ad.tag !== nothing && return true
+_has_custom_ad_tag(::Nothing) = false
+@generated function _has_custom_ad_tag(alg)
+    checks = Expr[]
+    hasfield(alg, :autodiff) && push!(
+        checks,
+        :(
+            let ad = getfield(alg, :autodiff)
+                ad isa AutoForwardDiff && ad.tag !== nothing
+            end
+        ),
+    )
+    for fname in (:descent, :newton_descent, :alg)
+        hasfield(alg, fname) &&
+            push!(checks, :(_has_custom_ad_tag(getfield(alg, $(QuoteNode(fname))))))
     end
-    hasfield(T, :descent) && _has_custom_ad_tag(getfield(alg, :descent)) && return true
-    hasfield(T, :newton_descent) && _has_custom_ad_tag(getfield(alg, :newton_descent)) &&
-        return true
-    hasfield(T, :alg) && _has_custom_ad_tag(getfield(alg, :alg)) && return true
-    return false
+    return isempty(checks) ? false : foldr((a, b) -> :($a || $b), checks)
 end
 
 # `init` requires a `u0`, so `IntervalNonlinearProblem` only supports `solve`. Duals only in
@@ -4518,8 +4607,9 @@ function InternalAPI.forwarddiff_init(
         )
     end
     unbounded = !hasproperty(ad_prob, :lb) || (ad_prob.lb === nothing && ad_prob.ub === nothing)
-    has_custom_linsolve = _has_custom_linsolve(alg_in)
-    has_custom_ad_tag = _has_custom_ad_tag(alg_in)
+    supports_native = _supports_native_dual_stepping(alg_in)
+    has_custom_linsolve = supports_native && _has_custom_linsolve(alg_in)
+    has_custom_ad_tag = supports_native && _has_custom_ad_tag(alg_in)
     E_u0 = eltype(newprob.u0)
     target_dual = E_u0 <: Dual ? _safe_promote_dual(E_u0, typeof(d)) :
         promote_type(E_u0, typeof(d))
@@ -4538,7 +4628,7 @@ function InternalAPI.forwarddiff_init(
         (eltype(ad_prob.u0) === target_dual || eltype(SciMLBase.promote_u0(ad_prob.u0, ad_prob.p, nothing)) === target_dual) &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
-        _supports_native_dual_stepping(alg_in)
+        supports_native
     if native
         # Prime `T_param` before `T_jac` so `tagcount` orders `T_param ≺ T_jac`.
         T_param = _dual_tag(d)

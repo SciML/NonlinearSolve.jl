@@ -421,7 +421,9 @@ end
 @noinline function _singular_static_sensitivity_solve(
         A::StaticArray, B::StaticArray, ::Type{S}
     ) where {S}
-    z_fb = if eltype(A) <: Union{Float32, Float64, ComplexF32, ComplexF64}
+    z_fb = if eltype(S) <: Union{Float32, Float64, ComplexF32, ComplexF64} &&
+            eltype(A) <: Union{Float32, Float64, ComplexF32, ComplexF64} &&
+            eltype(B) <: Union{Float32, Float64, ComplexF32, ComplexF64}
         if Utils.is_extension_loaded(Val(:LinearSolve))
             implicit_sensitivity_solve(Array(A), Array(B))
         else
@@ -468,11 +470,14 @@ function implicit_sensitivity_solve(A::StaticArray, B::StaticArray)
         A \ B
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
-        return if Utils.is_extension_loaded(Val(:LinearSolve))
-            implicit_sensitivity_solve(Array(A), Array(B))
-        else
-            LinearAlgebra.pinv(Array(A)) * Array(B)
+        T = typeof(one(eltype(A)) \ one(eltype(B)))
+        S_static = B isa AbstractVector ? SVector{size(A, 2), T} :
+            SMatrix{size(A, 2), size(B, 2), T}
+        res = _singular_static_sensitivity_solve(A, B, S_static)
+        if ismutable(B) && eltype(B) === T && size(res) == size(B)
+            return typeof(B)(res)
         end
+        return res
     end
     (!all(isfinite, B) || all(isfinite, z)) && return z
     return _singular_static_sensitivity_solve(A, B, typeof(z))

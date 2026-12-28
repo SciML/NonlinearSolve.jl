@@ -6021,3 +6021,108 @@ Base.get(m::_R33MetaDict, k, default) = get(m.d, k, default)
     zb = NonlinearSolveBase.implicit_sensitivity_solve(SA[db db; db db], SA[one(db); one(db)])
     @test all(z -> isapprox(z, BigFloat(1) / 4; atol = BigFloat("1e-60")), zb)
 end
+
+@testset "R34: VectorOfArray/DiffEqArray, ArrayPartition, SubArray, mixed/MMatrix sensitivity, lift_subarray" begin
+    RAT = NonlinearSolveBase.RecursiveArrayTools
+    D = ForwardDiff.Dual{typeof(ForwardDiff.Tag(:r34, Float64)), Float64, 1}
+    d(x, dx = 1.0) = D(x, ForwardDiff.Partials((dx,)))
+
+    # P0-1: 2D+ AbstractArray with default SciMLStructures fallback (VectorOfArray, DiffEqArray)
+    va = RAT.VectorOfArray([[d(2.0)], [d(1.0)]])
+    va_s = NonlinearSolveBase.nodual_value(va)
+    @test va_s isa RAT.VectorOfArray
+    @test va_s[1, 1] === 2.0
+    @test va_s[1, 2] === 1.0
+
+    u_exact = [cbrt(2.0)]
+    du_va = ForwardDiff.derivative(2.0) do x
+        p = RAT.VectorOfArray([[x], [1.0]])
+        return solve(
+            NonlinearProblem{false}((u, p) -> [u[1]^3 - p.u[1][1]], u_exact, p), Broyden(),
+        ).u[1]
+    end
+    @test du_va ≈ 1 / (3 * cbrt(2.0)^2) atol = 1.0e-10
+
+    da = RAT.DiffEqArray([[d(2.0)], [d(3.0)]], [0.0, 1.0])
+    da_s = NonlinearSolveBase.nodual_value(da)
+    @test da_s === da
+
+    FDExt = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    va_l = FDExt._lift_to_dual_p(va, RAT.VectorOfArray([[4.0], [5.0]]))
+    @test va_l isa RAT.VectorOfArray
+    @test ForwardDiff.value(va_l[1, 1]) === 4.0
+    @test ForwardDiff.value(va_l[1, 2]) === 5.0
+    @test ForwardDiff.partials(va_l[1, 1], 1) == 0.0
+
+    # P0-2: ArrayPartition stripping, Broyden exact root, and mixed-eltype reinit! lifting
+    ap_same = RAT.ArrayPartition([d(3.0)], [d(1.0)])
+    ap_mix = RAT.ArrayPartition([d(3.0)], [1.0])
+    @test NonlinearSolveBase.nodual_value(ap_same) == RAT.ArrayPartition([3.0], [1.0])
+    @test NonlinearSolveBase.nodual_value(ap_mix) == RAT.ArrayPartition([3.0], [1.0])
+    du_ap = ForwardDiff.derivative(2.0) do x
+        return solve(
+            NonlinearProblem{false}(
+                (u, p) -> [u[1]^3 - p.x[1][1]], u_exact, RAT.ArrayPartition([x], [x]),
+            ),
+            Broyden(),
+        ).u[1]
+    end
+    @test du_ap ≈ 1 / (3 * cbrt(2.0)^2) atol = 1.0e-10
+    ap_l = FDExt._lift_to_dual_p(ap_same, RAT.ArrayPartition([4.0], [2.0]))
+    @test ap_l == RAT.ArrayPartition([d(4.0, 0.0)], [d(2.0, 0.0)])
+    ap_mix_l = FDExt._lift_to_dual_p(ap_mix, RAT.ArrayPartition([4.0], [2.0]))
+    @test ap_mix_l isa RAT.ArrayPartition
+    @test ap_mix_l.x[1] == [d(4.0, 0.0)]
+    @test ap_mix_l.x[2] == [2.0] && eltype(ap_mix_l.x[2]) === Float64
+
+    # P0-3: SubArray with Any / Union / Tuple element types and out-of-view tag mismatch
+    for v in (
+            view(Any[d(3.0)], 1:1),
+            view(Union{Float64, D}[d(3.0)], 1:1),
+            view([(d(3.0), 1.0)], 1:1),
+        )
+        vs = NonlinearSolveBase.nodual_value(v)
+        @test vs[1] == (v[1] isa Tuple ? (3.0, 1.0) : 3.0)
+    end
+    du_sub = ForwardDiff.derivative(2.0) do x
+        v = view(Union{Float64, typeof(x)}[x], 1:1)
+        return solve(NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], u_exact, v), Broyden()).u[1]
+    end
+    @test du_sub ≈ 1 / (3 * cbrt(2.0)^2) atol = 1.0e-10
+
+    D_other = ForwardDiff.Dual{typeof(ForwardDiff.Tag(:r34_other, Float64)), Float64, 1}
+    v_mixed = view(Any[d(3.0), D_other(5.0, ForwardDiff.Partials((1.0,)))], 1:1)
+    @test NonlinearSolveBase.nodual_value(v_mixed)[1] === 3.0
+
+    # P1-2: mixed Float64 / BigFloat singular SMatrix and 4x4 singular MMatrix{BigFloat}
+    z_mix = NonlinearSolveBase.implicit_sensitivity_solve(
+        SMatrix{2, 2, Float64}(1, 2, 2, 4), SVector{2, BigFloat}(1, 2),
+    )
+    @test z_mix isa SVector{2, BigFloat}
+    @test isapprox(z_mix, SVector{2, BigFloat}(BigFloat(1) / 5, BigFloat(2) / 5); atol = BigFloat("1e-60"))
+
+    z_mm = NonlinearSolveBase.implicit_sensitivity_solve(
+        MMatrix{4, 4, BigFloat}([1 2 0 0; 2 4 0 0; 0 0 1 0; 0 0 0 1]),
+        MVector{4, BigFloat}([1, 2, 3, 4]),
+    )
+    @test z_mm isa MVector{4, BigFloat}
+    @test isapprox(
+        z_mm,
+        MVector{4, BigFloat}([BigFloat(1) / 5, BigFloat(2) / 5, BigFloat(3), BigFloat(4)]);
+        atol = BigFloat("1e-60"),
+    )
+
+    # P2-1: _lift_subarray when parent(template) is a larger StaticArray
+    sv_sub = view(SA[d(3.0), d(4.0), d(5.0)], 1:2)
+    c_sub = init(
+        NonlinearProblem{false}((u, p) -> u .^ 3 .+ u .- p, [1.0, 1.0], sv_sub), Broyden(),
+    )
+    solve!(c_sub)
+    SciMLBase.reinit!(c_sub; p = [2.0, 3.0])
+    sol_sub = solve!(c_sub)
+    @test sol_sub.retcode == SciMLBase.ReturnCode.Success
+    @test ForwardDiff.value(sol_sub.u[1])^3 + ForwardDiff.value(sol_sub.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(sol_sub.u[2])^3 + ForwardDiff.value(sol_sub.u[2]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_sub.u[1], 1) == 0.0
+    @test ForwardDiff.partials(sol_sub.u[2], 1) == 0.0
+end
