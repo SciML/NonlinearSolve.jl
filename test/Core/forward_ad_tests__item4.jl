@@ -5340,3 +5340,111 @@ end
     end
     @test d_us ≈ 0.25 atol = 1.0e-10
 end
+
+@testset "StepRange stripping, mixed StepRangeLen, and Union container reinit!" begin
+    # P0-1: StepRange with Dual endpoints/steps
+    d_sr_flat = ForwardDiff.derivative(1.0) do x
+        return solve(NonlinearProblem{false}((u, p) -> u .- sum(p), [1.0], 0:x:4), NewtonRaphson()).u[1]
+    end
+    @test d_sr_flat ≈ 10.0 atol = 1.0e-10
+
+    d_sr_struct = ForwardDiff.derivative(1.0) do x
+        return solve(
+            NonlinearProblem{false}((u, p) -> u .- sum(p.r), [1.0], (; r = x:1:5)),
+            NewtonRaphson(),
+        ).u[1]
+    end
+    @test d_sr_struct ≈ 5.0 atol = 1.0e-10
+
+    d_sr_iv = ForwardDiff.derivative(1.0) do x
+        return solve(
+            IntervalNonlinearProblem{false}((u, p) -> u - sum(p), (0.0, 20.0), 0:x:4),
+            Brent(),
+        ).u
+    end
+    @test d_sr_iv ≈ 10.0 atol = 1.0e-10
+
+    # P1-1: mixed Float64/Dual StepRangeLen reinit!
+    d_mix = ForwardDiff.Dual{ForwardDiff.Tag{:r30_rng, Float64}, Float64, 1}(
+        1.0, ForwardDiff.Partials((1.0,))
+    )
+    c_m1 = init(
+        NonlinearProblem{false}((u, p) -> u .- sum(p), [1.0], StepRangeLen(0.0, d_mix, 5)),
+        NewtonRaphson(),
+    )
+    solve!(c_m1)
+    reinit!(c_m1, [1.0]; p = StepRangeLen(0.0, 2.0, 5))
+    s_m1 = solve!(c_m1)
+    @test ForwardDiff.value(s_m1.u[1]) ≈ 20.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_m1.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    reinit!(c_m1, [1.0]; p = 0.0:2.0:8.0)
+    s_m1b = solve!(c_m1)
+    @test ForwardDiff.value(s_m1b.u[1]) ≈ 20.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_m1b.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    c_m2 = init(
+        NonlinearProblem{false}((u, p) -> u .- sum(p), [1.0], StepRangeLen(d_mix, 0.5, 5)),
+        NewtonRaphson(),
+    )
+    solve!(c_m2)
+    reinit!(c_m2, [1.0]; p = StepRangeLen(2.0, 0.5, 5))
+    s_m2 = solve!(c_m2)
+    @test ForwardDiff.value(s_m2.u[1]) ≈ 15.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_m2.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    # P1-2: Union-typed numeric containers on reinit!
+    d_u = ForwardDiff.Dual{ForwardDiff.Tag{:r30_u, Float64}, Float64, 1}(
+        2.0, ForwardDiff.Partials((1.0,))
+    )
+    p1 = Union{Int, typeof(d_u)}[2, d_u]
+    c1 = init(NonlinearProblem{false}((u, p) -> u .- p[1] * p[2], [1.0], p1), NewtonRaphson())
+    solve!(c1)
+    reinit!(c1, [1.0]; p = Union{Int, Float64}[2, 4.0])
+    s1 = solve!(c1)
+    @test ForwardDiff.value(s1.u[1]) ≈ 8.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s1.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    Tx = typeof(ForwardDiff.Tag(:r30_tx, Float64))
+    Ty = typeof(ForwardDiff.Tag(:r30_ty, ForwardDiff.Dual{Tx, Float64, 1}))
+    dx = ForwardDiff.Dual{Tx}(2.0, 1.0)
+    dxy = dx * ForwardDiff.Dual{Ty}(3.0, 1.0)
+    c2 = init(
+        NonlinearProblem{false}((u, p) -> u .^ 2 .- p[1], [1.5], Union{Float64, typeof(dxy)}[dxy]),
+        NewtonRaphson(),
+    )
+    solve!(c2)
+    reinit!(c2, [1.5]; p = [dx + 1.0])
+    s2 = solve!(c2)
+    @test ForwardDiff.value(ForwardDiff.value(s2.u[1])) ≈ sqrt(3.0) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(s2.u[1]), 1) ≈ 1 / (2 * sqrt(3.0)) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s2.u[1], 1)) ≈ 0.0 atol = 1.0e-10
+
+    p3 = (; x = d_u, dict = Dict{Symbol, Union{Int, typeof(d_u)}}(:n => 1))
+    c3 = init(
+        NonlinearProblem{false}(
+            (u, p) -> u .- p.x .- get(p.dict, :a, p.dict[:n]), [1.0], p3
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c3)
+    reinit!(c3, [1.0]; p = (; x = 3.0, dict = Dict{Symbol, Union{Int, Float64}}(:n => 1, :a => 2.5)))
+    s3 = solve!(c3)
+    @test ForwardDiff.value(s3.u[1]) ≈ 5.5 atol = 1.0e-10
+    @test ForwardDiff.partials(s3.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    # Empty Union-eltype Vector and ImmutableDict templates
+    c4 = init(
+        NonlinearProblem{false}(
+            (u, p) -> u .- p.x .- (isempty(p.v) ? 0.0 : p.v[1]),
+            [1.0],
+            (; x = d_u, v = Union{Int, typeof(d_u)}[]),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c4)
+    reinit!(c4, [1.0]; p = (; x = 3.0, v = Union{Int, Float64}[2.5]))
+    s4 = solve!(c4)
+    @test ForwardDiff.value(s4.u[1]) ≈ 5.5 atol = 1.0e-10
+    @test ForwardDiff.partials(s4.u[1], 1) ≈ 0.0 atol = 1.0e-10
+end

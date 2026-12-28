@@ -963,8 +963,11 @@ function _map_range(g::G, x::StepRange, state) where {G}
     s_new = _map_duals(g, x.start, state)
     st_new = _map_duals(g, x.step, state)
     e_new = _map_duals(g, x.stop, state)
-    return (s_new === x.start && st_new === x.step && e_new === x.stop) ? x :
-        StepRange(s_new, st_new, e_new)
+    (s_new === x.start && st_new === x.step && e_new === x.stop) && return x
+    if s_new isa AbstractFloat || st_new isa AbstractFloat || e_new isa AbstractFloat
+        return StepRangeLen(s_new, st_new, length(x))
+    end
+    return StepRange(s_new, st_new, e_new)
 end
 
 function _map_structured_array(g::G, x, state) where {G}
@@ -3052,6 +3055,28 @@ function _lift_compatible(tv, v)
         (typeof(tv) === typeof(v) && !(v isa Number))
 end
 
+function _find_union_dual_target(::Type{V}, v) where {V}
+    if V isa Union
+        t_a = _find_union_dual_target(V.a, v)
+        t_a !== Nothing && return t_a
+        return _find_union_dual_target(V.b, v)
+    end
+    if isconcretetype(V)
+        v isa Complex && V <: Complex{<:Dual} && return V
+        v isa Dual && V <: Dual && _safe_promote_dual(V, typeof(v)) === V && return V
+        v isa Real && !(v isa Dual) && V <: Dual && return V
+    end
+    return Nothing
+end
+
+function _convert_leaf_target(::Type{V}, v) where {V}
+    if V isa Union && v isa Number
+        D = _find_union_dual_target(V, v)
+        D !== Nothing && return convert(D, v)
+    end
+    return convert(V, v)
+end
+
 function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
     if haskey(template, k)
         tv = template[k]
@@ -3063,7 +3088,7 @@ function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
     for tv in values(template)
         _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
     end
-    return convert(V, v)
+    return _convert_leaf_target(V, v)
 end
 
 function _lift_array_elem(
@@ -3081,7 +3106,7 @@ function _lift_array_elem(
         tv = template[j]
         _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
     end
-    return convert(V, v)
+    return _convert_leaf_target(V, v)
 end
 
 function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T}
@@ -3221,22 +3246,27 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         R = typeof(template.ref)
         S = typeof(template.step)
         ref_v = _is_twice_precision_type(R) ?
-            R(convert(E, first(p))) : convert(R, convert(E, first(p)))
+            R(convert(typeof(getfield(template.ref, :hi)), first(p))) : convert(R, first(p))
         step_v = _is_twice_precision_type(S) ?
-            S(convert(E, step(p))) : convert(S, convert(E, step(p)))
+            S(convert(typeof(getfield(template.step, :hi)), step(p))) : convert(S, step(p))
         return StepRangeLen{E, R, S, typeof(template.len)}(ref_v, step_v, length(p), 1)
     elseif template isa StepRange && p isa AbstractRange
         E = eltype(T)
         S = typeof(template.step)
-        return StepRange{E, S}(
-            convert(E, first(p)), convert(S, convert(E, step(p))), convert(E, last(p))
-        )
+        return StepRange{E, S}(convert(E, first(p)), convert(S, step(p)), convert(E, last(p)))
     elseif template isa AbstractArray
-        if eltype(T) <: Number
-            out = convert(T, p)
+        if isconcretetype(eltype(T)) && eltype(T) <: Number
+            out = if !(T <: Union{Array, StaticArray}) && p isa AbstractArray &&
+                    !(p isa Union{SubArray, Base.ReshapedArray, PermutedDimsArray}) &&
+                    typeof(p).name.wrapper === T.name.wrapper
+                mapped = map(_ConvertEltype{eltype(T)}(), p)
+                mapped isa T ? mapped : convert(T, p)
+            else
+                convert(T, p)
+            end
             ismutable(p) && ismutable(out) && (st.memo[(T, p)] = out)
             return out
-        elseif p isa AbstractArray && !isempty(template)
+        elseif p isa AbstractArray
             if ismutable(p) && ArrayInterface.can_setindex(p)
                 out = similar(p, eltype(T))
                 st.memo[(T, p)] = out
