@@ -81,8 +81,13 @@ function reduce_rank!(J::BroydenLowRankJacobian, to_retain::Int)
         # the full inverse. The stored right factor is transposed, not conjugated.
         Q, R = LinearAlgebra.qr(J.Vᵀ)
         F = LinearAlgebra.svd(J.U * transpose(R))
+        # On Julia 1.10, AbstractQ pads a transposed view using scalar indexing.
+        # Materialize it on the same backend before updating either cached factor.
+        rhs = similar(F.U, size(F.Vt, 2), r)
+        @views rhs .= transpose(F.Vt[1:r, :])
+        right = Q * rhs
         @views J.U[:, 1:r] .= F.U[:, 1:r] .* transpose(F.S[1:r])
-        @views J.Vᵀ[:, 1:r] .= Q * transpose(F.Vt[1:r, :])
+        @views J.Vᵀ[:, 1:r] .= right
     end
     J.idx = r
     return

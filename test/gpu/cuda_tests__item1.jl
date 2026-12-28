@@ -58,4 +58,20 @@ if CUDA.functional()
             @test norm(A * sol.u + b) < 1.0f-4
         end
     end
+
+    @testset "LimitedMemoryBroyden SVD at capacity" begin
+        p = [2.0, 3.0, 4.0, 5.0]
+        prob = NonlinearProblem((u, p) -> u .^ 2 .- p, CUDA.ones(Float64, 4), CuArray(p))
+        alg = LimitedMemoryBroyden(;
+            threshold = 2, reduction_method = Val(:svd), to_retain = 1, alpha = 3.0
+        )
+        cache = init(prob, alg; abstol = 1.0e-10)
+        for rank in (1, 2, 2)
+            SciMLBase.step!(cache)
+            @test cache.J.idx == rank
+        end
+        sol = solve!(cache)
+        @test SciMLBase.successful_retcode(sol)
+        @test Array(sol.u) ≈ sqrt.(p)
+    end
 end
