@@ -4423,3 +4423,121 @@ end
     @test ForwardDiff.value(sol.u[1]) ≈ 2.0 atol = 1.0e-10
     @test ForwardDiff.partials(sol.u[1], 1) ≈ 1.0 atol = 1.0e-10
 end
+
+@testset "Nested AD merging same-tag Dual bounds with shallower p" begin
+    d_nt = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            prob = NonlinearProblem{false}(
+                (u, p) -> [u[1] - p.b - 10.0], [1.0], (; b);
+                lb = [0.0], ub = [a * b],
+            )
+            return only(solve(prob, NewtonRaphson()).u)
+        end
+    end
+    @test d_nt ≈ 1.0 atol = 1.0e-10
+
+    d_flat = ForwardDiff.derivative(2.0) do a
+        ForwardDiff.derivative(3.0) do b
+            prob = NonlinearProblem{false}(
+                (u, p) -> [u[1] - p - 10.0], [1.0], b;
+                lb = [0.0], ub = [a * b],
+            )
+            return only(solve(prob, NewtonRaphson()).u)
+        end
+    end
+    @test d_flat ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "Structured and sparse arrays with Any and Union eltypes" begin
+    using SparseArrays: SparseMatrixCSC
+    prob_d = NonlinearProblem{false}(
+        (u, p) -> [p.diag[1] * u[1] - 1.0, p.diag[2] * u[2] - 2.0],
+        [1.0, 1.0], Diagonal(Any[2.0, 3.0]),
+    )
+    @test solve(prob_d, SimpleNewtonRaphson()).u ≈ [0.5, 2 / 3] atol = 1.0e-10
+
+    prob_u = NonlinearProblem{false}(
+        (u, p) -> [p[1, 1] * u[1] - 1.0, p[2, 2] * u[2] - 2.0],
+        [1.0, 1.0], UpperTriangular(Any[2.0 0.0; 0.0 3.0]),
+    )
+    @test solve(prob_u, SimpleNewtonRaphson()).u ≈ [0.5, 2 / 3] atol = 1.0e-10
+
+    prob_s = NonlinearProblem{false}(
+        (u, p) -> [p[1, 1] * u[1] - 1.0, p[2, 2] * u[2] - 2.0],
+        [1.0, 1.0], SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], Any[2.0, 3.0]),
+    )
+    @test solve(prob_s, SimpleNewtonRaphson()).u ≈ [0.5, 2 / 3] atol = 1.0e-10
+
+    d = ForwardDiff.Dual{:struct_union_du}(2.0, 1.0)
+    U = Union{Float64, typeof(d)}
+    prob_du = NonlinearProblem{false}(
+        (u, p) -> [p.diag[1] * u[1] - 1.0, p.diag[2] * u[2] - 2.0],
+        [1.0, 1.0], Diagonal(U[d, 2.0]),
+    )
+    sol_du = solve(prob_du, SimpleNewtonRaphson())
+    @test ForwardDiff.value.(sol_du.u) ≈ [0.5, 1.0] atol = 1.0e-10
+    @test ForwardDiff.partials.(sol_du.u, 1) ≈ [-0.25, 0.0] atol = 1.0e-10
+
+    prob_su = NonlinearProblem{false}(
+        (u, p) -> [p[1, 1] * u[1] - 1.0, p[2, 2] * u[2] - 2.0],
+        [1.0, 1.0], SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], U[d, 2.0]),
+    )
+    sol_su = solve(prob_su, SimpleNewtonRaphson())
+    @test ForwardDiff.value.(sol_su.u) ≈ [0.5, 1.0] atol = 1.0e-10
+    @test ForwardDiff.partials.(sol_su.u, 1) ≈ [-0.25, 0.0] atol = 1.0e-10
+end
+
+@testset "Mixed-tag cyclic Union containers and absent deeper same-tag branch" begin
+    T_in = typeof(ForwardDiff.Tag(:pin_r22, Float64))
+    T_out = typeof(ForwardDiff.Tag(:pout_r22, ForwardDiff.Dual{T_in, Float64, 1}))
+    d_in = ForwardDiff.Dual{T_in}(3.0, 1.0)
+    d_out = ForwardDiff.Dual{T_out}(2.0, 1.0)
+
+    cyc_d = Dict{Symbol, Union{Dict, typeof(d_out)}}()
+    cyc_d[:self] = cyc_d
+    cyc_d[:x] = d_out
+    sol_d = solve(
+        NonlinearProblem{false}((u, p) -> u .- p[1][:x] .* p[2], [1.0], (cyc_d, d_in)),
+        SimpleNewtonRaphson(),
+    )
+    u_d = sol_d.u[1]
+    @test ForwardDiff.value(ForwardDiff.value(u_d)) ≈ 6.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u_d), 1) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u_d, 1)) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_d, 1), 1) ≈ 1.0 atol = 1.0e-10
+
+    cyc_v = Vector{Union{Vector, typeof(d_out)}}(undef, 2)
+    cyc_v[1] = d_out
+    cyc_v[2] = cyc_v
+    sol_v = solve(
+        NonlinearProblem{false}((u, p) -> u .- p[1][1] .* p[2], [1.0], (cyc_v, d_in)),
+        SimpleNewtonRaphson(),
+    )
+    u_v = sol_v.u[1]
+    @test ForwardDiff.value(ForwardDiff.value(u_v)) ≈ 6.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_v, 1), 1) ≈ 1.0 atol = 1.0e-10
+
+    D_in32 = ForwardDiff.Dual{T_in, Float32, 1}
+    d_in32 = D_in32(3.0f0, ForwardDiff.Partials((1.0f0,)))
+    cyc_f32 = Vector{Union{Vector, D_in32}}(undef, 2)
+    cyc_f32[1] = d_in32
+    cyc_f32[2] = cyc_f32
+    sol_f32 = solve(
+        NonlinearProblem{false}((u, p) -> u .- p[1][1] .* p[2], [1.0], (cyc_f32, d_out)),
+        SimpleNewtonRaphson(),
+    )
+    u_f32 = sol_f32.u[1]
+    @test ForwardDiff.value(ForwardDiff.value(u_f32)) ≈ 6.0 atol = 1.0e-6
+    @test ForwardDiff.partials(ForwardDiff.value(u_f32), 1) ≈ 2.0 atol = 1.0e-6
+    @test ForwardDiff.value(ForwardDiff.partials(u_f32, 1)) ≈ 3.0 atol = 1.0e-6
+    @test ForwardDiff.partials(ForwardDiff.partials(u_f32, 1), 1) ≈ 1.0 atol = 1.0e-6
+
+    D_shallow = ForwardDiff.Dual{T_out, Float64, 1}
+    D_deep = ForwardDiff.Dual{T_out, ForwardDiff.Dual{T_in, Float64, 1}, 1}
+    p_deep = (a = D_shallow(2.0, ForwardDiff.Partials((1.0,))), b = Union{Float64, D_deep}[])
+    sol_deep = solve(NonlinearProblem{false}((u, p) -> u .- p.a, [1.0], p_deep), NewtonRaphson())
+    @test !(ForwardDiff.value(sol_deep.u[1]) isa ForwardDiff.Dual{T_out})
+    @test sol_deep.u[1] == D_shallow(2.0, ForwardDiff.Partials((1.0,)))
+    @test ForwardDiff.value(sol_deep.u[1]) == 2.0
+    @test ForwardDiff.partials(sol_deep.u[1], 1) == 1.0
+end

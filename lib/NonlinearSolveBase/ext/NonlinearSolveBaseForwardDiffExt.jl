@@ -507,6 +507,17 @@ end
     )
 end
 
+_is_dense_indexable(::Array) = true
+_is_dense_indexable(::StaticArray) = true
+_is_dense_indexable(x::SubArray) = _is_dense_indexable(parent(x))
+_is_dense_indexable(::Any) = false
+
+function _is_sparse_csc(x)
+    T = typeof(x)
+    return hasfield(T, :nzval) && hasfield(T, :rowval) && hasfield(T, :colptr) &&
+        nameof(T) === :SparseMatrixCSC
+end
+
 function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
     D = _static_dual_type(x)
     D === Nothing && return false
@@ -527,7 +538,7 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
         end
     end
     acc = false
-    if x isa AbstractArray
+    if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
         for i in eachindex(x)
             isassigned(x, i) || continue
             acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen, imm_seen, slot, intern))
@@ -610,21 +621,20 @@ function (::RetagDual{T, D})(x::Dual) where {T, D}
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
 
-_dual_tag_type(::Type{Dual{T, V, N}}) where {T, V, N} = T
-_dual_npartials_type(::Type{Dual{T, V, N}}) where {T, V, N} = N
-
 function _strip_leaf_type(
-        ::StripDual{Dual{Td, Vd, N_d}}, ::Type{T},
-    ) where {Td, Vd, N_d, T <: Dual}
-    return T <: Dual{Td, <:Any, N_d} ? typeof(ForwardDiff.value(zero(T))) : T
-end
-function _retag_leaf_type(g, ::Type{D}, ::Type{T}) where {D <: Dual, T <: Dual}
-    Td = _dual_tag_type(D)
-    N_d = _dual_npartials_type(D)
-    if T <: Dual{Td, <:Any, N_d} || (!(T <: Dual{Td}) && _safe_promote_dual(D, T) === D)
-        return typeof(g(zero(T)))
+        g::StripDual{Dual{Td, Vd, N_d}}, ::Type{Dual{T_t, V_t, N_t}},
+    ) where {Td, Vd, N_d, T_t, V_t, N_t}
+    D = Dual{Td, Vd, N_d}
+    T = Dual{T_t, V_t, N_t}
+    _safe_promote_dual(D, T) === D && return typeof(g(zero(T)))
+    T_t === Td && return V_t
+    if V_t <: Dual && _has_dual_tag(Td, V_t)
+        return Dual{T_t, _strip_leaf_type(g, V_t), N_t}
     end
     return T
+end
+function _retag_leaf_type(g, ::Type{D}, ::Type{T}) where {D <: Dual, T <: Dual}
+    return _safe_promote_dual(D, T) === D ? typeof(g(zero(T))) : T
 end
 _strip_leaf_type(g::RetagDual{T_new, D}, ::Type{T}) where {T_new, D <: Dual, T <: Dual} =
     _retag_leaf_type(g, D, T)
@@ -945,8 +955,44 @@ function _map_readonly_array(g::G, arr, st::_MapState) where {G}
     return ro_changed ? out_m : arr, ro_changed
 end
 
+function _map_diagonal(g::G, x::LinearAlgebra.Diagonal, state) where {G}
+    st = state === nothing ? _MapState() : state
+    d_new = _map_duals(g, parent(x), st)
+    return d_new === parent(x) ? x : LinearAlgebra.Diagonal(d_new)
+end
+
+function _map_triangular(
+        g::G,
+        x::Union{
+            LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
+            LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
+        },
+        state,
+    ) where {G}
+    st = state === nothing ? _MapState() : state
+    d_new = _map_duals(g, parent(x), st)
+    return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new)
+end
+
+function _map_sparse_csc(g::G, x, state) where {G}
+    st = state === nothing ? _MapState() : state
+    nz_new = _map_duals(g, getfield(x, :nzval), st)
+    nz_new === getfield(x, :nzval) && return x
+    return typeof(x).name.wrapper(
+        size(x, 1), size(x, 2), getfield(x, :colptr), getfield(x, :rowval), nz_new
+    )
+end
+
 function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
+    x isa LinearAlgebra.Diagonal && return _map_diagonal(g, x, state)
+    if x isa Union{
+            LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
+            LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
+        }
+        return _map_triangular(g, x, state)
+    end
+    _is_sparse_csc(x) && return _map_sparse_csc(g, x, state)
     if state !== nothing && ismutable(x)
         if haskey(state.memo, x)
             cached = state.memo[x]
@@ -1648,7 +1694,7 @@ function _collect_dual_types!(
             push!(imm_seen, imm_key)
         end
     end
-    if x isa AbstractArray
+    if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
         for i in eachindex(x)
             isassigned(x, i) || continue
             _collect_dual_types!(x[i], out, seen, imm_seen, imm_roots, slot, intern)
@@ -1797,7 +1843,10 @@ end
 function _merge_outer_dual(d_cur, d_other)
     d_other isa Dual || return d_cur
     d_cur isa Dual || return d_other
-    _same_tag(d_cur, d_other) && return d_cur
+    if _same_tag(d_cur, d_other)
+        d_comb = _combine_dual(d_cur, d_other)
+        return d_comb isa Dual ? d_comb : d_cur
+    end
     _has_dual_tag(_dual_tag(d_cur), typeof(ForwardDiff.value(d_other))) && return d_other
     _has_dual_tag(_dual_tag(d_other), typeof(ForwardDiff.value(d_cur))) && return d_cur
     d_comb = _combine_dual(d_cur, d_other)
@@ -2119,8 +2168,8 @@ function _root_partials(
     # ForwardDiff tags created here do not match the wrapper signatures.
     ad_prob = _unwrap_f(prob)
     d_p = _dual_zero(p)
-    d = d_hint isa Dual ? _merge_outer_dual(d_hint, d_p) :
-        _merge_outer_dual(d_p, _dual_zero_bounds(ad_prob))
+    d = d_hint isa Dual ? _merge_outer_dual(d_hint, d_p) : d_p
+    d = _merge_outer_dual(d, _dual_zero_bounds(ad_prob))
     _dual_npartials(d) == 0 && return _zero_partials(u, d)
     V = typeof(ForwardDiff.value(d))
     has_bounds = hasfield(typeof(ad_prob), :lb) &&
