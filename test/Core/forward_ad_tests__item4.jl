@@ -4772,3 +4772,168 @@ end
     @test ForwardDiff.value(sol_tri.u[1]) ≈ 2.0 atol = 1.0e-10
     @test ForwardDiff.partials(sol_tri.u[1], 1) ≈ 0.0 atol = 1.0e-10
 end
+
+struct _R24BoxF{T}
+    x::T
+end
+SciMLStructures.isscimlstructure(::_R24BoxF) = true
+SciMLStructures.hasportion(::SciMLStructures.Tunable, ::_R24BoxF) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, b::_R24BoxF) = (
+    [b.x], v -> v[1], false,
+)
+
+@testset "Concrete Dual and Complex{Dual} structured and sparse arrays" begin
+    using SparseArrays: SparseMatrixCSC, SparseVector, nonzeros, nnz
+    using SparseMatrixColorings
+
+    # Zero-initialized sparse jac_prototype with SparseMatrixColorings
+    df_smc = ForwardDiff.derivative(2.0) do x
+        jp = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], zeros(typeof(x), 2))
+        fn = NonlinearFunction{true}(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a; du[2] = u[2]^2 - 2 * p.a; nothing);
+            jac_prototype = jp,
+        )
+        sol = solve(NonlinearProblem(fn, [1.5, 1.5], (a = x,)), NewtonRaphson())
+        @test sol.retcode == SciMLBase.ReturnCode.Success
+        return sum(sol.u)
+    end
+    @test df_smc ≈ 1 / (2 * sqrt(2.0)) + 0.5 atol = 1.0e-10
+
+    # Zero-initialized sparse jac_prototype with analytic jac!
+    df_jac = ForwardDiff.derivative(2.0) do x
+        jp = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], zeros(typeof(x), 2))
+        fn = NonlinearFunction{true}(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a; du[2] = u[2]^2 - 2 * p.a; nothing);
+            jac = (J, u, p) -> (nz = nonzeros(J); nz[1] = 2u[1]; nz[2] = 2u[2]; nothing),
+            jac_prototype = jp,
+        )
+        return sum(solve(NonlinearProblem(fn, [1.5, 1.5], (a = x,)), NewtonRaphson()).u)
+    end
+    @test df_jac ≈ 1 / (2 * sqrt(2.0)) + 0.5 atol = 1.0e-10
+
+    # SparseMatrixCSC and SparseVector with explicit stored zero Dual(0.0, 1.0)
+    df_sp_zero = ForwardDiff.derivative(0.0) do x
+        Sp = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], [x, 2.0 + x])
+        prob = NonlinearProblem{false}((u, p) -> u .^ 2 .- (1.0 .+ nonzeros(p)), [1.5, 1.5], Sp)
+        return sum(solve(prob, NewtonRaphson()).u)
+    end
+    @test df_sp_zero ≈ 0.5 + 1 / (2 * sqrt(3.0)) atol = 1.0e-10
+
+    df_sv_zero = ForwardDiff.derivative(0.0) do x
+        sv = SparseVector(2, [1, 2], [x, 2.0 + x])
+        prob = NonlinearProblem{false}((u, p) -> u .^ 2 .- (1.0 .+ nonzeros(p)), [1.5, 1.5], sv)
+        return sum(solve(prob, NewtonRaphson()).u)
+    end
+    @test df_sv_zero ≈ 0.5 + 1 / (2 * sqrt(3.0)) atol = 1.0e-10
+
+    # Wrapper type preservation on concrete Dual arrays
+    for (mk, f_typed) in (
+            (x -> Symmetric([x 0.2x; 0.0 2x], :U), (u, p::Symmetric) -> p * u .- [1.0, 2.0]),
+            (x -> Hermitian([x 0.2x; 0.0 2x], :U), (u, p::Hermitian) -> p * u .- [1.0, 2.0]),
+            (x -> adjoint([x 0.2x; 0.0 2x]), (u, p::Adjoint) -> p * u .- [1.0, 2.0]),
+            (x -> transpose([x 0.2x; 0.0 2x]), (u, p::Transpose) -> p * u .- [1.0, 2.0]),
+            (x -> UpperHessenberg([x 0.2x; 0.1x 2x]), (u, p::UpperHessenberg) -> p * u .- [1.0, 2.0]),
+            (x -> UnitUpperTriangular([x 0.2x; 0.0 2x]), (u, p::UnitUpperTriangular) -> p * u .- [1.0, 2.0]),
+            (x -> UnitLowerTriangular([x 0.0; 0.2x 2x]), (u, p::UnitLowerTriangular) -> p * u .- [1.0, 2.0]),
+            (x -> SymTridiagonal([x, 2x], [0.2x]), (u, p::SymTridiagonal) -> p * u .- [1.0, 2.0]),
+            (
+                x -> Symmetric(SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], [x, 2x]), :U),
+                (u, p::Symmetric{<:Any, <:SparseMatrixCSC}) -> p * u .- [1.0, 2.0],
+            ),
+        )
+        dr = ForwardDiff.derivative(1.5) do x
+            p = mk(x)
+            sol = solve(NonlinearProblem{false}(f_typed, [1.0, 1.0], p), NewtonRaphson())
+            return sol.u[1]
+        end
+        @test isfinite(dr)
+    end
+
+    # Complex{Dual} structured wrapper preservation
+    T_c = typeof(ForwardDiff.Tag(:r24_cdual, Float64))
+    dc1 = ForwardDiff.Dual{T_c}(2.0, 1.0)
+    dc2 = ForwardDiff.Dual{T_c}(3.0, 0.5)
+    dc3 = ForwardDiff.Dual{T_c}(0.2, 0.1)
+    Hc = Hermitian([complex(dc1, zero(dc1)) complex(dc3, dc3); complex(zero(dc1), zero(dc1)) complex(dc2, zero(dc2))], :U)
+    Hc_val = NonlinearSolveBase.nodual_value(Hc)
+    @test Hc_val isa Hermitian{ComplexF64, Matrix{ComplexF64}}
+
+    # BigFloat Dual structured matrices and sparse non-densification
+    T_bf = ForwardDiff.Tag{typeof(identity), BigFloat}
+    d1 = ForwardDiff.Dual{T_bf}(BigFloat(2.0), BigFloat(1.0))
+    d2 = ForwardDiff.Dual{T_bf}(BigFloat(3.0), BigFloat(0.5))
+    d3 = ForwardDiff.Dual{T_bf}(BigFloat(0.2), BigFloat(0.1))
+
+    @test NonlinearSolveBase.nodual_value(Symmetric([d1 d3; d3 d2], :U)) isa Symmetric{BigFloat, Matrix{BigFloat}}
+    @test NonlinearSolveBase.nodual_value(Hermitian([d1 d3; d3 d2], :U)) isa Hermitian{BigFloat, Matrix{BigFloat}}
+    @test NonlinearSolveBase.nodual_value(SymTridiagonal([d1, d2], [d3])) isa SymTridiagonal{BigFloat, Vector{BigFloat}}
+    S_bf = SparseMatrixCSC(
+        50, 50, vcat([1, 2], fill(3, 49)), [1, 2],
+        [ForwardDiff.Dual{T_bf}(BigFloat(0.0), BigFloat(1.0)), d1],
+    )
+    S_bf_val = NonlinearSolveBase.nodual_value(S_bf)
+    @test S_bf_val isa SparseMatrixCSC{BigFloat, Int}
+    @test nnz(S_bf_val) == 2
+end
+
+@testset "reinit! uplo flip, Hermitian/Symmetric mismatch, sparse Int32, and Dict Union widening" begin
+    using SparseArrays: SparseMatrixCSC
+
+    T = ForwardDiff.Tag{typeof(identity), Float64}
+    d = ForwardDiff.Dual{T}(2.0, 1.0)
+
+    # Bidiagonal :U -> :L reinit!
+    pU = Bidiagonal([d, 2d], [0.5d], :U)
+    cache = init(NonlinearProblem{false}((u, p) -> p * u .- [1.0, 2.0], [1.0, 1.0], pU), NewtonRaphson())
+    solve!(cache)
+    pL = Bidiagonal([3.0, 4.0], [1.0], :L)
+    reinit!(cache; p = pL)
+    sol2 = solve!(cache)
+    ref2 = solve(NonlinearProblem{false}((u, p) -> p * u .- [1.0, 2.0], [1.0, 1.0], pL), NewtonRaphson())
+    @test ForwardDiff.value.(sol2.u) ≈ ref2.u atol = 1.0e-10
+
+    # Symmetric :U -> :L reinit!
+    pSymU = Symmetric([d 0.5d; 99.0 2d], :U)
+    cacheS = init(NonlinearProblem{false}((u, p) -> p * u .- [1.0, 2.0], [1.0, 1.0], pSymU), NewtonRaphson())
+    solve!(cacheS)
+    pSymL = Symmetric([3.0 999.0; 0.5 4.0], :L)
+    reinit!(cacheS; p = pSymL)
+    solS2 = solve!(cacheS)
+    refS2 = solve(NonlinearProblem{false}((u, p) -> p * u .- [1.0, 2.0], [1.0, 1.0], pSymL), NewtonRaphson())
+    @test ForwardDiff.value.(solS2.u) ≈ refS2.u atol = 1.0e-10
+
+    # Hermitian :U -> :L reinit!
+    pHermU = Hermitian([d 0.5d; 99.0 2d], :U)
+    cacheH = init(NonlinearProblem{false}((u, p) -> p * u .- [1.0, 2.0], [1.0, 1.0], pHermU), NewtonRaphson())
+    solve!(cacheH)
+    pHermL = Hermitian([3.0 999.0; 0.5 4.0], :L)
+    reinit!(cacheH; p = pHermL)
+    solH2 = solve!(cacheH)
+    refH2 = solve(NonlinearProblem{false}((u, p) -> p * u .- [1.0, 2.0], [1.0, 1.0], pHermL), NewtonRaphson())
+    @test ForwardDiff.value.(solH2.u) ≈ refH2.u atol = 1.0e-10
+
+    # Symmetric <- complex Hermitian must throw MethodError instead of dropping conjugation
+    p1 = Symmetric([Complex(d, zero(d)) Complex(0.5d, 0.2d); Complex(0.0, 0.0) Complex(2d, zero(d))], :U)
+    cacheC = init(NonlinearProblem{false}((u, p) -> real.(p * u) .- [1.0, 2.0], [1.0, 1.0], p1), NewtonRaphson())
+    solve!(cacheC)
+    p2 = Hermitian([Complex(3.0, 0.0) Complex(0.5, 0.2); Complex(999.0, 999.0) Complex(4.0, 0.0)], :U)
+    @test_throws MethodError reinit!(cacheC; p = p2)
+
+    # SparseMatrixCSC{Dual, Int32} reinit! with SparseMatrixCSC{Float64, Int64}
+    Sp32 = SparseMatrixCSC(2, 2, Int32[1, 2, 3], Int32[1, 2], [d, 2d])
+    c_sp32 = init(NonlinearProblem{false}((u, p) -> p * u .- [1.0, 2.0], [1.0, 1.0], Sp32), NewtonRaphson())
+    solve!(c_sp32)
+    Sp64 = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], [4.0, 5.0])
+    reinit!(c_sp32; p = Sp64)
+    sol_sp32 = solve!(c_sp32)
+    @test ForwardDiff.value.(sol_sp32.u) ≈ [0.25, 0.4] atol = 1.0e-10
+
+    # Dict Union{Int, BoxF} keeps :idx as Int instead of promoting to Float64/Dual
+    d_box = Dict{Symbol, Union{Int, _R24BoxF{typeof(d)}}}(:idx => 1, :val => _R24BoxF(d))
+    sol_box = solve(
+        NonlinearProblem{false}((u, p) -> [u[p[:idx]]^2 - p[:val]], [1.5], d_box),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_box.u[1]) ≈ sqrt(2.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_box.u[1], 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+end

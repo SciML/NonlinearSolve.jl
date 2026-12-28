@@ -524,6 +524,19 @@ function _is_sparse_vec(x)
         nameof(T) === :SparseVector
 end
 
+@inline _is_structured_array(x) =
+    x isa LinearAlgebra.Diagonal ||
+    x isa Union{
+    LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
+    LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
+    LinearAlgebra.Symmetric, LinearAlgebra.Hermitian,
+    LinearAlgebra.Adjoint, LinearAlgebra.Transpose,
+    LinearAlgebra.UpperHessenberg, LinearAlgebra.Bidiagonal,
+    LinearAlgebra.Tridiagonal, LinearAlgebra.SymTridiagonal,
+} ||
+    _is_sparse_csc(x) ||
+    _is_sparse_vec(x)
+
 function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
     D = _static_dual_type(x)
     D === Nothing && return false
@@ -812,7 +825,104 @@ function _map_duals(g::G, x::Array{D, N}, state = nothing) where {G, D <: Dual, 
         _map_nonbits_dual_array(g, x)
     end::Array{R, N}
 end
+function _map_diagonal(g::G, x::LinearAlgebra.Diagonal, state) where {G}
+    d_new = _map_duals(g, parent(x), state)
+    return d_new === parent(x) ? x : LinearAlgebra.Diagonal(d_new)
+end
+
+function _map_triangular(
+        g::G,
+        x::Union{
+            LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
+            LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
+        },
+        state,
+    ) where {G}
+    d_new = _map_duals(g, parent(x), state)
+    return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new)
+end
+
+function _map_sparse_csc(g::G, x, state) where {G}
+    nz_new = _map_duals(g, getfield(x, :nzval), state)
+    nz_new === getfield(x, :nzval) && return x
+    return typeof(x).name.wrapper(
+        size(x, 1), size(x, 2), copy(getfield(x, :colptr)), copy(getfield(x, :rowval)), nz_new
+    )
+end
+
+function _map_sym_herm(
+        g::G, x::Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}, state,
+    ) where {G}
+    d_new = _map_duals(g, parent(x), state)
+    return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new, Symbol(x.uplo))
+end
+
+function _map_adj_trans(
+        g::G, x::Union{LinearAlgebra.Adjoint, LinearAlgebra.Transpose}, state,
+    ) where {G}
+    d_new = _map_duals(g, parent(x), state)
+    d_new === parent(x) && return x
+    return x isa LinearAlgebra.Adjoint ? LinearAlgebra.Adjoint(d_new) :
+        LinearAlgebra.Transpose(d_new)
+end
+
+function _map_upper_hessenberg(g::G, x::LinearAlgebra.UpperHessenberg, state) where {G}
+    d_new = _map_duals(g, parent(x), state)
+    return d_new === parent(x) ? x : LinearAlgebra.UpperHessenberg(d_new)
+end
+
+function _map_bidiagonal(g::G, x::LinearAlgebra.Bidiagonal, state) where {G}
+    dv_new = _map_duals(g, x.dv, state)
+    ev_new = _map_duals(g, x.ev, state)
+    dv_new === x.dv && ev_new === x.ev && return x
+    return LinearAlgebra.Bidiagonal(dv_new, ev_new, Symbol(x.uplo))
+end
+
+function _map_tridiagonal(g::G, x::LinearAlgebra.Tridiagonal, state) where {G}
+    dl_new = _map_duals(g, x.dl, state)
+    d_new = _map_duals(g, x.d, state)
+    du_new = _map_duals(g, x.du, state)
+    dl_new === x.dl && d_new === x.d && du_new === x.du && return x
+    return LinearAlgebra.Tridiagonal(dl_new, d_new, du_new)
+end
+
+function _map_symtridiagonal(g::G, x::LinearAlgebra.SymTridiagonal, state) where {G}
+    dv_new = _map_duals(g, x.dv, state)
+    ev_new = _map_duals(g, x.ev, state)
+    dv_new === x.dv && ev_new === x.ev && return x
+    return LinearAlgebra.SymTridiagonal(dv_new, ev_new)
+end
+
+function _map_sparse_vec(g::G, x, state) where {G}
+    nz_new = _map_duals(g, getfield(x, :nzval), state)
+    nz_new === getfield(x, :nzval) && return x
+    return typeof(x).name.wrapper(length(x), copy(getfield(x, :nzind)), nz_new)
+end
+
+function _map_structured_array(g::G, x, state) where {G}
+    x isa LinearAlgebra.Diagonal && return _map_diagonal(g, x, state)
+    if x isa Union{
+            LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
+            LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
+        }
+        return _map_triangular(g, x, state)
+    end
+    if x isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
+        return _map_sym_herm(g, x, state)
+    end
+    if x isa Union{LinearAlgebra.Adjoint, LinearAlgebra.Transpose}
+        return _map_adj_trans(g, x, state)
+    end
+    x isa LinearAlgebra.UpperHessenberg && return _map_upper_hessenberg(g, x, state)
+    x isa LinearAlgebra.Bidiagonal && return _map_bidiagonal(g, x, state)
+    x isa LinearAlgebra.Tridiagonal && return _map_tridiagonal(g, x, state)
+    x isa LinearAlgebra.SymTridiagonal && return _map_symtridiagonal(g, x, state)
+    _is_sparse_csc(x) && return _map_sparse_csc(g, x, state)
+    return _map_sparse_vec(g, x, state)
+end
+
 function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
+    _is_structured_array(x) && return _map_structured_array(g, x, state)
     if isbitstype(eltype(x))
         if state === nothing || isbitstype(typeof(x))
             state !== nothing && (state.changes += 1)
@@ -884,6 +994,7 @@ function _map_duals(g::G, x::Array{Complex{D}, N}, state = nothing) where {G, D 
 end
 
 function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {G, D <: Dual}
+    _is_structured_array(x) && return _map_structured_array(g, x, state)
     mg = _MapComplex(g)
     if isbitstype(D)
         if state === nothing || isbitstype(typeof(x))
@@ -962,111 +1073,9 @@ function _map_readonly_array(g::G, arr, st::_MapState) where {G}
     return ro_changed ? out_m : arr, ro_changed
 end
 
-function _map_diagonal(g::G, x::LinearAlgebra.Diagonal, state) where {G}
-    st = state === nothing ? _MapState() : state
-    d_new = _map_duals(g, parent(x), st)
-    return d_new === parent(x) ? x : LinearAlgebra.Diagonal(d_new)
-end
-
-function _map_triangular(
-        g::G,
-        x::Union{
-            LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
-            LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
-        },
-        state,
-    ) where {G}
-    st = state === nothing ? _MapState() : state
-    d_new = _map_duals(g, parent(x), st)
-    return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new)
-end
-
-function _map_sparse_csc(g::G, x, state) where {G}
-    st = state === nothing ? _MapState() : state
-    nz_new = _map_duals(g, getfield(x, :nzval), st)
-    nz_new === getfield(x, :nzval) && return x
-    return typeof(x).name.wrapper(
-        size(x, 1), size(x, 2), getfield(x, :colptr), getfield(x, :rowval), nz_new
-    )
-end
-
-function _map_sym_herm(
-        g::G, x::Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}, state,
-    ) where {G}
-    st = state === nothing ? _MapState() : state
-    d_new = _map_duals(g, parent(x), st)
-    return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new, Symbol(x.uplo))
-end
-
-function _map_adj_trans(
-        g::G, x::Union{LinearAlgebra.Adjoint, LinearAlgebra.Transpose}, state,
-    ) where {G}
-    st = state === nothing ? _MapState() : state
-    d_new = _map_duals(g, parent(x), st)
-    d_new === parent(x) && return x
-    return x isa LinearAlgebra.Adjoint ? LinearAlgebra.Adjoint(d_new) :
-        LinearAlgebra.Transpose(d_new)
-end
-
-function _map_upper_hessenberg(g::G, x::LinearAlgebra.UpperHessenberg, state) where {G}
-    st = state === nothing ? _MapState() : state
-    d_new = _map_duals(g, parent(x), st)
-    return d_new === parent(x) ? x : LinearAlgebra.UpperHessenberg(d_new)
-end
-
-function _map_bidiagonal(g::G, x::LinearAlgebra.Bidiagonal, state) where {G}
-    st = state === nothing ? _MapState() : state
-    dv_new = _map_duals(g, x.dv, st)
-    ev_new = _map_duals(g, x.ev, st)
-    dv_new === x.dv && ev_new === x.ev && return x
-    return LinearAlgebra.Bidiagonal(dv_new, ev_new, Symbol(x.uplo))
-end
-
-function _map_tridiagonal(g::G, x::LinearAlgebra.Tridiagonal, state) where {G}
-    st = state === nothing ? _MapState() : state
-    dl_new = _map_duals(g, x.dl, st)
-    d_new = _map_duals(g, x.d, st)
-    du_new = _map_duals(g, x.du, st)
-    dl_new === x.dl && d_new === x.d && du_new === x.du && return x
-    return LinearAlgebra.Tridiagonal(dl_new, d_new, du_new)
-end
-
-function _map_symtridiagonal(g::G, x::LinearAlgebra.SymTridiagonal, state) where {G}
-    st = state === nothing ? _MapState() : state
-    dv_new = _map_duals(g, x.dv, st)
-    ev_new = _map_duals(g, x.ev, st)
-    dv_new === x.dv && ev_new === x.ev && return x
-    return LinearAlgebra.SymTridiagonal(dv_new, ev_new)
-end
-
-function _map_sparse_vec(g::G, x, state) where {G}
-    st = state === nothing ? _MapState() : state
-    nz_new = _map_duals(g, getfield(x, :nzval), st)
-    nz_new === getfield(x, :nzval) && return x
-    return typeof(x).name.wrapper(length(x), getfield(x, :nzind), nz_new)
-end
-
 function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
-    x isa LinearAlgebra.Diagonal && return _map_diagonal(g, x, state)
-    if x isa Union{
-            LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
-            LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
-        }
-        return _map_triangular(g, x, state)
-    end
-    if x isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
-        return _map_sym_herm(g, x, state)
-    end
-    if x isa Union{LinearAlgebra.Adjoint, LinearAlgebra.Transpose}
-        return _map_adj_trans(g, x, state)
-    end
-    x isa LinearAlgebra.UpperHessenberg && return _map_upper_hessenberg(g, x, state)
-    x isa LinearAlgebra.Bidiagonal && return _map_bidiagonal(g, x, state)
-    x isa LinearAlgebra.Tridiagonal && return _map_tridiagonal(g, x, state)
-    x isa LinearAlgebra.SymTridiagonal && return _map_symtridiagonal(g, x, state)
-    _is_sparse_csc(x) && return _map_sparse_csc(g, x, state)
-    _is_sparse_vec(x) && return _map_sparse_vec(g, x, state)
+    _is_structured_array(x) && return _map_structured_array(g, x, state)
     !_is_dense_indexable(x) && Real <: eltype(x) && !_has_duals(x) && return x
     if state !== nothing && ismutable(x)
         if haskey(state.memo, x)
@@ -1350,6 +1359,19 @@ function _map_duals(g::G, x::NamedTuple{names, T}, state = nothing) where {G, na
     return NamedTuple{names}(_map_tuple_elems(g, Tuple(x), state))
 end
 
+function _widen_entry_valtype(entries)
+    R = Union{}
+    n = 0
+    for e in entries
+        T = typeof(e[2])
+        if !(T <: R)
+            R = n < 4 ? Union{R, T} : typejoin(R, T)
+            n += 1
+        end
+    end
+    return R
+end
+
 function _map_immutable_dict(g::G, d::Base.ImmutableDict, st::_MapState) where {G}
     K = keytype(d)
     V_in = valtype(d)
@@ -1381,7 +1403,7 @@ function _map_immutable_dict(g::G, d::Base.ImmutableDict, st::_MapState) where {
         st.changes == c0 && (st.changes += 1)
     end
     if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
-        V_out = mapreduce(e -> typeof(e[2]), promote_type, entries)
+        V_out = _widen_entry_valtype(entries)
     end
     return _build_immutable_dict(K, V_out, entries), true
 end
@@ -1445,7 +1467,7 @@ function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     V_out = _strip_type(g, V_in)
     if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
         V_out = isempty(entries) ? V_out :
-            mapreduce(e -> typeof(e[2]), promote_type, entries)
+            _widen_entry_valtype(entries)
     end
     out = empty(x, keytype(x), V_out)
     st.memo[x] = out
@@ -3004,17 +3026,17 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
     elseif template isa Union{
             LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
             LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
-        } && p isa AbstractArray
-        p_parent = p isa typeof(template).name.wrapper ? parent(p) : p
+        } && p isa typeof(template).name.wrapper
         return typeof(template).name.wrapper(
-            _lift_to_dual_p(parent(template), p_parent, st)
+            _lift_to_dual_p(parent(template), parent(p), st)
         )
-    elseif template isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian} &&
-            p isa AbstractArray
-        p_parent = p isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian} ?
-            parent(p) : p
-        return typeof(template).name.wrapper(
-            _lift_to_dual_p(parent(template), p_parent, st), Symbol(template.uplo)
+    elseif template isa LinearAlgebra.Symmetric && p isa LinearAlgebra.Symmetric
+        return LinearAlgebra.Symmetric(
+            _lift_to_dual_p(parent(template), parent(p), st), Symbol(p.uplo)
+        )
+    elseif template isa LinearAlgebra.Hermitian && p isa LinearAlgebra.Hermitian
+        return LinearAlgebra.Hermitian(
+            _lift_to_dual_p(parent(template), parent(p), st), Symbol(p.uplo)
         )
     elseif template isa LinearAlgebra.Adjoint && p isa AbstractArray
         p_parent = p isa LinearAlgebra.Adjoint ? parent(p) : adjoint(p)
@@ -3022,14 +3044,13 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
     elseif template isa LinearAlgebra.Transpose && p isa AbstractArray
         p_parent = p isa LinearAlgebra.Transpose ? parent(p) : transpose(p)
         return LinearAlgebra.Transpose(_lift_to_dual_p(parent(template), p_parent, st))
-    elseif template isa LinearAlgebra.UpperHessenberg && p isa AbstractArray
-        p_parent = p isa LinearAlgebra.UpperHessenberg ? parent(p) : p
-        return LinearAlgebra.UpperHessenberg(_lift_to_dual_p(parent(template), p_parent, st))
+    elseif template isa LinearAlgebra.UpperHessenberg && p isa LinearAlgebra.UpperHessenberg
+        return LinearAlgebra.UpperHessenberg(_lift_to_dual_p(parent(template), parent(p), st))
     elseif template isa LinearAlgebra.Bidiagonal && p isa LinearAlgebra.Bidiagonal
         return LinearAlgebra.Bidiagonal(
             _lift_to_dual_p(template.dv, p.dv, st),
             _lift_to_dual_p(template.ev, p.ev, st),
-            Symbol(template.uplo),
+            Symbol(p.uplo),
         )
     elseif template isa LinearAlgebra.Tridiagonal && p isa LinearAlgebra.Tridiagonal
         return LinearAlgebra.Tridiagonal(
@@ -3043,13 +3064,14 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             _lift_to_dual_p(template.ev, p.ev, st),
         )
     elseif _is_sparse_csc(template) && _is_sparse_csc(p)
+        colptr = convert(typeof(getfield(template, :colptr)), getfield(p, :colptr))
+        rowval = convert(typeof(getfield(template, :rowval)), getfield(p, :rowval))
         nz_new = _lift_to_dual_p(getfield(template, :nzval), getfield(p, :nzval), st)
-        return typeof(template).name.wrapper(
-            size(p, 1), size(p, 2), getfield(p, :colptr), getfield(p, :rowval), nz_new
-        )
+        return typeof(template).name.wrapper(size(p, 1), size(p, 2), colptr, rowval, nz_new)
     elseif _is_sparse_vec(template) && _is_sparse_vec(p)
+        nzind = convert(typeof(getfield(template, :nzind)), getfield(p, :nzind))
         nz_new = _lift_to_dual_p(getfield(template, :nzval), getfield(p, :nzval), st)
-        return typeof(template).name.wrapper(length(p), getfield(p, :nzind), nz_new)
+        return typeof(template).name.wrapper(length(p), nzind, nz_new)
     elseif template isa AbstractArray
         if eltype(T) <: Number
             return convert(T, p)
