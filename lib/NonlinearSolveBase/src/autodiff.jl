@@ -330,13 +330,105 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
 end
 
 implicit_sensitivity_solve(A::Number, B) = A \ B
+function _mgs_min_norm_solve(A::AbstractMatrix, B::AbstractVecOrMat, ::Type{T}) where {T}
+    W = Matrix{T}(A)
+    B_arr = Array{T}(B)
+    m, n = size(W)
+    k = min(m, n)
+    z_out = zeros(T, n, size(B_arr, 2))
+    k == 0 && return ndims(B_arr) == 1 ? vec(z_out) : z_out
+
+    perm = collect(1:n)
+    Q = zeros(T, m, k)
+    R = zeros(T, k, n)
+    r = 0
+    tol2 = zero(real(one(T)))
+    for j in 1:k
+        piv = j
+        best_nrm2 = sum(abs2, view(W, :, j))
+        for l in (j + 1):n
+            nrm2 = sum(abs2, view(W, :, l))
+            if nrm2 > best_nrm2
+                best_nrm2 = nrm2
+                piv = l
+            end
+        end
+        if j == 1
+            iszero(best_nrm2) && break
+            tol = max(m, n) * eps(typeof(real(one(T)))) * sqrt(best_nrm2)
+            tol2 = tol * tol
+        elseif !(best_nrm2 > tol2)
+            break
+        end
+        if piv != j
+            for row in 1:m
+                W[row, j], W[row, piv] = W[row, piv], W[row, j]
+            end
+            for row in 1:(j - 1)
+                R[row, j], R[row, piv] = R[row, piv], R[row, j]
+            end
+            perm[j], perm[piv] = perm[piv], perm[j]
+        end
+        nrm = sqrt(best_nrm2)
+        r = j
+        R[j, j] = nrm
+        q = W[:, j] ./ nrm
+        Q[:, j] = q
+        for _ in 1:2
+            for l in (j + 1):n
+                c = LinearAlgebra.dot(q, view(W, :, l))
+                R[j, l] += c
+                @views W[:, l] .-= c .* q
+            end
+        end
+    end
+    r == 0 && return ndims(B_arr) == 1 ? vec(z_out) : z_out
+
+    QtB = view(Q, :, 1:r)' * B_arr
+    y = if r == n
+        LinearAlgebra.UpperTriangular(view(R, 1:r, 1:r)) \ QtB
+    else
+        G = Matrix{T}(view(R, 1:r, :)')
+        Q_g = zeros(T, n, r)
+        R_g = zeros(T, r, r)
+        rg = 0
+        for j in 1:r
+            nrm2 = sum(abs2, view(G, :, j))
+            iszero(nrm2) && break
+            nrm = sqrt(nrm2)
+            rg = j
+            R_g[j, j] = nrm
+            q = G[:, j] ./ nrm
+            Q_g[:, j] = q
+            for _ in 1:2
+                for l in (j + 1):r
+                    c = LinearAlgebra.dot(q, view(G, :, l))
+                    R_g[j, l] += c
+                    @views G[:, l] .-= c .* q
+                end
+            end
+        end
+        rg == 0 ? zeros(T, n, size(B_arr, 2)) :
+            view(Q_g, :, 1:rg) * (
+                LinearAlgebra.LowerTriangular(view(R_g, 1:rg, 1:rg)') \
+                (ndims(QtB) == 1 ? view(QtB, 1:rg) : view(QtB, 1:rg, :))
+            )
+    end
+    z_out[perm, :] = y
+    return ndims(B_arr) == 1 ? vec(z_out) : z_out
+end
+
 @noinline function _singular_static_sensitivity_solve(
         A::StaticArray, B::StaticArray, ::Type{S}
     ) where {S}
-    z_fb = if Utils.is_extension_loaded(Val(:LinearSolve))
-        implicit_sensitivity_solve(Array(A), Array(B))
+    z_fb = if eltype(A) <: Union{Float32, Float64, ComplexF32, ComplexF64}
+        if Utils.is_extension_loaded(Val(:LinearSolve))
+            implicit_sensitivity_solve(Array(A), Array(B))
+        else
+            LinearAlgebra.pinv(Array(A)) * Array(B)
+        end
     else
-        LinearAlgebra.pinv(Array(A)) * Array(B)
+        _mgs_min_norm_solve(Array(A), Array(B), eltype(S))
     end
     return S(z_fb)
 end

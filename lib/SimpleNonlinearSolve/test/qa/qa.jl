@@ -48,7 +48,7 @@ run_qa(
         #   NonlinearSolveBase: AbstractNonlinearSolveAlgorithm,
         #     AbstractNonlinearTerminationMode, AbstractSafeBestNonlinearTerminationMode,
         #     AbstractSafeNonlinearTerminationMode, _solve_adjoint
-        #   LineSearch: AbstractLineSearchAlgorithm;  ForwardDiff: Dual
+        #   LineSearch: AbstractLineSearchAlgorithm
         #   StaticArraysCore: StaticArray;  Tracker: TrackedReal
         #   ReverseDiff: TrackedArray, TrackedReal
         #   SciMLBase: ImmutableNonlinearProblem, TrackerOriginator, ChainRulesOriginator,
@@ -59,7 +59,7 @@ run_qa(
                 :AbstractLineSearchAlgorithm,
                 :AbstractNonlinearSolveAlgorithm, :AbstractNonlinearTerminationMode,
                 :AbstractSafeBestNonlinearTerminationMode,
-                :AbstractSafeNonlinearTerminationMode, :Dual,
+                :AbstractSafeNonlinearTerminationMode,
                 :ImmutableNonlinearProblem, :StaticArray, :TrackedReal, :TrackedArray,
                 :TrackerOriginator, :ChainRulesOriginator, :ReverseDiffOriginator,
                 :_solve_adjoint, :simplenonlinearsolve_solve_up,

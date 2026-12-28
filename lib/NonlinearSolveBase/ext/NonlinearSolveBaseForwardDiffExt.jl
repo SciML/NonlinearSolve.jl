@@ -266,7 +266,7 @@ function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
     isconcretetype(T) || return Any
     haskey(memo, T) && return memo[T]
     memo[T] = Nothing
-    fields = if T <: Array
+    fields = if T <: Array || (@static isdefined(Base, :GenericMemory) ? T <: GenericMemory : false)
         (eltype(T),)
     elseif T <: AbstractArray
         (eltype(T), fieldtypes(T)...)
@@ -516,6 +516,15 @@ _is_dense_indexable(::StaticArray) = true
 _is_dense_indexable(x::SubArray) = _is_dense_indexable(parent(x))
 _is_dense_indexable(::Any) = false
 
+@static if isdefined(Base, :GenericMemory)
+    _is_generic_memory(::GenericMemory) = true
+    _is_dense_indexable(::GenericMemory) = true
+end
+_is_generic_memory(::Any) = false
+
+_is_builtin_array(x) = x isa Array || x isa StaticArray || _is_generic_memory(x)
+_is_builtin_dict(x) = x isa Dict || x isa Base.ImmutableDict || x isa Base.IdDict
+
 function _is_sparse_csc(x)
     T = typeof(x)
     return hasfield(T, :nzval) && hasfield(T, :rowval) && hasfield(T, :colptr) &&
@@ -576,6 +585,13 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
             acc isa _UnorderableDual && return acc
             acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
+        end
+        if !_is_builtin_dict(x)
+            for i in 1:fieldcount(typeof(x))
+                isdefined(x, i) || continue
+                acc = _combine_dual(acc, _dual_zero_runtime(getfield(x, i), seen, imm_seen, slot, intern))
+                acc isa _UnorderableDual && return acc
+            end
         end
     elseif x isa Core.SimpleVector
         for i in 1:length(x)
@@ -736,7 +752,8 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
         end
         if U isa DataType && U <: NamedTuple
             names, vals = U.parameters
-            return vals isa TypeVar && vals.ub === Tuple ? T : NamedTuple{names}
+            vals isa TypeVar && vals.ub === Tuple && return T
+            return names isa Tuple ? NamedTuple{names} : NamedTuple
         end
     end
     if _dual_type(T) !== Nothing
@@ -1046,8 +1063,43 @@ function _map_structured_array(g::G, x, state) where {G}
     return _map_sparse_vec(g, x, state)
 end
 
+function _strip_tag_cleared(g, out)
+    g isa StripDual || return true
+    D = typeof(g).parameters[1]
+    d_out = _dual_zero(out)
+    d_out isa _UnorderableDual && return false
+    return !(d_out isa Dual && _same_tag(zero(D), d_out))
+end
+
+function _accept_custom_mapped(g, x, out)
+    return typeof(out).name.wrapper === typeof(x).name.wrapper && _strip_tag_cleared(g, out)
+end
+
 function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
     _is_structured_array(x) && return _map_structured_array(g, x, state)
+    if !_is_builtin_array(x)
+        if SciMLStructures.isscimlstructure(x)
+            sciml_out = _map_sciml(g, x, state)
+            if sciml_out !== x
+                return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
+            end
+        end
+        if state !== nothing && ismutable(x) && haskey(state.memo, x)
+            cached = state.memo[x]
+            cached !== x && (state.changes += 1)
+            return cached
+        end
+        out = isbitstype(eltype(x)) ? map(g, x) : _map_nonbits_dual_array(g, x)
+        if !_accept_custom_mapped(g, x, out)
+            state !== nothing && ismutable(x) && (state.memo[x] = x)
+            return x
+        end
+        if state !== nothing
+            state.changes += 1
+            ismutable(x) && (state.memo[x] = out)
+        end
+        return out
+    end
     if isbitstype(eltype(x))
         if state === nothing || isbitstype(typeof(x))
             state !== nothing && (state.changes += 1)
@@ -1121,6 +1173,29 @@ end
 function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {G, D <: Dual}
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     mg = _MapComplex(g)
+    if !_is_builtin_array(x)
+        if SciMLStructures.isscimlstructure(x)
+            sciml_out = _map_sciml(g, x, state)
+            if sciml_out !== x
+                return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
+            end
+        end
+        if state !== nothing && ismutable(x) && haskey(state.memo, x)
+            cached = state.memo[x]
+            cached !== x && (state.changes += 1)
+            return cached
+        end
+        out = isbitstype(D) ? map(mg, x) : _map_nonbits_complex_dual_array(g, x)
+        if !_accept_custom_mapped(g, x, out)
+            state !== nothing && ismutable(x) && (state.memo[x] = x)
+            return x
+        end
+        if state !== nothing
+            state.changes += 1
+            ismutable(x) && (state.memo[x] = out)
+        end
+        return out
+    end
     if isbitstype(D)
         if state === nothing || isbitstype(typeof(x))
             state !== nothing && (state.changes += 1)
@@ -1201,6 +1276,12 @@ end
 function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     _is_structured_array(x) && return _map_structured_array(g, x, state)
+    if !_is_builtin_array(x) && SciMLStructures.isscimlstructure(x)
+        sciml_out = _map_sciml(g, x, state)
+        if sciml_out !== x
+            return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
+        end
+    end
     !_is_dense_indexable(x) && Real <: eltype(x) && !_has_duals(x) && return x
     if state !== nothing && ismutable(x)
         if haskey(state.memo, x)
@@ -1265,10 +1346,18 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
                 out_c === x && return x
                 return _fill_array!(out_c, out_ro, x)
             end
+            if !_is_builtin_array(x) && ro_changed && !_accept_custom_mapped(g, x, out_ro)
+                st.imm_memo[imm_key] = (x, false)
+                return x
+            end
             st.imm_memo[imm_key] = (out_ro, ro_changed)
             return out_ro
         end
         out, ro_changed = _map_readonly_array(g, x, st)
+        if !_is_builtin_array(x) && ro_changed && !_accept_custom_mapped(g, x, out)
+            ismutable(x) && (st.memo[x] = x)
+            return x
+        end
         ismutable(x) && (st.memo[x] = ro_changed ? out : x)
         return out
     end
@@ -1345,16 +1434,15 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             return x
         end
     end
-    if Real <: eltype(x)
+    out = Real <: eltype(x) ? tmp : _narrow_array(x, tmp, _strip_type(g, eltype(x)))
+    if !_is_builtin_array(x) && !_accept_custom_mapped(g, x, out)
         if is_mut
-            st.memo[x] = tmp
+            st.memo[x] = x
         elseif imm_key !== nothing
-            st.changes += 1
-            st.imm_memo[imm_key] = (tmp, true)
+            st.imm_memo[imm_key] = (x, false)
         end
-        return tmp
+        return x
     end
-    out = _narrow_array(x, tmp, _strip_type(g, eltype(x)))
     if is_mut
         st.memo[x] = out
     elseif imm_key !== nothing
@@ -1550,6 +1638,15 @@ end
 
 function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
+    if !_is_builtin_dict(x)
+        if SciMLStructures.isscimlstructure(x)
+            sciml_out = _map_sciml(g, x, state)
+            if sciml_out !== x
+                return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
+            end
+        end
+        typeof(empty(x, keytype(x), valtype(x))).name.wrapper === typeof(x).name.wrapper || return x
+    end
     if state !== nothing
         if haskey(state.memo, x)
             cached = state.memo[x]
@@ -1600,8 +1697,13 @@ function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
             _widen_entry_valtype(entries)
     end
     out = empty(x, keytype(x), V_out)
+    _fill_dict!(out, entries)
+    if !_is_builtin_dict(x) && !_accept_custom_mapped(g, x, out)
+        st.memo[x] = x
+        return x
+    end
     st.memo[x] = out
-    return _fill_dict!(out, entries)
+    return out
 end
 
 function _map_duals(g::G, x::SciMLBase.DespecializedParameters, state = nothing) where {G}
@@ -1752,7 +1854,9 @@ function _map_duals(g::G, x::LinearAlgebra.UniformScaling, state = nothing) wher
     return λ_new === x.λ ? x : LinearAlgebra.UniformScaling(λ_new)
 end
 
-function _map_duals(g::G, x, state = nothing) where {G}
+_map_duals(g::G, x, state = nothing) where {G} = _map_sciml(g, x, state)
+
+function _map_sciml(g::G, x, state) where {G}
     SciMLStructures.isscimlstructure(x) && _has_duals(x) || return x
     # Keep `isbits` `SciMLStructures` (e.g. scalar/SVector structs) allocation-free.
     isbitstype(typeof(x)) && return _map_portions(g, x, FD_PORTIONS, state)
@@ -1942,6 +2046,12 @@ function _collect_dual_types!(
         for (k, v) in x
             _collect_dual_types!(k, out, seen, imm_seen, imm_roots, slot, intern)
             _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
+        end
+        if !_is_builtin_dict(x)
+            for i in 1:fieldcount(typeof(x))
+                isdefined(x, i) || continue
+                _collect_dual_types!(getfield(x, i), out, seen, imm_seen, imm_roots, slot, intern)
+            end
         end
     elseif x isa Core.SimpleVector
         for i in 1:length(x)
@@ -3122,6 +3232,19 @@ function _lift_compatible(tv, v)
 end
 
 function _val_branch_compat(@nospecialize(EV), x)
+    EV isa Union && return _val_branch_compat(EV.a, x) || _val_branch_compat(EV.b, x)
+    if EV isa DataType && EV <: Tuple && all(S -> S isa Type, EV.parameters)
+        x isa Tuple || return false
+        length(EV.parameters) == length(x) || return false
+        return all(i -> _val_branch_compat(EV.parameters[i], x[i]), eachindex(x))
+    end
+    if EV isa DataType && EV <: NamedTuple && EV.parameters[1] isa Tuple &&
+            EV.parameters[2] isa DataType && EV.parameters[2] <: Tuple &&
+            all(S -> S isa Type, EV.parameters[2].parameters)
+        x isa NamedTuple && EV.parameters[1] === keys(x) || return false
+        fts = EV.parameters[2].parameters
+        return all(i -> _val_branch_compat(fts[i], getfield(x, i)), 1:length(fts))
+    end
     isconcretetype(EV) || return true
     if x isa Number
         EV <: Number || return false
@@ -3131,6 +3254,9 @@ function _val_branch_compat(@nospecialize(EV), x)
                 return _safe_promote_dual(real(EV), typeof(x)) === real(EV)
             end
             return EV <: Dual && _safe_promote_dual(EV, typeof(x)) === EV
+        elseif x isa Complex{<:Dual}
+            return EV <: Complex{<:Dual} &&
+                _safe_promote_dual(real(EV), typeof(real(x))) === real(EV)
         end
         EV <: Integer && !(x isa Integer) && return false
         return true
@@ -3154,20 +3280,50 @@ end
 
 function _elem_branch_compat(@nospecialize(EV), v::AbstractArray)
     isempty(v) && return true
-    return all(x -> _val_branch_compat(EV, x), v)
+    if !(EV isa Union) && !(EV isa DataType && (isconcretetype(EV) || EV <: Tuple || EV <: NamedTuple))
+        return true
+    end
+    for i in eachindex(v)
+        isassigned(v, i) || continue
+        _val_branch_compat(EV, v[i]) || return false
+    end
+    return true
 end
 
-function _find_union_dual_target(::Type{V}, v) where {V}
+function _find_union_dual_target_pass(
+        ::Type{V}, v, allow_complex_for_real::Bool,
+    ) where {V}
     if V isa Union
-        t_a = _find_union_dual_target(V.a, v)
+        t_a = _find_union_dual_target_pass(V.a, v, allow_complex_for_real)
         t_a !== Nothing && return t_a
-        return _find_union_dual_target(V.b, v)
+        return _find_union_dual_target_pass(V.b, v, allow_complex_for_real)
     end
-    if isconcretetype(V)
+    is_tup_or_nt = V isa DataType && (
+        (V <: Tuple && all(S -> S isa Type, V.parameters)) ||
+            (
+            V <: NamedTuple && V.parameters[1] isa Tuple &&
+                V.parameters[2] isa DataType && V.parameters[2] <: Tuple &&
+                all(S -> S isa Type, V.parameters[2].parameters)
+        )
+    )
+    if isconcretetype(V) || is_tup_or_nt
         if v isa Number
-            v isa Complex && V <: Complex{<:Dual} && return V
-            v isa Dual && V <: Dual && _safe_promote_dual(V, typeof(v)) === V && return V
-            v isa Real && !(v isa Dual) && V <: Dual && return V
+            if isconcretetype(V)
+                if v isa Complex{<:Dual}
+                    V <: Complex{<:Dual} &&
+                        _safe_promote_dual(real(V), typeof(real(v))) === real(V) &&
+                        return V
+                elseif v isa Complex
+                    V <: Complex{<:Dual} && return V
+                elseif allow_complex_for_real
+                    v isa Dual && V <: Complex{<:Dual} &&
+                        _safe_promote_dual(real(V), typeof(v)) === real(V) && return V
+                    v isa Real && !(v isa Dual) && V <: Complex{<:Dual} && return V
+                else
+                    v isa Dual && V <: Dual && _safe_promote_dual(V, typeof(v)) === V && return V
+                    v isa Real && !(v isa Dual) && V <: Dual && return V
+                end
+            end
         elseif v isa AbstractArray && V <: AbstractArray && ndims(V) == ndims(v) &&
                 _elem_branch_compat(eltype(V), v)
             return V
@@ -3184,10 +3340,61 @@ function _find_union_dual_target(::Type{V}, v) where {V}
     return Nothing
 end
 
+function _find_union_dual_target(::Type{V}, v) where {V}
+    t = _find_union_dual_target_pass(V, v, false)
+    t !== Nothing && return t
+    return v isa Real ? _find_union_dual_target_pass(V, v, true) : Nothing
+end
+
+function _has_union_target(@nospecialize(T))
+    T isa Union && return true
+    T isa DataType || return false
+    if T <: Array && isconcretetype(T)
+        return _has_union_target(eltype(T))
+    elseif T <: Union{Dict, Base.ImmutableDict} && isconcretetype(T)
+        return _has_union_target(valtype(T))
+    elseif T <: Tuple && all(S -> S isa Type, T.parameters)
+        return any(_has_union_target, T.parameters)
+    elseif T <: NamedTuple && T.parameters[1] isa Tuple &&
+            T.parameters[2] isa DataType && T.parameters[2] <: Tuple &&
+            all(S -> S isa Type, T.parameters[2].parameters)
+        return any(_has_union_target, T.parameters[2].parameters)
+    end
+    return false
+end
+
 function _convert_leaf_target(::Type{V}, v) where {V}
     if V isa Union
         D = _find_union_dual_target(V, v)
-        D !== Nothing && return convert(D, v)
+        D !== Nothing && return _convert_leaf_target(D, v)
+    elseif V isa DataType && _has_union_target(V)
+        if V <: Array && v isa AbstractArray && isconcretetype(V)
+            out = Array{eltype(V), ndims(V)}(undef, size(v))
+            for i in eachindex(v)
+                isassigned(v, i) || continue
+                out[i] = _convert_leaf_target(eltype(V), v[i])
+            end
+            return out
+        elseif V <: Base.ImmutableDict && v isa AbstractDict && isconcretetype(V)
+            K, VV = keytype(V), valtype(V)
+            entries = [(convert(K, k), _convert_leaf_target(VV, val)) for (k, val) in v]
+            return _build_immutable_dict(K, VV, entries)
+        elseif V <: Dict && v isa AbstractDict && isconcretetype(V)
+            K, VV = keytype(V), valtype(V)
+            out = Dict{K, VV}()
+            for (k, val) in v
+                out[convert(K, k)] = _convert_leaf_target(VV, val)
+            end
+            return out
+        elseif V <: Tuple && v isa Tuple && all(S -> S isa Type, V.parameters) &&
+                length(V.parameters) == length(v)
+            return ntuple(i -> _convert_leaf_target(V.parameters[i], v[i]), length(v))
+        elseif V <: NamedTuple && v isa NamedTuple && V.parameters[1] isa Tuple &&
+                V.parameters[1] === keys(v) && V.parameters[2] isa DataType &&
+                V.parameters[2] <: Tuple && all(S -> S isa Type, V.parameters[2].parameters)
+            fts = V.parameters[2].parameters
+            return V(ntuple(i -> _convert_leaf_target(fts[i], getfield(v, i)), length(fts)))
+        end
     end
     return convert(V, v)
 end
@@ -3259,7 +3466,13 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         return convert(T, p)
     elseif template isa Complex{<:Dual} && p isa Number
         return convert(T, p)
-    elseif template isa Base.ImmutableDict && p isa Base.ImmutableDict
+    elseif !_is_builtin_dict(template) && !_is_builtin_array(template) &&
+            !_is_structured_array(template) &&
+            SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
+        lifted = _lift_sciml(template, p, st)
+        lifted !== p && return lifted
+    end
+    if template isa Base.ImmutableDict && p isa Base.ImmutableDict
         K = keytype(template)
         V = valtype(template)
         entries = [(k, _lift_dict_val(template, k, v, V, st)) for (k, v) in p]
@@ -3463,24 +3676,28 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
     elseif template isa LinearAlgebra.UniformScaling && p isa LinearAlgebra.UniformScaling
         return LinearAlgebra.UniformScaling(_lift_to_dual_p(template.λ, p.λ, st))
     elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
-        if ismutable(p)
-            mkey = (T, p)
-            if mkey in st.active
-                shell = _alloc_cyclic_lift_sciml(template, p, st)
-                st.memo[mkey] = shell
-                return shell
-            end
-            push!(st.active, mkey)
-            out = try
-                _lift_portions(template, p, FD_PORTIONS, st)
-            finally
-                delete!(st.active, mkey)
-            end
-            return _finish_mutable_lift_sciml!(T, p, out, st)
-        end
-        return _lift_portions(template, p, FD_PORTIONS, st)
+        return _lift_sciml(template, p, st)
     end
     return convert(T, p)
+end
+
+function _lift_sciml(template::T, p, st::_LiftState) where {T}
+    if ismutable(p)
+        mkey = (T, p)
+        if mkey in st.active
+            shell = _alloc_cyclic_lift_sciml(template, p, st)
+            st.memo[mkey] = shell
+            return shell
+        end
+        push!(st.active, mkey)
+        out = try
+            _lift_portions(template, p, FD_PORTIONS, st)
+        finally
+            delete!(st.active, mkey)
+        end
+        return _finish_mutable_lift_sciml!(T, p, out, st)
+    end
+    return _lift_portions(template, p, FD_PORTIONS, st)
 end
 
 _lift_portions(template, p, ::Tuple{}, st::_LiftState) = p

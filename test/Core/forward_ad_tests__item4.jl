@@ -5696,3 +5696,328 @@ Base.getindex(v::_R32MetaVec, i::Int) = v.data[i]
     end
     @test d_mv2 ≈ 0.5 atol = 1.0e-10
 end
+
+struct _R33SciMLVec{T, M} <: AbstractVector{T}
+    data::Vector{T}
+    meta::M
+end
+Base.size(v::_R33SciMLVec) = size(v.data)
+Base.getindex(v::_R33SciMLVec, i::Int) = v.data[i]
+SciMLStructures.isscimlstructure(::_R33SciMLVec) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, v::_R33SciMLVec) =
+    v.data, d -> _R33SciMLVec(d, v.meta), true
+SciMLStructures.replace(::SciMLStructures.Tunable, v::_R33SciMLVec, d) =
+    _R33SciMLVec(d, v.meta)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, v::_R33SciMLVec) =
+    v.meta, m -> _R33SciMLVec(v.data, m), true
+SciMLStructures.replace(::SciMLStructures.Constants, v::_R33SciMLVec, m) =
+    _R33SciMLVec(v.data, m)
+
+struct _R33MetaVec{T, M} <: AbstractVector{T}
+    data::Vector{T}
+    meta::M
+end
+Base.size(v::_R33MetaVec) = size(v.data)
+Base.getindex(v::_R33MetaVec, i::Int) = v.data[i]
+
+struct _R33SciMLDict{K, V, M} <: AbstractDict{K, V}
+    d::Dict{K, V}
+    meta::M
+end
+Base.iterate(m::_R33SciMLDict, s...) = iterate(m.d, s...)
+Base.length(m::_R33SciMLDict) = length(m.d)
+Base.getindex(m::_R33SciMLDict, k) = m.d[k]
+Base.haskey(m::_R33SciMLDict, k) = haskey(m.d, k)
+Base.get(m::_R33SciMLDict, k, default) = get(m.d, k, default)
+SciMLStructures.isscimlstructure(::_R33SciMLDict) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, m::_R33SciMLDict) =
+    m.d, d -> _R33SciMLDict(d, m.meta), true
+SciMLStructures.replace(::SciMLStructures.Tunable, m::_R33SciMLDict, d) =
+    _R33SciMLDict(d, m.meta)
+SciMLStructures.canonicalize(::SciMLStructures.Constants, m::_R33SciMLDict) =
+    m.meta, mt -> _R33SciMLDict(m.d, mt), true
+SciMLStructures.replace(::SciMLStructures.Constants, m::_R33SciMLDict, mt) =
+    _R33SciMLDict(m.d, mt)
+
+struct _R33MetaDict{K, V} <: AbstractDict{K, V}
+    d::Dict{K, V}
+    meta::Any
+end
+Base.iterate(m::_R33MetaDict, s...) = iterate(m.d, s...)
+Base.length(m::_R33MetaDict) = length(m.d)
+Base.getindex(m::_R33MetaDict, k) = m.d[k]
+Base.haskey(m::_R33MetaDict, k) = haskey(m.d, k)
+Base.get(m::_R33MetaDict, k, default) = get(m.d, k, default)
+
+@testset "R33: UnionAll NamedTuple, custom wrappers, Memory, Union reinit, singular SMatrix" begin
+    T1 = typeof(ForwardDiff.Tag(:r33, Float64))
+    D1 = ForwardDiff.Dual{T1, Float64, 1}
+    d1(x, dx = 1.0) = D1(x, ForwardDiff.Partials((dx,)))
+
+    # P0-2: UnionAll NamedTuple with TypeVar names
+    v_nt = Vector{NamedTuple{K, Tuple{D1}} where {K}}([(; a = d1(4.0))])
+    v_nt_s = NonlinearSolveBase.nodual_value(v_nt)
+    @test v_nt_s[1].a === 4.0
+    sol_nt = solve(
+        NonlinearProblem{false}((u, p) -> u^2 - first(p[1]), 1.0, v_nt), NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_nt.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_nt.u, 1) ≈ 0.25 atol = 1.0e-10
+
+    T_nt = NamedTuple{K, Tuple{D1}} where {K}
+    dct_c = Dict{Symbol, Union{T_nt, Dict}}(:a => (; x = d1(4.0)))
+    dct_c[:self] = dct_c
+    dct_cs = NonlinearSolveBase.nodual_value(dct_c)
+    @test dct_cs[:a].x === 4.0
+    @test dct_cs[:self] === dct_cs
+
+    # P0-3: Custom AbstractArray / AbstractDict wrappers (SciMLStructures and plain)
+    d_sv = ForwardDiff.derivative(3.0) do x
+        sv = _R33SciMLVec([x], 2x)
+        return only(
+            solve(
+                NonlinearProblem{false}(
+                    (u, p) -> [u[1]^2 - p[1] - p.meta], [2.0], sv,
+                ),
+                NewtonRaphson(),
+            ).u,
+        )
+    end
+    @test d_sv ≈ 0.5 atol = 1.0e-10
+
+    c_sv = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[1] - p.meta], [2.0], _R33SciMLVec([d1(3.0)], d1(6.0)),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_sv)
+    SciMLBase.reinit!(c_sv; p = _R33SciMLVec([4.0], 12.0))
+    sol_sv = solve!(c_sv)
+    @test ForwardDiff.value(only(sol_sv.u)) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_sv.u), 1) == 0.0
+
+    d_mv = ForwardDiff.derivative(3.0) do x
+        mv = _R33MetaVec([x], 2x)
+        return only(
+            solve(
+                NonlinearProblem{false}(
+                    (u, p) -> [u[1]^2 - p[1] - p.meta], [2.0], mv,
+                ),
+                NewtonRaphson(),
+            ).u,
+        )
+    end
+    @test d_mv ≈ 0.5 atol = 1.0e-10
+
+    d_mv_c = ForwardDiff.derivative(3.0) do x
+        mv = _R33MetaVec([Complex(x, zero(x))], 2x)
+        return real(
+            only(
+                solve(
+                    NonlinearProblem{false}(
+                        (u, p) -> [u[1]^2 - real(p[1]) - p.meta], [2.0], mv,
+                    ),
+                    NewtonRaphson(),
+                ).u,
+            ),
+        )
+    end
+    @test d_mv_c ≈ 0.5 atol = 1.0e-10
+
+    d_mv_b = ForwardDiff.derivative(3.0) do x
+        return solve(
+            IntervalNonlinearProblem{false}(
+                (u, p) -> u^2 - p[1] - p.meta, (0.0, 5.0), _R33MetaVec([x], 2x),
+            ),
+            Brent(),
+        ).u
+    end
+    @test d_mv_b ≈ 0.5 atol = 1.0e-10
+
+    d_sd = ForwardDiff.derivative(3.0) do x
+        sd = _R33SciMLDict(Dict(:a => x), 2x)
+        return only(
+            solve(
+                NonlinearProblem{false}(
+                    (u, p) -> [u[1]^2 - p[:a] - p.meta], [2.0], sd,
+                ),
+                NewtonRaphson(),
+            ).u,
+        )
+    end
+    @test d_sd ≈ 0.5 atol = 1.0e-10
+
+    c_sd = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[:a] - p.meta],
+            [2.0],
+            _R33SciMLDict(Dict(:a => d1(3.0)), d1(6.0)),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_sd)
+    SciMLBase.reinit!(c_sd; p = _R33SciMLDict(Dict(:a => 4.0), 12.0))
+    sol_sd = solve!(c_sd)
+    @test ForwardDiff.value(only(sol_sd.u)) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_sd.u), 1) == 0.0
+
+    d_md = ForwardDiff.derivative(3.0) do x
+        md = _R33MetaDict(Dict(:a => x), 2x)
+        return only(
+            solve(
+                NonlinearProblem{false}(
+                    (u, p) -> [u[1]^2 - p[:a] - p.meta], [2.0], md,
+                ),
+                NewtonRaphson(),
+            ).u,
+        )
+    end
+    @test d_md ≈ 0.5 atol = 1.0e-10
+
+    # P0-4: GenericMemory{Any} and custom AbstractDict meta::Any
+    @static if isdefined(Base, :GenericMemory)
+        m = Memory{Any}(undef, 1)
+        m[1] = d1(4.0)
+        @test NonlinearSolveBase.nodual_value(m)[1] === 4.0
+        d_mem_b = ForwardDiff.derivative(4.0) do x
+            mx = Memory{Any}(undef, 1)
+            mx[1] = x
+            return solve(
+                IntervalNonlinearProblem{false}((u, p) -> u^2 - p[1], (0.0, 5.0), mx),
+                Brent(),
+            ).u
+        end
+        @test d_mem_b ≈ 0.25 atol = 1.0e-10
+        d_mem_cap = ForwardDiff.derivative(2.0) do x
+            mc = Memory{Any}(undef, 1)
+            mc[1] = x
+            return only(
+                solve(
+                    NonlinearProblem{false}(
+                        (u, p) -> [u[1]^2 - p.a - mc[1]], [x], (; a = x),
+                    ),
+                    NewtonRaphson(),
+                ).u,
+            )
+        end
+        @test d_mem_cap ≈ 0.5 atol = 1.0e-10
+    end
+
+    d_md_b = ForwardDiff.derivative(3.0) do x
+        return solve(
+            IntervalNonlinearProblem{false}(
+                (u, p) -> u^2 - p[:a] - p.meta,
+                (0.0, 5.0),
+                _R33MetaDict(Dict(:a => 1.0), x),
+            ),
+            Brent(),
+        ).u
+    end
+    @test d_md_b ≈ 0.25 atol = 1.0e-10
+
+    d_md_cap = ForwardDiff.derivative(2.0) do x
+        md = _R33MetaDict(Dict(:a => 1.0), x)
+        return only(
+            solve(
+                NonlinearProblem{false}(
+                    (u, p) -> [u[1]^2 - p.a - md.meta], [x], (; a = x),
+                ),
+                NewtonRaphson(),
+            ).u,
+        )
+    end
+    @test d_md_cap ≈ 0.5 atol = 1.0e-10
+
+    # P1-1: Union container branches with Complex{Dual} target / nested Unions
+    NT_c = NamedTuple{(:a, :b), Tuple{Union{Complex{D1}, String}, D1}}
+    c_nt = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (p.a isa Number ? real(p.a) : 0.0) - p.b],
+            [2.0],
+            NT_c(("hi", d1(4.0))),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_nt)
+    SciMLBase.reinit!(c_nt; p = (; a = 5.0, b = 4.0))
+    sol_u1 = solve!(c_nt)
+    @test ForwardDiff.value(only(sol_u1.u)) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_u1.u), 1) == 0.0
+
+    p0_u2 = Dict{Symbol, Union{Complex{D1}, Vector{D1}}}(:a => [d1(4.0)])
+    c_d_u2 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (haskey(p, :b) ? real(p[:b]) : p[:a][1])],
+            [2.0],
+            p0_u2,
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_d_u2)
+    SciMLBase.reinit!(c_d_u2; p = Dict(:a => [4.0], :b => 9.0))
+    sol_u2 = solve!(c_d_u2)
+    @test ForwardDiff.value(only(sol_u2.u)) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_u2.u), 1) == 0.0
+
+    p1_u3 = Dict{Symbol, Union{D1, Vector{Union{D1, String}}}}(:a => d1(4.0))
+    c_u3 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (haskey(p, :b) ? p[:b][1] : p[:a])], [2.0], p1_u3,
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_u3)
+    SciMLBase.reinit!(c_u3; p = Dict(:a => 4.0, :b => [9.0]))
+    sol_u3 = solve!(c_u3)
+    @test ForwardDiff.value(only(sol_u3.u)) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_u3.u), 1) == 0.0
+
+    p2_u4 = Dict{Symbol, Union{D1, Dict{Symbol, Union{D1, String}}}}(:a => d1(4.0))
+    c_u4 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (haskey(p, :b) ? p[:b][:x] : p[:a])], [2.0], p2_u4,
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_u4)
+    SciMLBase.reinit!(c_u4; p = Dict(:a => 4.0, :b => Dict(:x => 9.0)))
+    sol_u4 = solve!(c_u4)
+    @test ForwardDiff.value(only(sol_u4.u)) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_u4.u), 1) == 0.0
+
+    p3_u5 = Dict{Symbol, Union{D1, Tuple{Union{D1, String}, D1}}}(:a => d1(4.0))
+    c_u5 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (haskey(p, :b) ? p[:b][1] + p[:b][2] : p[:a])],
+            [2.0],
+            p3_u5,
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_u5)
+    SciMLBase.reinit!(c_u5; p = Dict(:a => 4.0, :b => (5.0, 4.0)))
+    sol_u5 = solve!(c_u5)
+    @test ForwardDiff.value(only(sol_u5.u)) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(sol_u5.u), 1) == 0.0
+
+    # P2-1: Singular SMatrix{Dual} / SMatrix{BigFloat} sensitivity solve
+    Ds = ForwardDiff.Dual{ForwardDiff.Tag{:r33s, Float64}, Float64, 1}
+    ds = Ds(2.0, ForwardDiff.Partials((1.0,)))
+    zs = NonlinearSolveBase.implicit_sensitivity_solve(SA[ds ds; ds ds], SA[one(ds); one(ds)])
+    @test all(z -> isapprox(ForwardDiff.value(z), 0.25; atol = 1.0e-10), zs)
+    @test all(z -> isapprox(ForwardDiff.partials(z, 1), -0.125; atol = 1.0e-10), zs)
+
+    a_s = Ds(2.0, ForwardDiff.Partials((1.0,)))
+    b_s = Ds(2.0, ForwardDiff.Partials((2.0,)))
+    zs2 = NonlinearSolveBase.implicit_sensitivity_solve(
+        SA[a_s b_s; a_s b_s], SA[one(a_s); one(a_s)],
+    )
+    @test all(z -> isapprox(ForwardDiff.value(z), 0.25; atol = 1.0e-10), zs2)
+    @test ForwardDiff.partials(zs2[1], 1) ≈ -0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(zs2[2], 1) ≈ -0.125 atol = 1.0e-10
+
+    db = BigFloat(2)
+    zb = NonlinearSolveBase.implicit_sensitivity_solve(SA[db db; db db], SA[one(db); one(db)])
+    @test all(z -> isapprox(z, BigFloat(1) / 4; atol = BigFloat("1e-60")), zb)
+end
