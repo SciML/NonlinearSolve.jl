@@ -1,8 +1,37 @@
 using NonlinearSolveFirstOrder, LinearAlgebra, Test
+using LinearSolve: CholeskyFactorization, QRFactorization
 
 rosenbrock(u, p) = [10 * (u[2] - u[1]^2), 1 - u[1]]
 
 @testset "LevenbergMarquardt step acceptance" begin
+    @testset "Unrepresentable damping after a rejected step ($linsolve)" for linsolve in
+        (QRFactorization(), CholeskyFactorization())
+        residual(u, p) = 2 .* (u .- 2)
+        u0 = ones(2)
+        prob = NonlinearProblem(residual, u0)
+        abstol = 1.0e-12
+
+        # The exact step 1/(1 + λ) rounds away when added to 1. The next increase
+        # overflows either the damped diagonal (4λ) or λ itself.
+        for damping_increase_factor in (4.0, 16.0)
+            alg = LevenbergMarquardt(;
+                linsolve, disable_geodesic = Val(true), damping_initial = 2.0^1020,
+                damping_increase_factor
+            )
+            sol = solve(prob, alg; abstol, maxiters = 3)
+            @test sol.retcode == SciMLBase.ReturnCode.Stalled
+            @test sol.stats.nsteps == 1
+            @test sol.u == [1.0, 1.0]
+            @test sol.resid == [-2.0, -2.0]
+        end
+
+        alg = LevenbergMarquardt(; linsolve, disable_geodesic = Val(true))
+        sol = solve(prob, alg; abstol)
+        @test sol.retcode == SciMLBase.ReturnCode.Success
+        @test norm(residual(sol.u, prob.p), Inf) ≤ abstol
+        @test norm(sol.u .- 2, Inf) ≤ abstol / 2
+    end
+
     @testset "b_uphill = 0 never accepts an uphill step" begin
         prob = NonlinearLeastSquaresProblem(rosenbrock, [-1.2, 1.0])
         alg = LevenbergMarquardt(;

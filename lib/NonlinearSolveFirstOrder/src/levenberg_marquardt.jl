@@ -172,12 +172,25 @@ end
 function NonlinearSolveBase.callback_into_cache!(
         topcache, cache::LevenbergMarquardtDampingCache, args...
     )
-    if NonlinearSolveBase.last_step_accepted(topcache.trustregion_cache) &&
-            NonlinearSolveBase.last_step_accepted(topcache.descent_cache)
-        cache.λ_factor = 1 / cache.decrease_factor
+    accepted = NonlinearSolveBase.last_step_accepted(topcache.trustregion_cache) &&
+        NonlinearSolveBase.last_step_accepted(topcache.descent_cache)
+    accepted && (cache.λ_factor = 1 / cache.decrease_factor)
+    λ = cache.λ * cache.λ_factor
+    if !accepted
+        topcache.force_stop && return
+        DᵀD = cache.DᵀD
+        max_diagonal = DᵀD isa Number ? abs(DᵀD) :
+            isempty(DᵀD.diag) ? zero(real(λ)) : maximum(abs, DᵀD.diag)
+        # An infinite λ also turns structurally zero off-diagonal entries into NaNs.
+        if !isfinite(λ) || !isfinite(λ * max_diagonal)
+            topcache.retcode = ReturnCode.Stalled
+            topcache.force_stop = true
+            return
+        end
     end
-    cache.λ *= cache.λ_factor
-    return cache.λ_factor = cache.increase_factor
+    cache.λ = λ
+    cache.λ_factor = cache.increase_factor
+    return nothing
 end
 
 """
