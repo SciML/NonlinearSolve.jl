@@ -13,6 +13,9 @@ function SciMLBase.__solve(
         alias_u0 = false,
         termination_condition = nothing, kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("SimpleKlement is not supported under Reactant compilation; use SimpleBroyden().")
+    )
     # Extract alias_u0: if alias struct provided, use it; otherwise use alias_u0 kwarg
     _alias_u0 = alias === nothing ? alias_u0 : Utils.get_alias_u0(alias, alias_u0)
     x = NLBUtils.maybe_unaliased(prob.u0, _alias_u0)

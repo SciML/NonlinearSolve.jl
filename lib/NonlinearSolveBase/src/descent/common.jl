@@ -1,8 +1,7 @@
 """
     DescentResult(;
-        δu = missing, u = missing, success::Bool = true, linsolve_success::Bool = true,
-        extras = (;),
-        linsolve_retcode::ReturnCode.T = linsolve_success ? ReturnCode.Success : ReturnCode.Failure
+        δu = missing, u = missing, success = true, linsolve_success = true,
+        extras = (;), linsolve_retcode = nothing
     )
 
 Construct a `DescentResult` object.
@@ -29,6 +28,18 @@ Construct a `DescentResult` object.
     linsolve_retcode::ReturnCode.T
 end
 
+struct TracedDescentResult{DU, U, Success, LinearSuccess, Extras, Retcode}
+    δu::DU
+    u::U
+    success::Success
+    linsolve_success::LinearSuccess
+    extras::Extras
+    linsolve_retcode::Retcode
+end
+
+_linsolve_retcode(success::Bool) = success ? ReturnCode.Success : ReturnCode.Failure
+_linsolve_retcode(success) = ReturnCode.Failure
+
 function DescentResult(δu, u, success::Bool, linsolve_success::Bool, extras)
     return DescentResult(
         δu, u, success, linsolve_success, extras,
@@ -36,13 +47,23 @@ function DescentResult(δu, u, success::Bool, linsolve_success::Bool, extras)
     )
 end
 
+function DescentResult(δu, u, success, linsolve_success, extras)
+    return TracedDescentResult(
+        δu, u, success, linsolve_success, extras, _linsolve_retcode(linsolve_success)
+    )
+end
+
 function DescentResult(;
-        δu = missing, u = missing, success::Bool = true, linsolve_success::Bool = true,
-        extras = (;),
-        linsolve_retcode::ReturnCode.T = linsolve_success ? ReturnCode.Success : ReturnCode.Failure
+        δu = missing, u = missing, success = true, linsolve_success = true,
+        extras = (;), linsolve_retcode = _linsolve_retcode(linsolve_success)
     )
     @assert δu !== missing || u !== missing
-    return DescentResult(δu, u, success, linsolve_success, extras, linsolve_retcode)
+    if success isa Bool && linsolve_success isa Bool && linsolve_retcode isa ReturnCode.T
+        return DescentResult(δu, u, success, linsolve_success, extras, linsolve_retcode)
+    end
+    return TracedDescentResult(
+        δu, u, success, linsolve_success, extras, linsolve_retcode
+    )
 end
 
 """
@@ -93,6 +114,12 @@ function _more_scaling(s)
                        or `Auto`), got `$(s)`.")
     )
 end
+
+@inline function _map_step!!(f::F, dest, args::Vararg{Any, N}) where {F, N}
+    @bb dest .= f.(args...)
+    return dest
+end
+_map_step!!(f, dest::Number, args...) = f(args...)
 
 """
     normal_form_workspace(J)

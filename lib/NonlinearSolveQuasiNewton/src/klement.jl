@@ -77,6 +77,9 @@ function InternalAPI.init(
         prob::AbstractNonlinearProblem, alg::KlementUpdateRule,
         J, fu, u, du, args...; kwargs...
     )
+    ReactantCore.within_compile() && throw(
+        ArgumentError("Klement is not supported under Reactant compilation; use Broyden().")
+    )
     @bb Jdu = similar(fu)
     if J isa Diagonal || J isa Number
         J_cache, J_cache_2, Jdu_cache = nothing, nothing, nothing

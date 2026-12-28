@@ -31,7 +31,7 @@ run_qa(
         #   Tracker: @grad, data, track;  ReverseDiff: value;  Base: setindex
         #   NonlinearSolveBase(.Utils): can_setindex, Utils, build_null_solution, evaluate_f,
         #     evaluate_f!!, init_termination_cache, maybe_unaliased, restructure, safe_similar,
-        #     safe_vec, unwrap_val
+        #     safe_vec, unwrap_val, _initialized_result, traced_matrix_solve
         #   SimpleNonlinearSolve (own internal): simplenonlinearsolve_solve_up
         all_qualified_accesses_are_public = (;
             ignore = (
@@ -39,7 +39,7 @@ run_qa(
                 :Utils, :build_null_solution,
                 :evaluate_f, :evaluate_f!!, :init_termination_cache, :maybe_unaliased,
                 :restructure, :safe_similar, :safe_vec, :unwrap_val, :setindex,
-                :simplenonlinearsolve_solve_up,
+                :simplenonlinearsolve_solve_up, :_initialized_result, :traced_matrix_solve,
             ),
         ),
         # Still non-public in their owning packages, main module + Tracker / ReverseDiff /

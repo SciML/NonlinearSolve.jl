@@ -133,24 +133,55 @@ function NonlinearSolveBase.reset_update_rule_state!(cache::BroydenUpdateRuleCac
 end
 
 function InternalAPI.solve!(
+        cache::BroydenUpdateRuleCache, J⁻¹::Number, fu, u, du; kwargs...
+    )
+    dfu = fu - cache.dfu
+    J⁻¹dfu = J⁻¹ * dfu
+    if cache.rule isa GoodBroydenUpdateRule
+        right = conj(du) * J⁻¹
+        denom = dot(du, J⁻¹dfu)
+    else
+        right = conj(dfu)
+        denom = cache.internalnorm(dfu)^2
+    end
+    denom = ifelse(iszero(denom), eltype(u)(1.0e-5), denom)
+    cache.dfu = fu
+    return J⁻¹ + ((du - J⁻¹dfu) / denom) * right
+end
+
+function InternalAPI.solve!(
         cache::BroydenUpdateRuleCache, J⁻¹, fu, u, du; kwargs...
     )
     T = eltype(u)
     @bb @. cache.dfu = fu - cache.dfu
     @bb cache.J⁻¹dfu = J⁻¹ × vec(cache.dfu)
     if cache.rule isa GoodBroydenUpdateRule
-        # `rmul` is the row `du' * J⁻¹`. It is formed with `transpose` since the limited
-        # memory operator has no complex `adjoint`.
-        @bb @. cache.du_cache = conj(du)
-        @bb cache.u_cache = transpose(J⁻¹) × vec(cache.du_cache)
+        # Transposing this column gives the right factor du' * J⁻¹.
+        if eltype(du) <: Real
+            right_step = du
+        else
+            @bb @. cache.du_cache = conj(du)
+            right_step = cache.du_cache
+        end
+        @bb cache.u_cache = transpose(J⁻¹) × vec(right_step)
         denom = dot(du, cache.J⁻¹dfu)
         rmul = transpose(Utils.safe_vec(cache.u_cache))
     else
         denom = cache.internalnorm(cache.dfu)^2
         rmul = Utils.safe_vec(cache.dfu)'
     end
-    @bb @. cache.du_cache = (du - cache.J⁻¹dfu) / ifelse(iszero(denom), T(1.0e-5), denom)
-    @bb J⁻¹ += vec(cache.du_cache) × rmul
+    denom = ifelse(iszero(denom), T(1.0e-5), denom)
+    @bb @. cache.du_cache = (du - cache.J⁻¹dfu) / denom
+    if J⁻¹ isa Matrix{<:Complex} && eltype(du) <: Complex &&
+            cache.du_cache isa Array && parent(rmul) isa Vector
+        for j in axes(J⁻¹, 2), i in axes(J⁻¹, 1)
+            J⁻¹[i, j] += cache.du_cache[i] * rmul[j]
+        end
+    elseif ReactantCore.within_compile() && J⁻¹ isa AbstractMatrix
+        @bb J⁻¹ .+= reshape(vec(cache.du_cache), :, 1) .* reshape(rmul, 1, :)
+    else
+        @bb J⁻¹ += vec(cache.du_cache) × rmul
+    end
     @bb copyto!(cache.dfu, fu)
     return J⁻¹
 end
@@ -164,12 +195,12 @@ function InternalAPI.solve!(
     if cache.rule isa GoodBroydenUpdateRule
         @bb @. cache.J⁻¹dfu = J⁻¹_diag * cache.dfu
         denom = dot(du, cache.J⁻¹dfu)
-        @bb @. J⁻¹_diag += (du - cache.J⁻¹dfu) * conj(du) * J⁻¹_diag /
-            ifelse(iszero(denom), T(1.0e-5), denom)
+        denom = ifelse(iszero(denom), T(1.0e-5), denom)
+        @bb @. J⁻¹_diag += (du - cache.J⁻¹dfu) * conj(du) * J⁻¹_diag / denom
     else
         denom = cache.internalnorm(cache.dfu)^2
-        @bb @. J⁻¹_diag += (du - J⁻¹_diag * cache.dfu) * conj(cache.dfu) /
-            ifelse(iszero(denom), T(1.0e-5), denom)
+        denom = ifelse(iszero(denom), T(1.0e-5), denom)
+        @bb @. J⁻¹_diag += (du - J⁻¹_diag * cache.dfu) * conj(cache.dfu) / denom
     end
     @bb copyto!(cache.dfu, fu)
     return Diagonal(vec(J⁻¹_diag))
