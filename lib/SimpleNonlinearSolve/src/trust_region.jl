@@ -140,8 +140,6 @@ function SciMLBase.__solve(
         NonlinearSolveBase.select_jacobian_autodiff(prob, alg.autodiff)
 
     fx = NLBUtils.evaluate_f(prob, x)
-    norm_fx = L2_NORM(fx)
-
     @bb xo = copy(x)
     fx_cache = Utils.should_cache_fx(prob, prob.f) ?
         NLBUtils.safe_similar(fx) : fx
@@ -151,6 +149,13 @@ function SciMLBase.__solve(
     abstol, reltol,
         tc_cache = NonlinearSolveBase.init_termination_cache(
         prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
+    )
+
+    solved, retcode, fx_sol, x_sol = Utils.check_termination(
+        tc_cache, fx, x, xo, prob
+    )
+    solved && return trust_region_solution(
+        prob, alg, x_sol, fx_sol, retcode, J, autodiff, fx_cache, jac_cache
     )
 
     # Set default trust region radius if not specified by user.
@@ -164,7 +169,7 @@ function SciMLBase.__solve(
         end
     end
 
-    fₖ = norm_fx^2 / T(2)
+    fₖ = trust_region_objective(fx, T)
     H = transpose(J) * J
     g = NLBUtils.restructure(x, J' * NLBUtils.safe_vec(fx))
     shrink_counter = 0
@@ -175,11 +180,6 @@ function SciMLBase.__solve(
     @bb Hδ = copy(x)
     dogleg_cache = (; δsd, δN_δsd, δN)
 
-    solved, retcode, fx_sol, x_sol = Utils.check_termination(
-        tc_cache, fx, x, xo, prob
-    )
-    solved && return SciMLBase.build_solution(prob, alg, x_sol, fx_sol; retcode)
-
     for _ in 1:maxiters
         # Solve the trust region subproblem.
         δ = dogleg_method!!(dogleg_cache, J, fx, g, Δ)
@@ -187,7 +187,7 @@ function SciMLBase.__solve(
 
         fx = NLBUtils.evaluate_f!!(prob, fx, x)
 
-        fₖ₊₁ = L2_NORM(fx)^2 / T(2)
+        fₖ₊₁ = trust_region_objective(fx, T)
 
         # Compute the ratio of the actual to predicted reduction.
         @bb Hδ = H × vec(δ)
@@ -210,7 +210,9 @@ function SciMLBase.__solve(
                 x_sol = Utils.check_termination(
                 tc_cache, fx, x, xo, prob
             )
-            solved && return SciMLBase.build_solution(prob, alg, x_sol, fx_sol; retcode)
+            solved && return trust_region_solution(
+                prob, alg, x_sol, fx_sol, retcode, nothing, autodiff, fx_cache, jac_cache
+            )
 
             # Take the step.
             @bb copyto!(xo, x)
@@ -238,6 +240,35 @@ function SciMLBase.__solve(
     end
 
     return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.MaxIters)
+end
+
+trust_region_objective(fx, ::Type{T}) where {T} = L2_NORM(fx)^2 / T(2)
+# Avoid differentiating the norm at a zero primal residual.
+trust_region_objective(fx, ::Type{T}) where {T <: Dual} = sum(abs2, fx) / T(2)
+
+function trust_region_solution(prob, alg, x, fx, retcode, J, autodiff, fx_cache, jac_cache)
+    if eltype(x) <: Dual && prob isa ImmutableNonlinearProblem &&
+            retcode == ReturnCode.Success && length(x) == length(fx) &&
+            all(iszero ∘ ForwardDiff.value, fx)
+        if J === nothing
+            J = Utils.compute_jacobian!!(nothing, prob, autodiff, fx_cache, x, jac_cache)
+        end
+        # At an exact root the Newton step has zero primal part, so only the
+        # primal Jacobian is needed to cancel the residual's partials.
+        step = try
+            ForwardDiff.value.(J) \ NLBUtils.safe_vec(fx)
+        catch err
+            err isa LinearAlgebra.SingularException || rethrow()
+            nothing
+        end
+        # Subtract to detect nonfinite partials, which Dual isfinite ignores.
+        if step === nothing || !all(s -> iszero(s - s), step)
+            return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.ConvergenceFailure)
+        end
+        @bb x .-= NLBUtils.restructure(x, step)
+        fx = NLBUtils.evaluate_f!!(prob, fx, x)
+    end
+    return SciMLBase.build_solution(prob, alg, x, fx; retcode)
 end
 
 function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
