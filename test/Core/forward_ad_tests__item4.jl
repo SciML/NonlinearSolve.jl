@@ -4316,3 +4316,110 @@ end
     @test c_any_v.p[1] === D(9.0, ForwardDiff.Partials((0.0,)))
     @test c_any_v.p[2] === 2.0
 end
+
+struct _OpaqueStructP
+    data::Any
+end
+SciMLStructures.isscimlstructure(::_OpaqueStructP) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_OpaqueStructP) =
+    p.data, _OpaqueStructP, true
+SciMLStructures.replace(::SciMLStructures.Tunable, ::_OpaqueStructP, v) = _OpaqueStructP(v)
+
+struct _FreshInitTagR21 end
+
+@testset "Union container eltypes with absent Dual branches" begin
+    d1a = ForwardDiff.derivative(3.0) do x
+        ForwardDiff.derivative(2.0) do y
+            p = Union{Vector{typeof(x)}, typeof(y)}[[x]]
+            only(solve(NonlinearProblem((u, p) -> u .- p[1][1], [1.0], p), NewtonRaphson()).u)
+        end
+    end
+    @test d1a ≈ 0.0 atol = 1.0e-10
+
+    d1b = ForwardDiff.derivative(3.0) do x
+        ForwardDiff.derivative(2.0) do y
+            p = (a = x, b = Union{Float64, typeof(y)}[])
+            only(solve(NonlinearProblem((u, p) -> u .- p.a, [1.0], p), NewtonRaphson()).u)
+        end
+    end
+    @test d1b ≈ 0.0 atol = 1.0e-10
+
+    d1d = ForwardDiff.derivative(3.0) do x
+        ForwardDiff.derivative(2.0) do y
+            p = Dict{Symbol, Union{Vector{typeof(x)}, typeof(y)}}(:a => [x])
+            only(solve(NonlinearProblem((u, p) -> u .- p[:a][1], [1.0], p), NewtonRaphson()).u)
+        end
+    end
+    @test d1d ≈ 0.0 atol = 1.0e-10
+
+    d1e = ForwardDiff.derivative(3.0) do x
+        ForwardDiff.derivative(2.0) do y
+            p = (a = x, b = Base.ImmutableDict{Symbol, Union{Float64, typeof(y)}}())
+            only(solve(NonlinearProblem((u, p) -> u .- p.a, [1.0], p), NewtonRaphson()).u)
+        end
+    end
+    @test d1e ≈ 0.0 atol = 1.0e-10
+
+    D1 = ForwardDiff.Dual{:u_branch_w1, Float64, 1}
+    D2 = ForwardDiff.Dual{:u_branch_w1, Float64, 2}
+    dw = D1(2.0, ForwardDiff.Partials((1.0,)))
+    sol_w = solve(
+        NonlinearProblem((u, p) -> u .- p.a, [1.0], (a = dw, b = Union{Float64, D2}[])),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_w.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_w.u[1], 1) ≈ 1.0 atol = 1.0e-10
+end
+
+@testset "init with opaque SciMLStructure and unprimed ForwardDiff.Tag" begin
+    f_op!(du, u, p) = (du .= u .^ 2 .- p.s.data; nothing)
+    d_op_s = ForwardDiff.derivative(4.0) do x
+        only(solve(NonlinearProblem(f_op!, [1.0], (; s = _OpaqueStructP([x]))), NewtonRaphson()).u)
+    end
+    d_op_i = ForwardDiff.derivative(4.0) do x
+        only(solve!(init(NonlinearProblem(f_op!, [1.0], (; s = _OpaqueStructP([x]))), NewtonRaphson())).u)
+    end
+    @test d_op_s ≈ 0.25 atol = 1.0e-10
+    @test d_op_i ≈ 0.25 atol = 1.0e-10
+
+    # Unprimed `ForwardDiff.Tag{F, V}` constructed by type before `init`
+    D_fresh = ForwardDiff.Dual{ForwardDiff.Tag{_FreshInitTagR21, Float64}, Float64, 1}
+    d_fresh = D_fresh(4.0, ForwardDiff.Partials((1.0,)))
+    u0_fresh = [D_fresh(1.0, ForwardDiff.Partials((0.0,)))]
+    prob_fresh = NonlinearProblem((du, u, p) -> (du .= u .^ 2 .- p.a; nothing), u0_fresh, (; a = [d_fresh]))
+    sol_fresh = solve!(init(prob_fresh, NewtonRaphson()))
+    @test ForwardDiff.value(sol_fresh.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_fresh.u[1], 1) ≈ 0.25 atol = 1.0e-10
+end
+
+@testset "reinit! lifting shared mutable Dict across different template types" begin
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:lift_shared_types, Float64}, Float64, 1}
+    d = D(2.0, ForwardDiff.Partials((1.0,)))
+    f(u, p) = [u[1] - p.a[:k], u[2] - real(p.b[:k])]
+    p0 = (
+        a = Dict{Symbol, D}(:k => d),
+        b = Dict{Symbol, Complex{D}}(:k => Complex(d, zero(d))),
+    )
+    cache = init(NonlinearProblem(f, [1.0, 1.0], p0), NewtonRaphson())
+    d_shared = Dict(:k => 3.0)
+    SciMLBase.reinit!(cache; p = (a = d_shared, b = d_shared))
+    sol = solve!(cache)
+    @test ForwardDiff.value.(sol.u) ≈ [3.0, 3.0] atol = 1.0e-10
+    @test ForwardDiff.partials.(sol.u, 1) ≈ [0.0, 0.0] atol = 1.0e-10
+    @test cache.p.a isa Dict{Symbol, D}
+    @test cache.p.b isa Dict{Symbol, Complex{D}}
+end
+
+@testset "Cyclic SVector{1, Any} preserves StaticArray type" begin
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:cyc_svec_any, Float64}, Float64, 1}
+    d = D(2.0, ForwardDiff.Partials((1.0,)))
+    a = Any[d]
+    s = SVector{1, Any}((a,))
+    push!(a, s)
+
+    @test typeof(NonlinearSolveBase.nodual_value(s)) === SVector{1, Any}
+    f_sv(u, p::SVector) = u .- p[1][1]
+    sol = solve(NonlinearProblem(f_sv, [1.0], s), NewtonRaphson())
+    @test ForwardDiff.value(sol.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol.u[1], 1) ≈ 1.0 atol = 1.0e-10
+end

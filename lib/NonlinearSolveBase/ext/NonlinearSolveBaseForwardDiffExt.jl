@@ -610,13 +610,33 @@ function (::RetagDual{T, D})(x::Dual) where {T, D}
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
 
+_dual_tag_type(::Type{Dual{T, V, N}}) where {T, V, N} = T
+_dual_npartials_type(::Type{Dual{T, V, N}}) where {T, V, N} = N
+
+function _strip_leaf_type(
+        ::StripDual{Dual{Td, Vd, N_d}}, ::Type{T},
+    ) where {Td, Vd, N_d, T <: Dual}
+    return T <: Dual{Td, <:Any, N_d} ? typeof(ForwardDiff.value(zero(T))) : T
+end
+function _retag_leaf_type(g, ::Type{D}, ::Type{T}) where {D <: Dual, T <: Dual}
+    Td = _dual_tag_type(D)
+    N_d = _dual_npartials_type(D)
+    if T <: Dual{Td, <:Any, N_d} || (!(T <: Dual{Td}) && _safe_promote_dual(D, T) === D)
+        return typeof(g(zero(T)))
+    end
+    return T
+end
+_strip_leaf_type(g::RetagDual{T_new, D}, ::Type{T}) where {T_new, D <: Dual, T <: Dual} =
+    _retag_leaf_type(g, D, T)
+_strip_leaf_type(g, ::Type{T}) where {T <: Dual} = typeof(g(zero(T)))
+
 # Strip Duals from a container element/value type without synthesizing arbitrarily deep
 # nested Dict/ImmutableDict types.
 function _strip_type(g::G, @nospecialize(T)) where {G}
     T === Union{} && return Union{}
     T === Any && return Any
     if T <: Dual
-        return isconcretetype(T) ? typeof(g(zero(T))) : Real
+        return isconcretetype(T) ? _strip_leaf_type(g, T) : Real
     end
     if T <: Complex && real(T) <: Dual
         return isconcretetype(T) ? Complex{_strip_type(g, real(T))} : Complex
@@ -949,6 +969,10 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     # through mutable `similar`, and `IdDict` hashes immutable values recursively.
     if !ArrayInterface.can_setindex(x)
         if !ismutable(x) && !isbitstype(typeof(x))
+            if x isa StaticArray && fieldcount(typeof(x)) == 1 &&
+                    hasfield(typeof(x), :data) && getfield(x, :data) isa Tuple
+                return _imm_memo_call(v -> _map_readonly_array(g, v, st), st, x)
+            end
             imm_key = _imm_key!(st.slot, x, st.intern)
             if imm_key === nothing
                 out, _ = _map_readonly_array(g, x, st)
@@ -1209,8 +1233,7 @@ function _map_immutable_dict(g::G, d::Base.ImmutableDict, st::_MapState) where {
     K = keytype(d)
     V_in = valtype(d)
     if isempty(d)
-        V_out = V_in <: Dual ? (isconcretetype(V_in) ? typeof(g(zero(V_in))) : Any) :
-            _strip_type(g, V_in)
+        V_out = _strip_type(g, V_in)
         id_changed = V_out !== V_in
         id_changed && (st.changes += 1)
         return Base.ImmutableDict{K, V_out}(), id_changed
@@ -1735,6 +1758,8 @@ function (r::_SanitizeAndRetag{T, D})(x::Dual) where {T, D}
     d = r.san(convert(D, x))
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
+_strip_leaf_type(g::_SanitizeAndRetag{T_new, D}, ::Type{T}) where {T_new, D <: Dual, T <: Dual} =
+    _retag_leaf_type(g, D, T)
 
 struct _RestoreSymbolTags end
 function (r::_RestoreSymbolTags)(x::Dual{ForwardDiff.Tag{_SafeTag{S}, W}, V, N}) where {S, W, V, N}
@@ -2644,9 +2669,10 @@ function _alloc_cyclic_lift_sciml(template, p, st::_LiftState)
     return shell
 end
 
-function _finish_mutable_lift_sciml!(p, out, st::_LiftState)
-    if haskey(st.memo, p)
-        shell = st.memo[p]
+function _finish_mutable_lift_sciml!(::Type{T}, p, out, st::_LiftState) where {T}
+    mkey = (T, p)
+    if haskey(st.memo, mkey)
+        shell = st.memo[mkey]
         if typeof(shell) === typeof(out) && ismutable(shell) && shell !== out
             ok = true
             for i in 1:fieldcount(typeof(out))
@@ -2669,10 +2695,10 @@ function _finish_mutable_lift_sciml!(p, out, st::_LiftState)
             end
             ok && return shell::typeof(out)
         end
-        st.memo[p] = out
+        st.memo[mkey] = out
         return out
     end
-    st.memo[p] = out
+    st.memo[mkey] = out
     return out
 end
 
@@ -2784,7 +2810,8 @@ end
 function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T}
     p isa T && return p
     if ismutable(p)
-        haskey(st.memo, p) && return st.memo[p]
+        mkey = (T, p)
+        haskey(st.memo, mkey) && return st.memo[mkey]
         return _lift_to_dual_p_body(template, p, st)
     end
     if isbitstype(typeof(p)) ||
@@ -2824,7 +2851,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         K = keytype(template)
         V = valtype(template)
         out = empty(template, K, V)
-        ismutable(p) && (st.memo[p] = out)
+        ismutable(p) && (st.memo[(T, p)] = out)
         for (k, v) in p
             out[k] = _lift_dict_val(template, k, v, V, st)
         end
@@ -2847,7 +2874,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         elseif p isa AbstractArray && !isempty(template)
             if ismutable(p) && ArrayInterface.can_setindex(p)
                 out = similar(p, eltype(T))
-                st.memo[p] = out
+                st.memo[(T, p)] = out
                 same_size = size(template) == size(p)
                 for i in eachindex(p)
                     isassigned(p, i) || continue
@@ -2872,18 +2899,19 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         return convert(T, p)
     elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
         if ismutable(p)
-            if p in st.active
+            mkey = (T, p)
+            if mkey in st.active
                 shell = _alloc_cyclic_lift_sciml(template, p, st)
-                st.memo[p] = shell
+                st.memo[mkey] = shell
                 return shell
             end
-            push!(st.active, p)
+            push!(st.active, mkey)
             out = try
                 _lift_portions(template, p, FD_PORTIONS, st)
             finally
-                delete!(st.active, p)
+                delete!(st.active, mkey)
             end
-            return _finish_mutable_lift_sciml!(p, out, st)
+            return _finish_mutable_lift_sciml!(T, p, out, st)
         end
         return _lift_portions(template, p, FD_PORTIONS, st)
     end
@@ -3651,9 +3679,17 @@ function InternalAPI.forwarddiff_init(
         unbounded && !has_custom_linsolve && !has_custom_ad_tag &&
         !has_incompatible_jac_prototype && !has_incompatible_resid_prototype &&
         ad_prob.p isa Union{NamedTuple, Tuple} &&
+        _static_dual_type(ad_prob.p) === typeof(d) &&
+        (eltype(ad_prob.u0) === target_dual || eltype(SciMLBase.promote_u0(ad_prob.u0, ad_prob.p, nothing)) === target_dual) &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
         _supports_native_dual_stepping(alg_in)
+    if native
+        # Prime `T_param` before `T_jac` so `tagcount` orders `T_param ≺ T_jac`.
+        T_param = _dual_tag(d)
+        T_jac = ForwardDiff.Tag{typeof(ad_prob.f), target_dual}
+        native = _tag_precedes(T_param, T_jac)
+    end
     if native
         inner_prob = alias_u0 && ad_prob.u0 isa AbstractArray &&
             ArrayInterface.can_setindex(ad_prob.u0) ?
