@@ -4937,3 +4937,82 @@ end
     @test ForwardDiff.value(sol_box.u[1]) ≈ sqrt(2.0) atol = 1.0e-10
     @test ForwardDiff.partials(sol_box.u[1], 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
 end
+
+@testset "BigFloat nested AD, unorderable init tags, and Integer preservation on reinit!" begin
+    # 1. Nested BigFloat AD with Dual u0 (full-rank and rank-deficient)
+    bf_val = ForwardDiff.derivative(big"2.0") do x
+        ForwardDiff.derivative(x) do y
+            prob = NonlinearProblem{false}((u, p) -> u .^ 2 .- p, SA[y, y], SA[y, y])
+            return first(solve(prob, SimpleNewtonRaphson()).u)
+        end
+    end
+    @test bf_val isa BigFloat
+    @test bf_val ≈ -1 / (4 * big"2.0"^(3 // 2)) atol = big"1e-30"
+
+    bf_rd = ForwardDiff.derivative(big"2.0") do a
+        ForwardDiff.derivative(big"3.0") do b
+            prob = NonlinearProblem{false}(
+                (u, p) -> SA[u[1] - p.a * p.b], SA[a + 2b, a * b], (; a, b),
+            )
+            return solve(prob, SimpleNewtonRaphson()).u[2]
+        end
+    end
+    @test bf_rd isa BigFloat
+    @test bf_rd ≈ big"1.0" atol = big"1e-30"
+
+    # 2. init + solve! with mutually unorderable u0 and p Dual tags
+    Tag1 = typeof(ForwardDiff.Tag(:repro2_u0_r25, Float64))
+    D1 = ForwardDiff.Dual{Tag1, Float64, 1}
+    Dsym1 = ForwardDiff.Dual{:repro2_p_r25, Float64, 1}
+    Dsym2 = ForwardDiff.Dual{:repro2_u0_sym_r25, Float64, 1}
+
+    for (u0_t, p_t) in (
+            ([D1(1.0, ForwardDiff.Partials((1.0,)))], [Dsym1(2.0, ForwardDiff.Partials((1.0,)))]),
+            ([Dsym2(1.0, ForwardDiff.Partials((1.0,)))], [D1(2.0, ForwardDiff.Partials((1.0,)))]),
+            ([Dsym2(1.0, ForwardDiff.Partials((1.0,)))], [Dsym1(2.0, ForwardDiff.Partials((1.0,)))]),
+        )
+        prob_u = NonlinearProblem((u, p) -> u .- p, u0_t, p_t)
+        sol_ref = solve(prob_u, NewtonRaphson())
+        cache_u = init(prob_u, NewtonRaphson())
+        sol_c = solve!(cache_u)
+        @test sol_c.u == sol_ref.u
+    end
+
+    # 3. Integer preservation in Dict and Vector on reinit!
+    Tag3 = typeof(ForwardDiff.Tag(:repro3_r25, Float64))
+    D3 = ForwardDiff.Dual{Tag3, Float64, 1}
+    d3(x) = D3(x, ForwardDiff.Partials((1.0,)))
+
+    for p0 in (
+            Dict{Symbol, Union{Int, D3}}(:idx => 1, :val => d3(2.0)),
+            Dict{Symbol, Any}(:idx => 1, :val => d3(2.0)),
+        )
+        prob_d = NonlinearProblem((u, p) -> [u[get(p, :idx2, p[:idx])]^2 - p[:val]], [1.5], p0)
+        cache_d = init(prob_d, NewtonRaphson())
+        solve!(cache_d)
+        p1 = Dict{Symbol, Union{Int, Float64}}(:idx => 1, :idx2 => 1, :val => 4.0)
+        reinit!(cache_d; p = p1)
+        sol_d = solve!(cache_d)
+        @test cache_d.values_p[:idx2] === 1
+        @test ForwardDiff.value(sol_d.u[1]) ≈ 2.0 atol = 1.0e-10
+        @test ForwardDiff.partials(sol_d.u[1], 1) ≈ 0.0 atol = 1.0e-10
+    end
+
+    prob_v = NonlinearProblem((u, p) -> [u[p[end]]^2 - p[1]], [1.5], Any[d3(2.0), 1])
+    cache_v = init(prob_v, NewtonRaphson())
+    solve!(cache_v)
+    reinit!(cache_v; p = Union{Int, Float64}[4.0, 99.0, 1])
+    sol_v = solve!(cache_v)
+    @test cache_v.values_p[end] === 1
+    @test ForwardDiff.value(sol_v.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_v.u[1], 1) ≈ 0.0 atol = 1.0e-10
+
+    # 4. Adjoint of Vector reinitialized with 1×n Matrix
+    p_av = adjoint([d3(2.0), d3(3.0)])
+    c_av = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], p_av), NewtonRaphson())
+    solve!(c_av)
+    reinit!(c_av; p = [4.0 5.0])
+    sol_av = solve!(c_av)
+    @test ForwardDiff.value(sol_av.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_av.u[1], 1) ≈ 0.0 atol = 1.0e-10
+end

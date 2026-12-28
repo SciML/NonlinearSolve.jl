@@ -2148,20 +2148,40 @@ function _nullspace_projection(Jᵤ::AbstractMatrix{<:Dual}, Jᵤ_U0, U0ₚ)
     J0 = float.(_strip_all_duals.(Array(Jᵤ)))
     all(isfinite, J0) ||
         return U0ₚ - NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jᵤ_U0)
-    F = LinearAlgebra.svd(J0)
-    isempty(F.S) && return U0ₚ
-    smax = F.S[1]
-    iszero(smax) && return U0ₚ
-    tol = max(m, n) * eps(typeof(smax)) * smax
-    r = count(>(tol), F.S)
-    r == 0 && return U0ₚ
-    r == n && return nothing
-    scale = inv(smax)
-    Jr = if r == m
-        scale .* Array(Jᵤ)
+    if eltype(J0) <: Union{Float32, Float64, ComplexF32, ComplexF64}
+        F = LinearAlgebra.svd(J0)
+        isempty(F.S) && return U0ₚ
+        smax = F.S[1]
+        iszero(smax) && return U0ₚ
+        tol = max(m, n) * eps(typeof(smax)) * smax
+        r = count(>(tol), F.S)
+        r == 0 && return U0ₚ
+        r == n && return nothing
+        scale = inv(smax)
+        Jr = if r == m
+            scale .* Array(Jᵤ)
+        else
+            Ur = @view F.U[:, 1:r]
+            (scale .* Ur') * Array(Jᵤ)
+        end
     else
-        Ur = @view F.U[:, 1:r]
-        (scale .* Ur') * Array(Jᵤ)
+        k = min(m, n)
+        k == 0 && return U0ₚ
+        F = LinearAlgebra.qr(J0, LinearAlgebra.ColumnNorm())
+        R = F.R
+        smax = abs(R[1, 1])
+        iszero(smax) && return U0ₚ
+        tol = max(m, n) * eps(typeof(smax)) * smax
+        r = count(i -> abs(R[i, i]) > tol, 1:k)
+        r == 0 && return U0ₚ
+        r == n && return nothing
+        scale = inv(smax)
+        Jr = if r == m
+            scale .* Array(Jᵤ)
+        else
+            Ur = @view Matrix(F.Q)[:, 1:r]
+            (scale .* Ur') * Array(Jᵤ)
+        end
     end
     T = promote_type(eltype(Jr), eltype(U0ₚ))
     K = zeros(T, n + r, n + r)
@@ -2933,7 +2953,7 @@ function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
         tv = template[k]
         (v isa typeof(tv) || _lift_compatible(tv, v)) && return _lift_to_dual_p(tv, v, st)
     end
-    if v isa V && !(v isa Number && _dual_type(V) !== Nothing)
+    if v isa V && (!(v isa Number) || v isa Integer || _dual_type(V) === Nothing)
         return v
     end
     for tv in values(template)
@@ -2949,7 +2969,7 @@ function _lift_array_elem(
         tv = template[i]
         (v isa typeof(tv) || _lift_compatible(tv, v)) && return _lift_to_dual_p(tv, v, st)
     end
-    if v isa V && !(v isa Number && _dual_type(V) !== Nothing)
+    if v isa V && (!(v isa Number) || v isa Integer || _dual_type(V) === Nothing)
         return v
     end
     for j in eachindex(template)
@@ -3039,10 +3059,22 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             _lift_to_dual_p(parent(template), parent(p), st), Symbol(p.uplo)
         )
     elseif template isa LinearAlgebra.Adjoint && p isa AbstractArray
-        p_parent = p isa LinearAlgebra.Adjoint ? parent(p) : adjoint(p)
+        p_parent = if p isa LinearAlgebra.Adjoint
+            parent(p)
+        elseif parent(template) isa AbstractVector && ndims(p) == 2 && size(p, 1) == 1
+            vec(adjoint(p))
+        else
+            adjoint(p)
+        end
         return LinearAlgebra.Adjoint(_lift_to_dual_p(parent(template), p_parent, st))
     elseif template isa LinearAlgebra.Transpose && p isa AbstractArray
-        p_parent = p isa LinearAlgebra.Transpose ? parent(p) : transpose(p)
+        p_parent = if p isa LinearAlgebra.Transpose
+            parent(p)
+        elseif parent(template) isa AbstractVector && ndims(p) == 2 && size(p, 1) == 1
+            vec(transpose(p))
+        else
+            transpose(p)
+        end
         return LinearAlgebra.Transpose(_lift_to_dual_p(parent(template), p_parent, st))
     elseif template isa LinearAlgebra.UpperHessenberg && p isa LinearAlgebra.UpperHessenberg
         return LinearAlgebra.UpperHessenberg(_lift_to_dual_p(parent(template), parent(p), st))
@@ -3437,8 +3469,15 @@ function InternalAPI.forwarddiff_solve(
             proto = eval_prob.f.resid_prototype === nothing ? eval_prob.u0 :
                 eval_prob.f.resid_prototype
             d_ep = _dual_zero(eval_prob.p)
-            T_fu = promote_type(eltype(proto), eltype(eval_prob.u0))
-            d_ep isa Dual && (T_fu = promote_type(T_fu, typeof(d_ep)))
+            E_pr = eltype(proto)
+            E_u = eltype(eval_prob.u0)
+            T_fu = (E_pr <: Dual && E_u <: Dual) ? _safe_promote_dual(E_pr, E_u) :
+                promote_type(E_pr, E_u)
+            if d_ep isa Dual && T_fu !== _UnorderableDual
+                T_fu = T_fu <: Dual ? _safe_promote_dual(T_fu, typeof(d_ep)) :
+                    promote_type(T_fu, typeof(d_ep))
+            end
+            T_fu === _UnorderableDual && (T_fu = Any)
             fu = Utils.safe_similar(proto, T_fu)
             eval_prob.f(fu, eval_prob.u0, eval_prob.p)
             fu
@@ -3900,7 +3939,9 @@ function InternalAPI.forwarddiff_init(
     unbounded = !hasproperty(ad_prob, :lb) || (ad_prob.lb === nothing && ad_prob.ub === nothing)
     has_custom_linsolve = _has_custom_linsolve(alg_in)
     has_custom_ad_tag = _has_custom_ad_tag(alg_in)
-    target_dual = promote_type(eltype(newprob.u0), typeof(d))
+    E_u0 = eltype(newprob.u0)
+    target_dual = E_u0 <: Dual ? _safe_promote_dual(E_u0, typeof(d)) :
+        promote_type(E_u0, typeof(d))
     has_incompatible_jac_prototype = hasfield(typeof(ad_prob.f), :jac_prototype) &&
         ad_prob.f.jac_prototype !== nothing &&
         eltype(ad_prob.f.jac_prototype) !== target_dual
@@ -3908,6 +3949,7 @@ function InternalAPI.forwarddiff_init(
         ad_prob.f.resid_prototype !== nothing &&
         eltype(ad_prob.f.resid_prototype) !== target_dual
     native = primal !== init && prob isa NonlinearProblem &&
+        target_dual !== _UnorderableDual &&
         unbounded && !has_custom_linsolve && !has_custom_ad_tag &&
         !has_incompatible_jac_prototype && !has_incompatible_resid_prototype &&
         ad_prob.p isa Union{NamedTuple, Tuple} &&
