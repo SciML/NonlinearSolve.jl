@@ -5081,3 +5081,85 @@ end
     end
     @test d_nlls_iip ≈ fill(0.25, 2, 2) atol = 1.0e-8
 end
+
+@testset "Set/Dict Dual keys, InitialFailure u0 tangents, dual_solution, and array memo" begin
+    # P0-2 (a): Set([x]) inside NamedTuple p
+    d_set_nt = ForwardDiff.derivative(2.0) do x
+        prob = NonlinearProblem{false}(
+            (u, p) -> [u[1] - p.a - sum(p.s)], [1.0], (; a = x, s = Set([x]))
+        )
+        return only(solve(prob, NewtonRaphson()).u)
+    end
+    @test d_set_nt isa Float64
+    @test d_set_nt ≈ 2.0 atol = 1.0e-10
+
+    # P0-2 (b): Set([x]) captured in closure + NamedTuple Dual p
+    d_set_cl = ForwardDiff.derivative(2.0) do x
+        s = Set([x])
+        prob = NonlinearProblem{false}((u, p) -> [u[1] - p.a - sum(s)], [1.0], (; a = x))
+        return only(solve(prob, NewtonRaphson()).u)
+    end
+    @test d_set_cl isa Float64
+    @test d_set_cl ≈ 2.0 atol = 1.0e-10
+
+    # P0-2 (c): Dict(x => x) and Base.ImmutableDict(x => x)
+    d_dict_k = ForwardDiff.derivative(2.0) do x
+        prob = NonlinearProblem{false}(
+            (u, p) -> [u[1] - sum(k + v for (k, v) in p)], [1.0], Dict(x => x)
+        )
+        return only(solve(prob, NewtonRaphson()).u)
+    end
+    @test d_dict_k isa Float64
+    @test d_dict_k ≈ 2.0 atol = 1.0e-10
+
+    d_idict_k = ForwardDiff.derivative(2.0) do x
+        prob = NonlinearProblem{false}(
+            (u, p) -> [u[1] - sum(k + v for (k, v) in p)], [1.0], Base.ImmutableDict(x => x)
+        )
+        return only(solve(prob, NewtonRaphson()).u)
+    end
+    @test d_idict_k isa Float64
+    @test d_idict_k ≈ 2.0 atol = 1.0e-10
+
+    # P1-1: InitialFailure preserves u0 tangents across solve, init+solve!, and developer API
+    D_if = ForwardDiff.Dual{ForwardDiff.Tag{:r27_initfail, Float64}, Float64, 1}
+    d_if(x) = D_if(x, ForwardDiff.Partials((1.0,)))
+    initprob = NonlinearProblem{false}((v, p) -> v .^ 2 .+ 1.0, [1.0], 0.0)
+    data = SciMLBase.OverrideInitData(initprob, nothing, nothing, nothing)
+    fn = NonlinearFunction{false}((u, p) -> u .- p.a; initialization_data = data)
+    prob_if = NonlinearProblem(fn, [d_if(1.0)], (; a = d_if(2.0)))
+    s1 = solve(prob_if, NewtonRaphson())
+    s2 = solve!(init(prob_if, NewtonRaphson()))
+    @test s1.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test s2.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test s1.u == s2.u
+    @test ForwardDiff.partials(only(s1.u), 1) == 1.0
+    @test ForwardDiff.partials(only(s2.u), 1) == 1.0
+    sol_api, part_api = NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
+        prob_if, NewtonRaphson()
+    )
+    @test sol_api.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test only(part_api) == ForwardDiff.Partials((1.0,))
+
+    # P2-1: nonlinearsolve_dual_solution accepts structured p
+    D_ds = ForwardDiff.Dual{ForwardDiff.Tag{:r27_dualsol, Float64}, Float64, 1}
+    prob_ds = NonlinearProblem{false}(
+        (u, p) -> [u[1]^2 - p.a[1]], [1.5], (; a = [D_ds(4.0, ForwardDiff.Partials((1.0,)))])
+    )
+    sol_ds, part_ds = NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
+        prob_ds, NewtonRaphson()
+    )
+    du_ds = NonlinearSolveBase.nonlinearsolve_dual_solution(sol_ds.u, part_ds, prob_ds.p)
+    @test ForwardDiff.value(only(du_ds)) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(only(du_ds), 1) ≈ 0.25 atol = 1.0e-10
+
+    # P2-2: _lift_to_dual_p_body memoizes mutable numeric arrays on reinit!
+    v0 = [D_ds(4.0, ForwardDiff.Partials((1.0,)))]
+    prob_m = NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1][1]], [1.5], (v0, v0))
+    cache_m = init(prob_m, NewtonRaphson())
+    solve!(cache_m)
+    v1 = [9.0]
+    reinit!(cache_m; p = (v1, v1))
+    @test cache_m.p[1] === cache_m.p[2]
+    @test cache_m.values_p[1] === cache_m.values_p[2]
+end

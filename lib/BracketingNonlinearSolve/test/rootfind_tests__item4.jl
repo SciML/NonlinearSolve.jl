@@ -815,3 +815,54 @@ end
     @test d_box == 0.0
     @test d_nb == 0.0
 end
+
+@testset "Muller complex/Dual middle and captured Set{Dual}" begin
+    # (a) Complex tspan + Dual p
+    da = ForwardDiff.derivative(4.0) do p
+        prob = IntervalNonlinearProblem((u, p) -> u^2 + p, (0.0 + 0.0im, 2.0 + 1.0im), p)
+        return imag(solve(prob, Muller()).u)
+    end
+    @test da isa Float64
+    @test da ≈ 0.25 atol = 1.0e-8
+
+    # (b) Real tspan + Complex Muller.middle + Dual p
+    db = ForwardDiff.derivative(4.0) do p
+        prob = IntervalNonlinearProblem((u, p) -> u^2 + p, (0.0, 2.0), p)
+        return imag(solve(prob, Muller(1.0 + 0.1im)).u)
+    end
+    @test db isa Float64
+    @test db ≈ 0.25 atol = 1.0e-8
+
+    # (c) Complex tspan + captured Dual
+    dc = ForwardDiff.derivative(4.0) do p
+        prob = IntervalNonlinearProblem((u, _) -> u^2 + p, (0.0 + 0.0im, 2.0 + 1.0im))
+        return imag(solve(prob, Muller()).u)
+    end
+    @test dc isa Float64
+    @test dc ≈ 0.25 atol = 1.0e-8
+
+    # (d) Dual Muller.middle + Dual p
+    dd = ForwardDiff.derivative(4.0) do p
+        prob = IntervalNonlinearProblem((u, p) -> u^2 - p, (0.0, 3.0), p)
+        return solve(prob, Muller(p / 2)).u
+    end
+    @test dd isa Float64
+    @test dd ≈ 0.25 atol = 1.0e-8
+
+    # (e) Dual Muller.middle + captured Dual
+    de = ForwardDiff.derivative(4.0) do p
+        prob = IntervalNonlinearProblem((u, _) -> u^2 - p, (0.0, 3.0))
+        return solve(prob, Muller(p / 2)).u
+    end
+    @test de isa Float64
+    @test de ≈ 0.25 atol = 1.0e-8
+
+    # Set{Dual} captured in closure + IntervalNonlinearProblem
+    ds = ForwardDiff.derivative(4.0) do x
+        s = Set([x])
+        prob = IntervalNonlinearProblem{false}((u, _) -> u^2 - sum(s), (0.0, 5.0))
+        return solve(prob, Brent()).u
+    end
+    @test ds isa Float64
+    @test ds ≈ 0.25 atol = 1.0e-8
+end

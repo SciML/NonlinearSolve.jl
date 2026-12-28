@@ -269,7 +269,7 @@ function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
     fields = if T <: AbstractArray
         (eltype(T),)
     elseif T <: AbstractDict
-        (valtype(T),)
+        (keytype(T), valtype(T))
     else
         fieldtypes(T)
     end
@@ -564,7 +564,9 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
             acc isa _UnorderableDual && return acc
         end
     elseif x isa AbstractDict
-        for v in values(x)
+        for (k, v) in x
+            acc = _combine_dual(acc, _dual_zero_runtime(k, seen, imm_seen, slot, intern))
+            acc isa _UnorderableDual && return acc
             acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
         end
@@ -1804,7 +1806,8 @@ function _collect_dual_types!(
             _collect_dual_types!(x[i], out, seen, imm_seen, imm_roots, slot, intern)
         end
     elseif x isa AbstractDict
-        for v in values(x)
+        for (k, v) in x
+            _collect_dual_types!(k, out, seen, imm_seen, imm_roots, slot, intern)
             _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
         end
     elseif x isa Core.SimpleVector
@@ -2443,6 +2446,19 @@ end
 _zero_partials(::Number, d) = zero(ForwardDiff.partials(d))
 _zero_partials(u, d) = map(_ -> zero(ForwardDiff.partials(d)), vec(u))
 
+function _u0_initial_failure_partials(u, u0_ad, d::Dual{T, V, N}) where {T, V, N}
+    N == 0 && return _zero_partials(u, d)
+    if u0_ad isa Number && u isa Number
+        return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0_ad, j), Val(N)))
+    elseif u0_ad isa AbstractArray && u isa AbstractArray && length(u0_ad) == length(u)
+        return map(
+            x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, x, j), Val(N))),
+            vec(u0_ad),
+        )
+    end
+    return _zero_partials(u, d)
+end
+
 _primal_tol(x::Dual) = _strip_all_duals(x)
 _primal_tol(x) = x
 
@@ -2642,7 +2658,8 @@ function _build_dual_solution(
         _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
     )
     partials = if sol.retcode == SciMLBase.ReturnCode.InitialFailure
-        _zero_partials(u, d)
+        (!(prob isa IntervalNonlinearProblem) && _has_tag_duals(d, u0_ad)) ?
+            _u0_initial_failure_partials(u, u0_ad, d) : _zero_partials(u, d)
     elseif has_p_tag || has_bound_tag
         _root_partials(prob, sol, p, values_p, u, eff_post, d, eff_alg, eff_post_cache, u0_ad)
     elseif !(prob isa IntervalNonlinearProblem) && _has_tag_duals(d, u0_ad)
@@ -2701,7 +2718,8 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
         _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
     )
     partials = if sol.retcode == SciMLBase.ReturnCode.InitialFailure
-        _zero_partials(sol.u, d)
+        (!(prob isa IntervalNonlinearProblem) && d isa Dual && _has_tag_duals(d, prob.u0)) ?
+            _u0_initial_failure_partials(sol.u, prob.u0, d) : _zero_partials(sol.u, d)
     elseif has_p_tag || has_bound_tag
         _root_partials(prob, sol, prob.p, newprob.p, sol.u, nothing, d, alg)
     elseif !(prob isa IntervalNonlinearProblem) && d isa Dual && _has_tag_duals(d, prob.u0)
@@ -2760,6 +2778,14 @@ function NonlinearSolveBase.nonlinearsolve_dual_solution(
         ::Union{<:AbstractArray{<:Dual{T}}, Dual{T}}
     ) where {T}
     return map(Dual{T}, u, Utils.restructure(u, partials))
+end
+
+function NonlinearSolveBase.nonlinearsolve_dual_solution(u, partials, p)
+    d = _dual_zero(p)
+    d isa Dual || throw(
+        MethodError(NonlinearSolveBase.nonlinearsolve_dual_solution, (u, partials, p))
+    )
+    return NonlinearSolveBase.nonlinearsolve_dual_solution(u, partials, d)
 end
 
 _permuted_dims_perm(::PermutedDimsArray{T, N, perm}) where {T, N, perm} = perm
@@ -3108,7 +3134,9 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         return typeof(template).name.wrapper(length(p), nzind, nz_new)
     elseif template isa AbstractArray
         if eltype(T) <: Number
-            return convert(T, p)
+            out = convert(T, p)
+            ismutable(p) && ismutable(out) && (st.memo[(T, p)] = out)
+            return out
         elseif p isa AbstractArray && !isempty(template)
             if ismutable(p) && ArrayInterface.can_setindex(p)
                 out = similar(p, eltype(T))
@@ -3792,6 +3820,19 @@ function InternalAPI.forwarddiff_solve(
     endpoints = _interval_endpoints(prob.tspan)
     endpoints === nothing && return nothing
     t1, t2 = endpoints
+    if !ForwardDiff.can_dual(typeof(_strip_all_duals(t1))) ||
+            !ForwardDiff.can_dual(typeof(_strip_all_duals(t2)))
+        return nothing
+    end
+    alg_in_early = extract_alg(args, kwargs, has_kwargs(prob) ? prob.kwargs : kwargs)
+    if alg_in_early !== nothing && hasfield(typeof(alg_in_early), :middle)
+        mid = getfield(alg_in_early, :middle)
+        if mid !== nothing && (
+                !ForwardDiff.can_dual(typeof(_strip_all_duals(mid))) || _has_duals(mid)
+            )
+            return nothing
+        end
+    end
     d_p = _dual_zero(prob.p)
     d_t = _combine_dual(_dual_zero(t1), _dual_zero(t2))
     d_f = _dual_zero(_unwrap_f(prob).f.f)
