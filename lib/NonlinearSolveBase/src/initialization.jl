@@ -101,12 +101,18 @@ initialization_alg(initprob, autodiff) = nothing
 
 function update_initial_values!(cache::AbstractNonlinearSolveCache, u0, p)
     InternalAPI.reinit!(cache; u = get_u(cache), u0, p)
-    cache.prob = SciMLBase.remake(cache.prob; u0, p)
+    cache.prob = SciMLBase.remake(
+        cache.prob; u0, p,
+        interpret_symbolicmap = !(p isa AbstractDict && cache.prob.p isa AbstractDict),
+    )
     return cache
 end
 
 function update_initial_values!(prob::AbstractNonlinearProblem, u0, p)
-    return SciMLBase.remake(prob; u0, p)
+    return SciMLBase.remake(
+        prob; u0, p,
+        interpret_symbolicmap = !(p isa AbstractDict && prob.p isa AbstractDict),
+    )
 end
 
 function _run_initialization!(

@@ -226,7 +226,7 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
             return @closure (
                 du, u, p,
             ) -> begin
-                resid = Utils.safe_similar(du, length(sol.resid))
+                resid = Utils.safe_similar(du, size(sol.resid))
                 prob.f(resid, u, p)
                 prob.f.vjp(du, resid, u, p)
                 du .*= 2
@@ -248,7 +248,7 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
             ) -> begin
                 J = Utils.safe_similar(du, length(sol.resid), length(u))
                 prob.f.jac(J, u, p)
-                resid = Utils.safe_similar(du, length(sol.resid))
+                resid = Utils.safe_similar(du, size(sol.resid))
                 prob.f(resid, u, p)
                 mul!(reshape(du, 1, :), vec(resid)', J, 2, false)
                 return nothing
@@ -284,12 +284,12 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
                 return @closure (du, u, p) -> begin
                     ff = @closure uu -> begin
                         T = promote_type(eltype(uu), eltype(du))
-                        r = Utils.safe_similar(uu, T, length(sol.resid))
+                        r = Utils.safe_similar(uu, T, size(sol.resid))
                         raw_f(r, uu, p)
                         return r
                     end
                     J = DI.jacobian(ff, autodiff, u)
-                    mul!(du, J', ff(u), 2, false)
+                    mul!(vec(du), J', vec(ff(u)), 2, false)
                     return nothing
                 end
             else
@@ -299,14 +299,15 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
                         return 2 * LinearAlgebra.dot(J, raw_f(u, p))
                     end
                     J = DI.jacobian(Base.Fix2(raw_f, p), autodiff, u)
-                    return 2 .* (J' * raw_f(u, p))
+                    g = 2 .* (J' * vec(raw_f(u, p)))
+                    return u isa AbstractVector ? g : Utils.safe_reshape(g, size(u))
                 end
             end
         end
 
         if SciMLBase.isinplace(prob)
             return @closure (du, u, p) -> begin
-                resid = Utils.safe_similar(du, length(sol.resid))
+                resid = Utils.safe_similar(du, size(sol.resid))
                 raw_f(resid, u, p)
                 # Using `Constant` lead to dual ordering issues
                 ff = @closure (du, u) -> raw_f(du, u, p)

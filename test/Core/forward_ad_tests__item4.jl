@@ -5016,3 +5016,68 @@ end
     @test ForwardDiff.value(sol_av.u[1]) ≈ 2.0 atol = 1.0e-10
     @test ForwardDiff.partials(sol_av.u[1], 1) ≈ 0.0 atol = 1.0e-10
 end
+
+@testset "Bounded Matrix NonlinearProblem and Matrix NLLS AD" begin
+    # 1. OOP bounded NonlinearProblem with Matrix u0 (interior and active bounds)
+    d_oop_int = ForwardDiff.derivative(4.0) do a
+        prob = NonlinearProblem{false}(
+            (u, p) -> u .^ 2 .- p, [1.5 1.5; 1.5 1.5], a;
+            lb = zeros(2, 2), ub = fill(5.0, 2, 2),
+        )
+        return solve(prob, TrustRegion()).u
+    end
+    @test d_oop_int ≈ fill(0.25, 2, 2) atol = 1.0e-8
+
+    d_oop_act = ForwardDiff.derivative(4.0) do a
+        prob = NonlinearProblem{false}(
+            (u, p) -> u .^ 2 .- p, [1.5 1.5; 1.5 1.5], a;
+            lb = [0.0 0.0; 0.0 0.0], ub = [1.0 5.0; 5.0 5.0],
+        )
+        return solve(prob, TrustRegion()).u
+    end
+    @test d_oop_act[1, 1] ≈ 0.0 atol = 1.0e-8
+    @test d_oop_act[1, 2] ≈ 0.25 atol = 1.0e-8
+    @test d_oop_act[2, 1] ≈ 0.25 atol = 1.0e-8
+    @test d_oop_act[2, 2] ≈ 0.25 atol = 1.0e-8
+
+    # 2. IIP bounded NonlinearProblem with Matrix u0
+    d_iip_int = ForwardDiff.derivative(4.0) do a
+        prob = NonlinearProblem{true}(
+            (du, u, p) -> (du .= u .^ 2 .- p; nothing), [1.5 1.5; 1.5 1.5], a;
+            lb = zeros(2, 2), ub = fill(5.0, 2, 2),
+        )
+        return solve(prob, TrustRegion()).u
+    end
+    @test d_iip_int ≈ fill(0.25, 2, 2) atol = 1.0e-8
+
+    # 3. IIP bounded NonlinearProblem with Matrix u0 and analytic jac
+    d_iip_jac = ForwardDiff.derivative(4.0) do a
+        nf = NonlinearFunction{true}(
+            (du, u, p) -> (du .= u .^ 2 .- p; nothing);
+            jac = (J, u, p) -> (J .= Diagonal(2 .* vec(u)); nothing),
+        )
+        prob = NonlinearProblem(
+            nf, [1.5 1.5; 1.5 1.5], a;
+            lb = zeros(2, 2), ub = fill(5.0, 2, 2),
+        )
+        return solve(prob, TrustRegion()).u
+    end
+    @test d_iip_jac ≈ fill(0.25, 2, 2) atol = 1.0e-8
+
+    # 4. OOP and IIP Matrix NonlinearLeastSquaresProblem with structured Dual p
+    d_nlls_oop = ForwardDiff.derivative(4.0) do a
+        prob = NonlinearLeastSquaresProblem{false}(
+            (u, p) -> u .^ 2 .- p.a, [1.5 1.5; 1.5 1.5], (; a),
+        )
+        return solve(prob, GaussNewton()).u
+    end
+    @test d_nlls_oop ≈ fill(0.25, 2, 2) atol = 1.0e-8
+
+    d_nlls_iip = ForwardDiff.derivative(4.0) do a
+        prob = NonlinearLeastSquaresProblem{true}(
+            (du, u, p) -> (du .= u .^ 2 .- p.a; nothing), [1.5 1.5; 1.5 1.5], (; a),
+        )
+        return solve(prob, GaussNewton()).u
+    end
+    @test d_nlls_iip ≈ fill(0.25, 2, 2) atol = 1.0e-8
+end

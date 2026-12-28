@@ -2700,7 +2700,9 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
     has_bound_tag = d isa Dual && hasfield(typeof(prob), :lb) && (
         _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
     )
-    partials = if has_p_tag || has_bound_tag
+    partials = if sol.retcode == SciMLBase.ReturnCode.InitialFailure
+        _zero_partials(sol.u, d)
+    elseif has_p_tag || has_bound_tag
         _root_partials(prob, sol, prob.p, newprob.p, sol.u, nothing, d, alg)
     elseif !(prob isa IntervalNonlinearProblem) && d isa Dual && _has_tag_duals(d, prob.u0)
         _u0_only_partials(prob, sol, newprob.p, d, sol.u, nothing, alg)
@@ -3752,7 +3754,8 @@ function _interval_secant_solve(
     end
     alg = alg_in === nothing ? sol.alg : alg_in
     if _same_tag(d, f_at_root)
-        partials = if _dual_npartials(f_at_root) == 0
+        partials = if sol.retcode == SciMLBase.ReturnCode.InitialFailure ||
+                _dual_npartials(f_at_root) == 0
             zero(ForwardDiff.partials(f_at_root))
         else
             # Non-NewtonBracket bracketing methods ignore `jac` by contract.

@@ -786,3 +786,32 @@ end
     @test r_iv isa Float64
     @test r_iv ≈ 0.5 + 0.5 / sqrt(2.0) atol = 1.0e-10
 end
+
+struct _R26UnstrippableBox{T}
+    a::T
+end
+
+@testset "IntervalNonlinearProblem InitialFailure gives zero derivative" begin
+    d_strip = ForwardDiff.derivative(2.0) do a
+        solve(IntervalNonlinearProblem((u, p) -> u^2 + p, (1.0, 2.0), a), ITP()).u
+    end
+    d_cap = ForwardDiff.derivative(2.0) do a
+        solve(IntervalNonlinearProblem((u, _) -> u^2 + a, (1.0, 2.0)), ITP()).u
+    end
+    d_box = ForwardDiff.derivative(2.0) do a
+        solve(
+            IntervalNonlinearProblem(
+                (u, p) -> u^2 + p.a, (1.0, 2.0), _R26UnstrippableBox(a)
+            ),
+            ITP(),
+        ).u
+    end
+    d_nb = ForwardDiff.derivative(2.0) do a
+        fn = IntervalNonlinearFunction((u, _) -> u^2 + a; jac = (u, _) -> 2u)
+        solve(IntervalNonlinearProblem(fn, (1.0, 2.0)), NewtonBracket()).u
+    end
+    @test d_strip == 0.0
+    @test d_cap == 0.0
+    @test d_box == 0.0
+    @test d_nb == 0.0
+end

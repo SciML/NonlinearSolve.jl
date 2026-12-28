@@ -24,11 +24,11 @@ run_qa(
         #     get_linear_solver, get_u, init, init_nonlinearsolve_trace, init_termination_cache,
         #     last_step_accepted, maybe_unaliased,
         #     maybe_unwrap_prob_for_enzyme, NewtonDescentCache, NonlinearSolveDefaultInit,
-        #     nodual_value, prepare_default_bounds, reinit!, reinit_common!, reinit_self!,
+        #     prepare_default_bounds, reinit!, reinit_common!, reinit_self!,
         #     requires_normal_form_jacobian, requires_normal_form_rhs, reset!, reset_timer!,
         #     returns_norm_form_damping, run_initialization!, safe_dot, safe_vec, solve!,
         #     standardize_forwarddiff_tag, step!
-        #   ForwardDiff: partials;  LinearSolve: update_tolerances!
+        #   LinearSolve: update_tolerances!
         all_qualified_accesses_are_public = (;
             ignore = (
                 Symbol("@internal_caches"), :NewtonDescentCache,
@@ -36,7 +36,7 @@ run_qa(
                 :check_and_update!, :evaluate_f, :evaluate_f!, :evaluate_f!!, :get_fu,
                 :get_linear_solver, :get_u, :init, :init_nonlinearsolve_trace,
                 :init_termination_cache, :last_step_accepted,
-                :maybe_unaliased, :maybe_unwrap_prob_for_enzyme, :nodual_value, :partials,
+                :maybe_unaliased, :maybe_unwrap_prob_for_enzyme,
                 :prepare_default_bounds,
                 :reinit!, :reinit_common!, :reinit_self!, :requires_normal_form_jacobian,
                 :requires_normal_form_rhs, :reset!, :reset_timer!, :returns_norm_form_damping,
