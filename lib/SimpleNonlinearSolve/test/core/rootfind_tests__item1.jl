@@ -53,3 +53,22 @@ include("setup_rootfindtestsnippet.jl")
         end
     end
 end
+
+@testset "SimpleTrustRegion with a singular Jacobian" begin
+    for u0 in ([0.0], SA[0.0], SA[0.0, 0.0, 0.0, 0.0])
+        prob = NonlinearProblem{false}((u, p) -> one.(u), u0)
+        @test solve(prob, SimpleTrustRegion()).retcode === ReturnCode.InternalLinearSolveFailed
+    end
+
+    triangular = NonlinearProblem{false}((u, p) -> [1.0 1.0; 0.0 0.0] * u .- [2.0, 0.0], zeros(2))
+    @test solve(triangular, SimpleTrustRegion()).retcode === ReturnCode.Success
+
+    line_product(u, p) = SA[u[1] + 2u[2] - 3, u[1] * u[2] - 1]
+    line_circle(u, p) = SA[u[1] + u[2] - 2, u[1]^2 + u[2]^2 - 2]
+    for f in (line_product, line_circle), T in (Float32, Float64), rule in (Val(false), Val(true))
+        prob = NonlinearProblem{false}(f, SA[zero(T), zero(T)])
+        sol = solve(prob, SimpleTrustRegion(; nlsolve_update_rule = rule))
+        @test sol.retcode === ReturnCode.Success
+        @test norm(sol.resid) ≤ sqrt(eps(T))
+    end
+end
