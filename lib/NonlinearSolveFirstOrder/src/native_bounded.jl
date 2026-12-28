@@ -341,7 +341,12 @@ function _box_linear_solve!(cache, J, b, scale, diagonal, lower_rhs)
     InternalAPI.reinit!(linear.lincache; u = _box_vector(cache.u), p = cache.p)
     result = linear.lincache(; A = linear.system, b = rhs, linu = zero(scale))
     if !result.success || !all(isfinite, result.u)
-        cache.retcode, cache.force_stop = ReturnCode.InternalLinearSolveFailed, true
+        cache.retcode = if hasfield(typeof(result), :retcode) && result.retcode === SINGULAR_RETCODE
+            result.retcode
+        else
+            ReturnCode.InternalLinearSolveFailed
+        end
+        cache.force_stop = true
         return zero(scale)
     end
     return _box_vector(result.u) .* .!iszero.(scale)

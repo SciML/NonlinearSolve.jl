@@ -37,11 +37,16 @@ using NonlinearSolveBase: NonlinearSolveBase, AbstractNonlinearSolveAlgorithm,
     AbstractApproximateJacobianUpdateRule, AbstractDescentDirection,
     AbstractApproximateJacobianUpdateRuleCache,
     Utils, InternalAPI, get_timer_output, @static_timeit,
-    update_trace!, L2_NORM, NewtonDescent, NonlinearVerbosity, reused_jacobian
+    update_trace!, L2_NORM, NewtonDescent, NonlinearVerbosity, reused_jacobian,
+    jacobian_computed_at_construction
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, NLStats, ReturnCode,
     NonlinearProblem, NonlinearFunction, NoSpecialize
 using SciMLLogging: @SciMLMessage, None, AbstractVerbosityPreset
 using SciMLOperators: SciMLOperators, AbstractSciMLOperator
+
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ? ReturnCode.Singular :
+    nothing
 
 include("reset_conditions.jl")
 include("structure.jl")
@@ -52,6 +57,9 @@ include("lbroyden.jl")
 include("klement.jl")
 
 include("solve.jl")
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :NonlinearAlgSpec)
+    include("alg_specs.jl")
+end
 
 @setup_workload begin
     nonlinear_functions = (

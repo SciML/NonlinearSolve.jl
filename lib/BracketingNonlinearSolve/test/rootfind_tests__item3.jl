@@ -1,10 +1,10 @@
 using BracketingNonlinearSolve
 include("setup_rootfindingtestsnippet.jl")
 
-prob = IntervalNonlinearProblem(quadratic_f, (1.0, 20.0), 2.0)
-prob_lin = IntervalNonlinearProblem(linear_f, (-1.0, 1.0), 0.0)
+prob = IntervalNonlinearProblem(quadratic_fn, (1.0, 20.0), 2.0)
+prob_lin = IntervalNonlinearProblem(linear_fn, (-1.0, 1.0), 0.0)
 
-@testset for alg in (Alefeld(), Bisection(), Brent(), ITP(), Ridder(), ModAB(), nothing)
+@testset for alg in (Alefeld(), Bisection(), Brent(), ITP(), Ridder(), ModAB(), NewtonBisection(), nothing)
     sol = solve(prob, alg; abstol = 0.0)
     # Test that solution is to floating point precision
     @test sol.retcode == ReturnCode.FloatingPointLimit

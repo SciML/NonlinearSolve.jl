@@ -157,7 +157,8 @@ end
         jac = nothing
         autodiff = jac_or_autodiff
     end
-    _alg = HomotopyContinuationJL(alg; autodiff)
+    # Reuse the path starts when comparing the unfiltered and filtered roots.
+    _alg = HomotopyContinuationJL(alg; autodiff, seed = 0x00012345)
     @testset "`NonlinearProblem`" begin
         fn = NonlinearFunction(rhs; jac)
         prob = NonlinearProblem(fn, [1.0, 2.0], [2.0, 3.0])
@@ -171,12 +172,7 @@ end
 
         @testset "no real solutions" begin
             _prob = remake(prob; p = zeros(2))
-            # Seed the HC path tracker so the near-real-boundary behavior is
-            # reproducible run-to-run. HC uses random γ-trick starts by
-            # default, so `HC.results(; only_real = true)` can surface a
-            # varying number of near-real complex roots across runs, which
-            # made `length(_sol) == 1` flaky in CI.
-            _sol = solve(_prob, _alg; seed = 0x00012345)
+            _sol = solve(_prob, _alg)
             @test !_sol.converged
             # The meaningful invariant is that every returned `NonlinearSolution`
             # reports a non-success retcode — not the exact ensemble length,

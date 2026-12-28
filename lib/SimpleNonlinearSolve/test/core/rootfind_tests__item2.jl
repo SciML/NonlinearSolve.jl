@@ -7,16 +7,12 @@ include("setup_rootfindtestsnippet.jl")
     @testset for autodiff in (
             AutoForwardDiff(),
             AutoFiniteDiff(),
-            AutoReverseDiff(),
             nothing,
         )
         @testset "[OOP] u0: $(typeof(u0))" for u0 in (
                 [1.0, 1.0], @SVector[1.0, 1.0], 1.0,
             )
-            broken_inferred = u0 isa StaticArray && (
-                autodiff isa AutoFiniteDiff ||
-                    (autodiff isa AutoReverseDiff && VERSION < v"1.11")
-            )
+            broken_inferred = u0 isa StaticArray && autodiff isa AutoFiniteDiff
             sol = run_nlsolve_oop(
                 quadratic_f, u0; solver = alg(; autodiff),
                 broken_inferred

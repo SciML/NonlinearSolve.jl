@@ -68,7 +68,10 @@ function InternalAPI.solve!(
         δu = Utils.restructure(SciMLBase.get_du(cache, idx), linres.u)
         if !linres.success
             set_du!(cache, δu, idx)
-            return DescentResult(; δu, success = false, linsolve_success = false)
+            return DescentResult(;
+                δu, success = false, linsolve_success = false,
+                linsolve_retcode = linres.retcode
+            )
         end
     else
         @assert J !== nothing "`J` must be provided when `preinverted_jacobian = Val(false)`."

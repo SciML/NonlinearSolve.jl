@@ -94,7 +94,7 @@ function InternalAPI.init(
     )
 end
 
-function InternalAPI.solve!(
+@inline function InternalAPI.solve!(
         cache::NewtonDescentCache, J, fu, u, idx::Val = Val(1);
         skip_solve::Bool = false, new_jacobian::Bool = true, kwargs...
     )
@@ -130,7 +130,10 @@ function InternalAPI.solve!(
             δu = Utils.restructure(SciMLBase.get_du(cache, idx), linres.u)
             if !linres.success
                 set_du!(cache, δu, idx)
-                return DescentResult(; δu, success = false, linsolve_success = false)
+                return DescentResult(;
+                    δu, success = false, linsolve_success = false,
+                    linsolve_retcode = linres.retcode
+                )
             end
         end
     end

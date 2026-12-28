@@ -112,7 +112,8 @@ function InternalAPI.reinit!(cache::LevenbergMarquardtDampingCache, args...; kwa
         if ArrayInterface.can_setindex(cache.DᵀD.diag)
             cache.DᵀD.diag .= cache.min_damping
         else
-            cache.DᵀD = Diagonal(ones(typeof(cache.DᵀD.diag)) * cache.min_damping)
+            # Broadcasting keeps the container type of the field; `false` also zeroes Inf/NaN.
+            cache.DᵀD = Diagonal(cache.DᵀD.diag .* false .+ cache.min_damping)
         end
     end
     cache.J_damped = cache.λ .* cache.DᵀD
