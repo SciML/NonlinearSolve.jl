@@ -50,7 +50,7 @@ run_qa(
         #     jacobian, partials, pickchunksize, value
         #   DiffResults: DiffResult
         #   ForwardDiff.Chunk is documented and computes the configured default batch width.
-        #   Base: ReshapedArray, add_sum;  Core(.Compiler): Compiler, return_type;  LinearAlgebra: inv!
+        #   Base: ReshapedArray, add_sum;  Core(.Compiler): Compiler, SimpleVector, return_type;  LinearAlgebra: inv!
         #   FunctionWrappers: FunctionWrapper
         #   NonlinearSolveBase(.Utils/.InternalAPI): additional_incompatible_backend_check,
         #     condition_number, get_raw_f, get_u, linsolve_workspace,

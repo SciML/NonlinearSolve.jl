@@ -5448,3 +5448,137 @@ end
     @test ForwardDiff.value(s4.u[1]) ≈ 5.5 atol = 1.0e-10
     @test ForwardDiff.partials(s4.u[1], 1) ≈ 0.0 atol = 1.0e-10
 end
+
+@testset "Range truncation, UnionAll _strip_type, and non-Number Union reinit!" begin
+    # P0-1: StepRange truncation during RetagDual and reinit!
+    der_nl = ForwardDiff.derivative(0.7) do x
+        return solve(NonlinearProblem{false}((u, p) -> u - sum(p), 1.0, 0:x:5), NewtonRaphson()).u
+    end
+    der_iv = ForwardDiff.derivative(0.7) do x
+        return solve(
+            IntervalNonlinearProblem{false}((u, p) -> u - sum(p), (0.0, 30.0), 0:x:5), Brent()
+        ).u
+    end
+    der_ref = ForwardDiff.derivative(x -> sum(0:x:5), 0.7)
+    @test der_nl ≈ der_ref atol = 1.0e-10
+    @test der_iv ≈ der_ref atol = 1.0e-10
+
+    d_sr = ForwardDiff.Dual{ForwardDiff.Tag{:r31_sr, Float64}, Float64, 1}(
+        0.5, ForwardDiff.Partials((1.0,))
+    )
+    c_sr = init(NonlinearProblem{false}((u, p) -> u - sum(p), 1.0, 0:d_sr:2), NewtonRaphson())
+    solve!(c_sr)
+    for r_new in (0.0:0.1:0.3, 1.0:0.3:1.9, 1.9:-0.3:1.0)
+        reinit!(c_sr; p = r_new)
+        s = solve!(c_sr)
+        @test ForwardDiff.value(s.u) ≈ sum(r_new) atol = 1.0e-10
+        @test ForwardDiff.partials(s.u, 1) ≈ 0.0 atol = 1.0e-10
+    end
+    c_sr_idx = init(NonlinearProblem{false}((u, p) -> u - p[4], 1.0, 0:d_sr:2), NewtonRaphson())
+    solve!(c_sr_idx)
+    reinit!(c_sr_idx; p = 1.0:0.3:1.9)
+    s_idx = solve!(c_sr_idx)
+    @test ForwardDiff.value(s_idx.u) ≈ 1.9 atol = 1.0e-10
+    @test ForwardDiff.partials(s_idx.u, 1) ≈ 0.0 atol = 1.0e-10
+    # P1-3 case 2: 1-element range with step == 0
+    reinit!(c_sr; p = range(2.0, 2.0; length = 1))
+    s_1el = solve!(c_sr)
+    @test ForwardDiff.value(s_1el.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_1el.u, 1) ≈ 0.0 atol = 1.0e-10
+
+    # P0-2: UnitRange truncation during StripDual, RetagDual, and reinit!
+    d_ur = ForwardDiff.Dual{ForwardDiff.Tag{:r31_ur, Float64}, Float64, 1}(
+        0.1, ForwardDiff.Partials((1.0,))
+    )
+    r_ur = UnitRange(d_ur, d_ur + 4.5)
+    sol_ur = solve(NonlinearProblem{false}((u, p) -> u - sum(p), 1.0, r_ur), NewtonRaphson())
+    @test ForwardDiff.value(sol_ur.u) ≈ 10.5 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_ur.u, 1) ≈ 5.0 atol = 1.0e-10
+    der_ur = ForwardDiff.derivative(0.1) do x
+        return solve(
+            NonlinearProblem{false}((u, p) -> u - sum(p), 1.0, UnitRange(x, x + 4.5)),
+            NewtonRaphson(),
+        ).u
+    end
+    @test der_ur ≈ 5.0 atol = 1.0e-10
+    c_ur = init(
+        NonlinearProblem{false}((u, p) -> u - sum(p), 1.0, UnitRange(d_ur, d_ur + 3.0)),
+        NewtonRaphson(),
+    )
+    solve!(c_ur)
+    reinit!(c_ur; p = 0.1:4.5)
+    s_ur = solve!(c_ur)
+    @test ForwardDiff.value(s_ur.u) ≈ 10.5 atol = 1.0e-10
+    @test ForwardDiff.partials(s_ur.u, 1) ≈ 0.0 atol = 1.0e-10
+    # P1-3 case 1: UnitRange reinit! rejects non-unit step
+    @test_throws ArgumentError reinit!(c_ur; p = 2.0:0.5:4.0)
+
+    # P1-1: UnionAll container element/value types preserved by _strip_type
+    d_ua = ForwardDiff.Dual{ForwardDiff.Tag{:r31_ua, Float64}, Float64, 1}(
+        4.0, ForwardDiff.Partials((1.0,))
+    )
+    v_c = Complex[Complex(d_ua, zero(d_ua))]
+    @test NonlinearSolveBase.nodual_value(v_c) isa Vector{Complex}
+    s_vc = solve(
+        NonlinearProblem{false}(
+            (u, p::AbstractVector{<:Complex}) -> u^2 - real(p[1]), 1.0, v_c
+        ),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(s_vc.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_vc.u, 1) ≈ 0.25 atol = 1.0e-10
+
+    dct_c = Dict{Symbol, Complex}(:a => Complex(d_ua, zero(d_ua)))
+    @test NonlinearSolveBase.nodual_value(dct_c) isa Dict{Symbol, Complex}
+    s_dc = solve(
+        NonlinearProblem{false}(
+            (u, p::AbstractDict{Symbol, Complex}) -> u^2 - real(p[:a]), 1.0, dct_c
+        ),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(s_dc.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_dc.u, 1) ≈ 0.25 atol = 1.0e-10
+
+    v_nt = NamedTuple{(:a,)}[(; a = d_ua)]
+    @test NonlinearSolveBase.nodual_value(v_nt) isa Vector{NamedTuple{(:a,)}}
+    s_nt = solve(
+        NonlinearProblem{false}(
+            (u, p::Vector{NamedTuple{(:a,)}}) -> u^2 - p[1].a, 1.0, v_nt
+        ),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(s_nt.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_nt.u, 1) ≈ 0.25 atol = 1.0e-10
+
+    # P1-2: Union with non-Number Dual branch on reinit!
+    d_uv = ForwardDiff.Dual{ForwardDiff.Tag{:r31_uv, Float64}, Float64, 1}(
+        2.0, ForwardDiff.Partials((1.0,))
+    )
+    p0_d = (; a = d_uv, extra = Dict{Symbol, Union{Float64, Vector{typeof(d_uv)}}}(:k => 1.0))
+    c_ud = init(
+        NonlinearProblem{false}(
+            (u, p) -> u^2 - p.a - (haskey(p.extra, :v) ? sum(p.extra[:v]) : 0.0), 2.0, p0_d
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_ud)
+    reinit!(c_ud; p = (; a = 2.0, extra = Dict{Symbol, Any}(:v => [7.0])))
+    s_ud = solve!(c_ud)
+    @test ForwardDiff.value(s_ud.u) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_ud.u, 1) ≈ 0.0 atol = 1.0e-10
+
+    p0_v = (; a = d_uv, extra = Union{Float64, Vector{typeof(d_uv)}}[1.0])
+    c_uv = init(
+        NonlinearProblem{false}(
+            (u, p) -> u^2 - p.a - (p.extra[1] isa AbstractVector ? sum(p.extra[1]) : p.extra[1]),
+            2.0,
+            p0_v,
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_uv)
+    reinit!(c_uv; p = (; a = 2.0, extra = Any[[3.0, 4.0]]))
+    s_uv = solve!(c_uv)
+    @test ForwardDiff.value(s_uv.u) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_uv.u, 1) ≈ 0.0 atol = 1.0e-10
+end

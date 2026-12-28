@@ -674,28 +674,27 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
     if T <: Dual
         return isconcretetype(T) ? _strip_leaf_type(g, T) : Real
     end
-    if T <: Complex && real(T) <: Dual
-        return isconcretetype(T) ? Complex{_strip_type(g, real(T))} : Complex
+    if T <: Complex
+        isconcretetype(T) && return real(T) <: Dual ? Complex{_strip_type(g, real(T))} : T
+        return Complex{Float64} <: T ? T : Complex
     end
     if T isa Union
         return Union{_strip_type(g, T.a), _strip_type(g, T.b)}
     end
     if T <: AbstractArray
-        T isa DataType || return T
         E = eltype(T)
         (_dual_type(E) === Nothing || Real <: E) && return T
-        if T <: Array && isconcretetype(T)
+        if T isa DataType && T <: Array && isconcretetype(T)
             return Array{_strip_type(g, E), ndims(T)}
         end
         return AbstractArray
     end
     if T <: AbstractDict
-        T isa DataType || return T
         V = valtype(T)
         (_dual_type(V) === Nothing || Real <: V) && return T
-        if T <: Dict && isconcretetype(T)
+        if T isa DataType && T <: Dict && isconcretetype(T)
             return Dict{keytype(T), _strip_type(g, V)}
-        elseif T <: Base.ImmutableDict && isconcretetype(T)
+        elseif T isa DataType && T <: Base.ImmutableDict && isconcretetype(T)
             return Base.ImmutableDict{keytype(T), _strip_type(g, V)}
         end
         return AbstractDict
@@ -703,12 +702,26 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
     if T <: Tuple && T isa DataType && isconcretetype(T)
         return Tuple{map(S -> _strip_type(g, S), T.parameters)...}
     end
-    if T <: NamedTuple && T isa DataType && isconcretetype(T)
-        names, vals = T.parameters
-        return NamedTuple{names, _strip_type(g, vals)}
+    if T <: NamedTuple
+        if T isa DataType && isconcretetype(T)
+            names, vals = T.parameters
+            return NamedTuple{names, _strip_type(g, vals)}
+        end
+        U = T
+        while U isa UnionAll
+            U = U.body
+        end
+        if U isa DataType && U <: NamedTuple
+            names, vals = U.parameters
+            return vals isa TypeVar && vals.ub === Tuple ? T : NamedTuple{names}
+        end
     end
     if _dual_type(T) !== Nothing
-        return T isa DataType ? T.name.wrapper : Any
+        U = T
+        while U isa UnionAll
+            U = U.body
+        end
+        return U isa DataType ? U.name.wrapper : Any
     end
     return T
 end
@@ -947,7 +960,14 @@ end
 function _map_range(g::G, x::UnitRange, state) where {G}
     s_new = _map_duals(g, x.start, state)
     e_new = _map_duals(g, x.stop, state)
-    return (s_new === x.start && e_new === x.stop) ? x : UnitRange(s_new, e_new)
+    (s_new === x.start && e_new === x.stop) && return x
+    e_pad = (
+            !isempty(x) && (
+                _strip_all_duals(s_new) isa AbstractFloat ||
+                _strip_all_duals(e_new) isa AbstractFloat
+            )
+        ) ? e_new + oftype(e_new, 0.5) : e_new
+    return UnitRange(s_new, e_pad)
 end
 
 function _map_range(g::G, x::StepRangeLen, state) where {G}
@@ -967,7 +987,14 @@ function _map_range(g::G, x::StepRange, state) where {G}
     if s_new isa AbstractFloat || st_new isa AbstractFloat || e_new isa AbstractFloat
         return StepRangeLen(s_new, st_new, length(x))
     end
-    return StepRange(s_new, st_new, e_new)
+    e_pad = (
+            !isempty(x) && (
+                _strip_all_duals(s_new) isa AbstractFloat ||
+                _strip_all_duals(st_new) isa AbstractFloat ||
+                _strip_all_duals(e_new) isa AbstractFloat
+            )
+        ) ? e_new + oftype(e_new, st_new / 2) : e_new
+    return StepRange{typeof(s_new), typeof(st_new)}(s_new, st_new, e_pad)
 end
 
 function _map_structured_array(g::G, x, state) where {G}
@@ -2713,6 +2740,16 @@ function _u0_only_partials(
     return need_san ? _restore_partials(_RestoreSymbolTags(), ps_work) : ps_work
 end
 
+function _step_range_zero_partials(d::Dual{T, V, N}, r::StepRange) where {T, V, N}
+    N == 0 && return true
+    for x in (r.start, r.step, r.stop)
+        for j in 1:N
+            iszero(_partial_for_tag(d, x, j)) || return false
+        end
+    end
+    return true
+end
+
 function _build_dual_solution(
         prob, alg, sol, p, values_p, d, u = sol.u;
         alias_u0::Bool = false, postcondition = nothing, post_cache = nothing,
@@ -2732,7 +2769,7 @@ function _build_dual_solution(
     else
         post_cache
     end
-    has_p_tag = _has_tag_in_container(d, p)
+    has_p_tag = _has_tag_in_container(d, p) && !(p isa StepRange && _step_range_zero_partials(d, p))
     has_bound_tag = hasfield(typeof(prob), :lb) && (
         _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
     )
@@ -3062,15 +3099,22 @@ function _find_union_dual_target(::Type{V}, v) where {V}
         return _find_union_dual_target(V.b, v)
     end
     if isconcretetype(V)
-        v isa Complex && V <: Complex{<:Dual} && return V
-        v isa Dual && V <: Dual && _safe_promote_dual(V, typeof(v)) === V && return V
-        v isa Real && !(v isa Dual) && V <: Dual && return V
+        if v isa Number
+            v isa Complex && V <: Complex{<:Dual} && return V
+            v isa Dual && V <: Dual && _safe_promote_dual(V, typeof(v)) === V && return V
+            v isa Real && !(v isa Dual) && V <: Dual && return V
+        elseif (v isa AbstractArray && V <: AbstractArray && ndims(V) == ndims(v)) ||
+                (v isa AbstractDict && V <: AbstractDict) ||
+                (v isa Tuple && V <: Tuple && length(fieldtypes(V)) == length(v)) ||
+                (v isa NamedTuple && V <: NamedTuple && fieldnames(V) === keys(v))
+            return V
+        end
     end
     return Nothing
 end
 
 function _convert_leaf_target(::Type{V}, v) where {V}
-    if V isa Union && v isa Number
+    if V isa Union
         D = _find_union_dual_target(V, v)
         D !== Nothing && return convert(D, v)
     end
@@ -3234,8 +3278,19 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         nz_new = _lift_to_dual_p(getfield(template, :nzval), getfield(p, :nzval), st)
         return typeof(template).name.wrapper(length(p), nzind, nz_new)
     elseif template isa UnitRange && p isa AbstractRange
+        (p isa AbstractUnitRange || isone(step(p))) || throw(
+            ArgumentError("cannot convert range with step $(step(p)) to $(T)")
+        )
         E = eltype(T)
-        return UnitRange{E}(convert(E, first(p)), convert(E, last(p)))
+        s_v = convert(E, first(p))
+        e_v = convert(E, last(p))
+        e_pad = (
+                !isempty(p) && (
+                    _strip_all_duals(s_v) isa AbstractFloat ||
+                    _strip_all_duals(e_v) isa AbstractFloat
+                )
+            ) ? e_v + oftype(e_v, 0.5) : e_v
+        return UnitRange{E}(s_v, e_pad)
     elseif template isa LinRange && p isa AbstractRange
         E = eltype(T)
         return LinRange{E, typeof(template.len)}(
@@ -3245,15 +3300,43 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         E = eltype(T)
         R = typeof(template.ref)
         S = typeof(template.step)
-        ref_v = _is_twice_precision_type(R) ?
-            R(convert(typeof(getfield(template.ref, :hi)), first(p))) : convert(R, first(p))
-        step_v = _is_twice_precision_type(S) ?
-            S(convert(typeof(getfield(template.step, :hi)), step(p))) : convert(S, step(p))
-        return StepRangeLen{E, R, S, typeof(template.len)}(ref_v, step_v, length(p), 1)
+        p_tp_ref = p isa StepRangeLen && _is_twice_precision_type(typeof(p.ref))
+        ref_v = if _is_twice_precision_type(R)
+            hi_T = typeof(getfield(template.ref, :hi))
+            p_tp_ref ?
+                R(convert(hi_T, getfield(p.ref, :hi)), convert(hi_T, getfield(p.ref, :lo))) :
+                R(convert(hi_T, first(p)))
+        else
+            (p isa StepRangeLen && !p_tp_ref) ? convert(R, p.ref) : convert(R, first(p))
+        end
+        p_tp_step = p isa StepRangeLen && _is_twice_precision_type(typeof(p.step))
+        step_v = if _is_twice_precision_type(S)
+            hi_T = typeof(getfield(template.step, :hi))
+            p_tp_step ?
+                S(convert(hi_T, getfield(p.step, :hi)), convert(hi_T, getfield(p.step, :lo))) :
+                S(convert(hi_T, step(p)))
+        else
+            convert(S, step(p))
+        end
+        off = (p isa StepRangeLen && (_is_twice_precision_type(R) == p_tp_ref)) ? p.offset : 1
+        return StepRangeLen{E, R, S, typeof(template.len)}(ref_v, step_v, length(p), off)
     elseif template isa StepRange && p isa AbstractRange
         E = eltype(T)
         S = typeof(template.step)
-        return StepRange{E, S}(convert(E, first(p)), convert(S, step(p)), convert(E, last(p)))
+        s_v = convert(E, first(p))
+        if length(p) == 1 && iszero(step(p))
+            return StepRange{E, S}(s_v, one(S), s_v)
+        end
+        st_v = convert(S, step(p))
+        e_v = convert(E, last(p))
+        e_pad = (
+                !isempty(p) && (
+                    _strip_all_duals(s_v) isa AbstractFloat ||
+                    _strip_all_duals(st_v) isa AbstractFloat ||
+                    _strip_all_duals(e_v) isa AbstractFloat
+                )
+            ) ? e_v + oftype(e_v, st_v / 2) : e_v
+        return StepRange{E, S}(s_v, st_v, e_pad)
     elseif template isa AbstractArray
         if isconcretetype(eltype(T)) && eltype(T) <: Number
             out = if !(T <: Union{Array, StaticArray}) && p isa AbstractArray &&
@@ -3411,6 +3494,8 @@ function InternalAPI.reinit!(
     dual_p = _lift_to_dual_p(cache.p, p)
     values_p = if dual_p === p && has_p_tag
         raw_values_p
+    elseif !has_p_tag
+        _lift_to_dual_p(cache.values_p, raw_values_p)
     else
         d_p = _dual_zero(dual_p)
         d_strip = (d_p isa Dual && _same_tag(d_p, cache.dual)) ? d_p :
