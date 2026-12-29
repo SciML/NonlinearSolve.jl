@@ -29,3 +29,39 @@ for predictor in (:secant, :tangent)
     @test SciMLBase.successful_retcode(sol)
     @test σ.(100 .* sol.u) ≈ expected atol = 1.0e-6
 end
+
+# Two separated simple roots: the residual at the target is zero on either branch, so
+# only the first-step safeguard keeps the solver on the branch through the anchor.
+λboot = 0.01 / sqrt(0.5)
+g(λ) = -expm1(-16 * log(2.5) * (λ / λboot)^4)
+sep(y) = 1 + 2 * y * (1 - y)
+H2(u, p, λ) = [(only(u) - g(λ)) * (only(u) - g(λ) + sep(g(λ)))]
+prob2 = HomotopyProblem(H2, [0.0]; λspan = (0.0, 1.0))
+for predictor in (:secant, :tangent)
+    sol = solve(prob2, ArcLengthContinuation(; predictor))
+    @test SciMLBase.successful_retcode(sol)
+    @test abs(only(sol.u) - 1) < 1.0e-7
+end
+
+# Configured step controls are honoured: an explicit small first step with a larger
+# min_ds must not be raised onto the neighbouring branch.
+H3(u, p, λ) = [(only(u) - λ) * (only(u) - λ + 0.05 / sqrt(0.5))]
+prob3 = HomotopyProblem(H3, [0.0]; λspan = (0.0, 1.0))
+for predictor in (:secant, :tangent)
+    alg = ArcLengthContinuation(;
+        predictor, initial_step_factor = 0.01, min_ds = 0.05, max_step_factor = 0.1
+    )
+    sol = solve(prob3, alg)
+    @test SciMLBase.successful_retcode(sol)
+    @test only(sol.u) ≈ 1 atol = 1.0e-7
+end
+
+# With growth disabled (expand_factor = 1) the configured step is kept for the whole
+# run, so a straight branch still reaches the target within a small step budget.
+H4(u, p, λ) = [only(u) - λ]
+prob4 = HomotopyProblem(H4, [0.0]; λspan = (0.0, 1.0))
+for predictor in (:secant, :tangent)
+    sol = solve(prob4, ArcLengthContinuation(; predictor, expand_factor = 1.0, maxsteps = 12))
+    @test SciMLBase.successful_retcode(sol)
+    @test only(sol.u) ≈ 1 atol = 1.0e-7
+end

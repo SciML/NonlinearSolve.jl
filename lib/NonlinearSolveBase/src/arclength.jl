@@ -1,6 +1,6 @@
 """
     ArcLengthContinuation(;
-        inner = nothing, initial_step_factor = 0.1,
+        inner = nothing, initial_step_factor = nothing,
         adaptive = true, min_ds = nothing, max_step_factor = 1.0,
         expand_factor = 2.0, expand_threshold = 2, max_angle = π / 6,
         predictor = :secant, autodiff = nothing, linsolve = nothing,
@@ -84,10 +84,12 @@ Keyword arguments:
     discovers the winning subalgorithm, each warm-started corrector resumes from it
     instead of re-running the ladder from its start, escalating only when it fails. The
     λ-fixed anchor and landing solves always run the full ladder.
-  - `initial_step_factor`: the nominal initial arclength step `Δs` as a fraction of the
-    `λspan` width. Must be in `(0, 1]`. When `adaptive`, the very first step is taken at
-    `1/10` of it (kept within `[min_ds, max_step_factor⋅width]`) and grows from there,
-    so a long first step cannot jump onto another branch.
+  - `initial_step_factor`: the initial arclength step `Δs` as a fraction of the `λspan`
+    width. Must be in `(0, 1]`. When omitted (`nothing`, the default) it is `0.1`, and if
+    the step can grow (`adaptive` and `expand_factor > 1`) the very first step is
+    automatically shortened to a tenth of that (never below `min_ds`), which keeps the
+    first-step safeguard (see `predictor`) able to tell nearby branches apart. An
+    explicit value is used exactly as given.
   - `adaptive`: when `true` (default), a corrector failure halves `Δs` and retries from
     the last accepted point (down to a floor of `min_ds`), and `expand_threshold`
     consecutive successes grow `Δs` by `expand_factor` up to `max_step_factor` of the
@@ -111,9 +113,10 @@ Keyword arguments:
   - `predictor`: how the initial guess for each corrector is extrapolated along the path.
     `:secant` (default) uses the secant through the last two accepted points, bootstrapped
     from a pure-``λ`` step — derivative-free, but the bootstrap step cannot round a fold
-    located within the very first step and is not curvature-checked; instead (when
-    `adaptive`) it is short, and it is re-checked as two half-steps and rejected and
-    bisected if they disagree (the full step jumped to another branch). `:tangent`
+    located within the very first step, and it is not curvature-checked. As a safeguard
+    against that first step jumping to another branch, when `adaptive` the first step of
+    either predictor is redone as two half-steps; if they disagree the step is rejected
+    and bisected (down to `min_ds`). `:tangent`
     instead computes the true path tangent at the current point as the (oriented) null
     vector of the augmented Jacobian ``[∂H/∂u | ∂H/∂λ]``, which stays well-defined at a
     fold (where the tangent is vertical in ``λ``). It is obtained from the bordered
@@ -180,16 +183,21 @@ Jacobian.
     tracking_maxiters
     maxsteps::Int
     theta
+    auto_start::Bool
     store_original <: Val
 end
 
 function ArcLengthContinuation(;
-        inner = nothing, initial_step_factor = 0.1, adaptive = true,
+        inner = nothing, initial_step_factor = nothing, adaptive = true,
         min_ds = nothing, max_step_factor = 1.0, expand_factor = 2.0,
         expand_threshold = 2, max_angle = π / 6, predictor = :secant,
         autodiff = nothing, linsolve = nothing, tracking_maxiters = 10,
         maxsteps = 10000, theta = 0.5, store_original::Val = Val(false)
     )
+    # An omitted `initial_step_factor` enables the automatic short start (#1396); an
+    # explicit one is used exactly as given.
+    auto_start = initial_step_factor === nothing
+    initial_step_factor = something(initial_step_factor, 0.1)
     if !(0 < initial_step_factor <= 1)
         throw(
             ArgumentError(
@@ -256,7 +264,7 @@ function ArcLengthContinuation(;
     return ArcLengthContinuation(
         inner, initial_step_factor, adaptive, min_ds, max_step_factor,
         expand_factor, expand_threshold, max_angle, predictor, autodiff, linsolve,
-        tracking_maxiters, maxsteps, theta, store_original
+        tracking_maxiters, maxsteps, theta, auto_start, store_original
     )
 end
 
@@ -718,11 +726,12 @@ function CommonSolve.solve(
     min_ds = alg.min_ds === nothing ? sqrt(eps(λT)) : λT(alg.min_ds)
     max_ds = λT(alg.max_step_factor) * abs(span)
     ds = min(λT(alg.initial_step_factor) * abs(span), max_ds)
-    # Cautious first step (#1396): a long bootstrap step can land on another branch.
-    # Only when adaptive (a fixed-step solve keeps its configured step), and kept
-    # within [min_ds, max_ds]; adaptive growth recovers the nominal step quickly.
-    if alg.adaptive
-        ds = clamp(ds / 10, min_ds, max_ds)
+    # Automatic short start (#1396): only when `initial_step_factor` was omitted and the
+    # step can grow back (adaptive, expand_factor > 1). A tenth of the nominal step keeps
+    # the first-step consistency check's half-steps close enough to the anchor to tell
+    # branches apart. `min_ds` is a floor, and the trial never exceeds the nominal step.
+    if alg.auto_start && alg.adaptive && alg.expand_factor > 1
+        ds = min(ds, max(ds / 10, min_ds))
     end
     sλ = λT(sign(span))
     cos_reject = Tx(cos(alg.max_angle))         # turn beyond max_angle ⇒ reject + shrink
@@ -812,8 +821,8 @@ function CommonSolve.solve(
     # λ-fixed landing solve.
     ubuf = Vector{Tx}(undef, n)
     uland = Vector{Tx}(undef, n)
-    # Scratch for the first-step consistency check: the full-step result and the
-    # accepted point, saved while the two half-steps run through the shared cache.
+    # Scratch for the first-step consistency check (#1396): the full-step result and
+    # the accepted point, saved while the two half-steps run through the shared cache.
     xfull = Vector{Tx}(undef, n + 1)
     xsave = Vector{Tx}(undef, n + 1)
 
@@ -849,6 +858,10 @@ function CommonSolve.solve(
 
         if _solve_result_successful(last_sol)
             xnew = _solve_result_u(last_sol)
+            # Effort of THIS corrector solve, read now: the first-step check below
+            # reuses the shared cache, which would overwrite its stats.
+            result_stats = _solve_result_stats(last_sol)
+            nit = result_stats === nothing ? -1 : Int(result_stats.nsteps)
             # realized chord, built in the (currently free) secant scratch
             @. tscratch = xnew - xcur
             nchord = _theta_norm(tscratch, wu, wλ, n)
@@ -868,14 +881,16 @@ function CommonSolve.solve(
                 streak = 0
                 continue
             end
-            # First-step consistency check (#1396): with no history yet, nothing above
-            # vets the secant's pure-λ bootstrap, and even a tangent step can reach a
-            # nearby branch within the angle bound. Redo the step as two half-steps along
-            # the same τ. Both land on the same hyperplane ⟨τ, x - xcur⟩_θ = ds, so on the
-            # branch through u0 they reach the same point; if they disagree, the full
-            # step jumped, so reject it and bisect. Derivative-free (corrector solves
-            # only), and it accepts a steep but connected branch immediately.
-            if false !have_prev && alg.adaptive && ds / 2 >= min_ds
+
+            # First-step consistency check (#1396), a safeguard for the step that has no
+            # history: the bend-angle test cannot vet the secant's pure-λ bootstrap, and
+            # even a tangent step can reach a nearby branch within the angle bound. Redo
+            # the step as two half-steps along the same τ. Both land on the same
+            # hyperplane ⟨τ, x - xcur⟩_θ = ds, so on the branch through u0 they reach the
+            # same point; if they disagree, the full step jumped, so reject it and bisect.
+            # Derivative-free (corrector solves only). Bisection stops at `min_ds`, below
+            # which the step is accepted as before.
+            if !have_prev && alg.adaptive && ds / 2 >= min_ds
                 copyto!(xfull, xnew)       # the cache reuses its buffers below
                 half_ok = false
                 aug.ds = Tx(ds / 2)
@@ -893,7 +908,7 @@ function CommonSolve.solve(
                         @. tscratch = xhalf - xfull
                         half_ok = _theta_norm(tscratch, wu, wλ, n) <= ds / 10
                     end
-                    copyto!(xcur, xsave)
+                    copyto!(xcur, xsave)   # restore the accepted point
                 end
                 aug.ds = Tx(ds)
                 if !half_ok
@@ -943,8 +958,6 @@ function CommonSolve.solve(
             # sweep — see `_effort_growth_factor`), giving the arclength driver an effort
             # signal alongside the purely geometric bend-angle test.
             if alg.adaptive
-                result_stats = _solve_result_stats(last_sol)
-                nit = result_stats === nothing ? -1 : Int(result_stats.nsteps)
                 if _effort_wants_shrink(nit, budget)
                     ds / 2 >= min_ds && (ds = ds / 2)
                     streak = 0
