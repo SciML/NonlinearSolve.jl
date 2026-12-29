@@ -163,4 +163,29 @@ end
     end
 end
 
+@testset "fixed variables (lb == ub) stay finite in bounds transform" begin
+    lb = [0.0, 0.4, -Inf]
+    ub = [1.0, 0.4, 2.0]
+    u0 = [0.2, 0.4, 1.0]
+    f(u, p) = u .- p
+    prob = NonlinearProblem(f, u0, [0.5, 0.8, 0.3]; lb, ub)
+    tprob = transform_bounded_problem(prob, nothing)
+    @test all(isfinite, tprob.u0)
+    @test tprob.u0[2] == 0.0
+    @test tprob.f(tprob.u0, prob.p) ≈ prob.f(u0, prob.p)
+    J = ForwardDiff.jacobian(t -> tprob.f(t, prob.p), tprob.u0)
+    @test all(isfinite, J)
+    @test all(iszero, @view J[:, 2])
+    @test NonlinearSolveBase._from_unbounded(tprob.u0[2], 0.4, 0.4) == 0.4
+    @test NonlinearSolveBase._from_unbounded(Inf, 0.4, 0.4) == 0.4
+    @test NonlinearSolveBase._from_unbounded_derivative(tprob.u0[2], 0.4, 0.4) == 0.0
+    cache = BoundsSolutionCache(
+        tprob, copy(tprob.u0), tprob.f(tprob.u0, prob.p), NoAutodiffAlg(),
+        ReturnCode.Success, SciMLBase.NLStats(0, 0, 0, 0, 0), nothing
+    )
+    sol = NonlinearSolveBase._solution_from_cache(cache; transform_bounds = true)
+    @test sol.u ≈ u0
+    @test sol.u[2] == 0.4
+end
+
 end
