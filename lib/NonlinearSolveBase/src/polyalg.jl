@@ -257,7 +257,6 @@ function InternalAPI.reinit!(
         cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.prob.p, u0 = cache.u0,
         retain_best::Bool = false, kwargs...
     )
-    # Fresh attempts use `cache.u0` when aliasing.
     cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, u0)
     cache.retain_best = retain_best
     cache.retain_count = retain_best ? cache.retain_count + 1 : 0
@@ -449,7 +448,7 @@ end
 
 @inline function start_polyalg_stage!(cache, child)
     if !cache.stage_seeded
-        cache.alias_u0 && copyto!(get_u(child), cache.u0)
+        cache.alias_u0 && copyto!(get_u(child), cache.deferred_u0)
         cache.stage_seeded = true
     end
     return nothing

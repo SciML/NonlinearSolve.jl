@@ -86,16 +86,127 @@ end
     @test occursin("Current Algorithm: [2 / 2]", sprint(show, MIME"text/plain"(), cache))
 end
 
-@testset "Failed steps do not select an excluded lazy cache" begin
+@testset "Lazy fallback option replay preserves solve counts" begin
+    prob = NonlinearProblem((u, p) -> u .^ 3 .- p, [1.0], 8.0)
+    alg = NonlinearSolvePolyAlgorithm((NewtonRaphson(), Broyden()))
+    cache = init(prob, alg; maxiters = 1)
+    reinit!(cache, [1.0]; abstol = 1.0e-10)
+    slots = getfield(cache, :caches)
+    @test slots[2] === nothing
+    @test cache.stats.nsolve == 0
+    step!(cache)
+    @test cache.current == 2
+    @test slots[2] !== nothing
+    @test slots[2].stats === cache.stats
+    @test cache.stats.nsolve == 1
+end
+
+@testset "Failed steps do not select an excluded lazy cache" for materialize in (false, true)
     alg = NonlinearSolvePolyAlgorithm((Broyden(), NewtonRaphson()); start_index = 2)
     prob = NonlinearProblem((u, p) -> u .^ 3 .- p, [0.0], 8.0)
     cache = init(prob, alg)
     @test getfield(cache, :caches)[1] === nothing
+    excluded = materialize ? cache.caches[1] : nothing
     step_drive!(cache)
     @test !SciMLBase.successful_retcode(cache.retcode)
     @test cache.best == 2
     @test NonlinearSolveBase.get_u(cache) == [0.0]
-    @test getfield(cache, :caches)[1] === nothing
+    @test getfield(cache, :caches)[1] === excluded
+    if materialize
+        selected = cache.caches[2]
+        @test excluded.nsteps == 0
+        @test cache.retcode == selected.retcode
+        @test NonlinearSolveBase.get_u(cache) === NonlinearSolveBase.get_u(selected)
+        @test NonlinearSolveBase.get_fu(cache) === NonlinearSolveBase.get_fu(selected)
+    end
+end
+
+struct SeedProbeSolver <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm
+    fallback::Bool
+    seeds::Vector{Float64}
+end
+
+mutable struct SeedProbeCache{P, Params} <: NonlinearSolveBase.AbstractNonlinearSolveCache
+    prob::P
+    p::Params
+    alg::SeedProbeSolver
+    u::Vector{Float64}
+    fu::Vector{Float64}
+    trace::Nothing
+    force_stop::Bool
+    retcode::ReturnCode.T
+    nsteps::Int
+    maxiters::Int
+end
+
+function SciMLBase.__init(prob::SciMLBase.AbstractNonlinearProblem, alg::SeedProbeSolver; kwargs...)
+    u = copy(prob.u0)
+    return SeedProbeCache(prob, prob.p, alg, u, prob.f(u, prob.p), nothing, false, ReturnCode.Default, 0, 1)
+end
+
+NonlinearSolveBase.get_abstol(::SeedProbeCache) = 1.0e-12
+NonlinearSolveBase.get_reltol(::SeedProbeCache) = 1.0e-12
+
+function NonlinearSolveBase.InternalAPI.reinit!(cache::SeedProbeCache; u, u0, p)
+    copyto!(u, u0)
+    cache.p = p
+    cache.fu = cache.prob.f(u, p)
+    cache.force_stop = false
+    cache.retcode = ReturnCode.Default
+    cache.nsteps = 0
+    return nothing
+end
+
+function NonlinearSolveBase.InternalAPI.step!(cache::SeedProbeCache)
+    seed = only(cache.u)
+    push!(cache.alg.seeds, seed)
+    if !cache.alg.fallback && seed > 0
+        cache.retcode = ReturnCode.MaxIters
+    else
+        cache.u[1] = cache.alg.fallback && seed < 0 ? -1.0 : 1.0
+        cache.retcode = ReturnCode.Success
+    end
+    cache.fu = cache.prob.f(cache.u, cache.p)
+    cache.force_stop = true
+    return nothing
+end
+
+function NonlinearSolve.solve!(cache::SeedProbeCache)
+    cache.force_stop || NonlinearSolveBase.InternalAPI.step!(cache)
+    return SciMLBase.build_solution(cache.prob, cache.alg, cache.u, cache.fu; cache.retcode)
+end
+
+@testset "Fresh fallback uses the OverrideInit seed" for alias_u0 in (true, false), use_steps in (true, false)
+    old, new = -0.5, 0.5773502691896257
+    residual(u, p) = u .^ 3 .- u
+    initprob = NonlinearProblem((u, p) -> u .- p, [new], new)
+    initialization_data = SciMLBase.OverrideInitData(initprob, nothing, sol -> sol.u, nothing)
+    prob = NonlinearProblem(NonlinearFunction(residual; initialization_data), [old], 0.0)
+    first, second = SeedProbeSolver(false, Float64[]), SeedProbeSolver(true, Float64[])
+    alg = NonlinearSolvePolyAlgorithm((first, second))
+    alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0)
+    cache = init(prob, alg; alias, initializealg = SciMLBase.OverrideInit(; nlsolve = NewtonRaphson()))
+    @test getfield(cache, :caches)[2] === nothing
+    if use_steps
+        step_drive!(cache)
+        @test cache.retcode == ReturnCode.Success
+        @test NonlinearSolveBase.get_u(cache) == [1.0]
+    end
+    sol = solve!(cache)
+    @test first.seeds == second.seeds == [new]
+    @test cache.best == 2
+    @test sol.u == [1.0]
+    @test sol.resid == residual(sol.u, 0.0)
+    @test sol.retcode == ReturnCode.Success
+    @test (sol.u === prob.u0) == alias_u0
+    if alias_u0
+        @test cache.deferred_u0 === sol.u
+    end
+    reinit!(cache, sol.u; retain_best = true)
+    repeated = solve!(cache)
+    @test second.seeds == [new, 1.0]
+    @test repeated.u == [1.0]
+    @test repeated.retcode == ReturnCode.Success
 end
 
 @testset "Initial value updates reach unconstructed fallback caches" begin
