@@ -2,7 +2,7 @@ using ForwardDiff, SciMLBase, SimpleNonlinearSolve, StaticArrays
 using SparseArrays
 
 @testset "Captured dual, $(typeof(u0)), initial guess $(only(u0))" for u0 in (
-        [7.0], [2.0], SA[7.0], SA[2.0],
+        7.0, 2.0, [7.0], [2.0], SA[7.0], SA[2.0],
     )
     x = 4.0
     derivative = ForwardDiff.derivative(x) do p

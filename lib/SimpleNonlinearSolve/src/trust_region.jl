@@ -271,6 +271,8 @@ function trust_region_solution(prob, alg, x, fx, retcode, J, autodiff, fx_cache,
     return SciMLBase.build_solution(prob, alg, x, fx; retcode)
 end
 
+trust_region_dual_step(J, fx::Dual) = J \ fx
+
 function trust_region_dual_step(J, fx::AbstractVector{<:Dual{Tag, V, N}}) where {Tag, V, N}
     rhs = [ForwardDiff.partials(f)[i] for f in fx, i in 1:N]
     partials = J \ rhs
