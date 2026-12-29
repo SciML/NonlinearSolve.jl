@@ -249,14 +249,14 @@ trust_region_objective(fx, ::Type{T}) where {T <: Dual} = sum(abs2, fx) / T(2)
 function trust_region_solution(prob, alg, x, fx, retcode, J, autodiff, fx_cache, jac_cache)
     if eltype(x) <: Dual && prob isa ImmutableNonlinearProblem &&
             retcode == ReturnCode.Success && length(x) == length(fx) &&
-            all(iszero ∘ ForwardDiff.value, fx)
+            all(iszero ∘ ForwardDiff.value, fx) && !all(iszero, fx)
         if J === nothing
             J = Utils.compute_jacobian!!(nothing, prob, autodiff, fx_cache, x, jac_cache)
         end
         # At an exact root the Newton step has zero primal part, so only the
         # primal Jacobian is needed to cancel the residual's partials.
         step = try
-            ForwardDiff.value.(J) \ NLBUtils.safe_vec(fx)
+            trust_region_dual_step(ForwardDiff.value.(J), NLBUtils.safe_vec(fx))
         catch err
             err isa LinearAlgebra.SingularException || rethrow()
             nothing
@@ -269,6 +269,12 @@ function trust_region_solution(prob, alg, x, fx, retcode, J, autodiff, fx_cache,
         fx = NLBUtils.evaluate_f!!(prob, fx, x)
     end
     return SciMLBase.build_solution(prob, alg, x, fx; retcode)
+end
+
+function trust_region_dual_step(J, fx::AbstractVector{<:Dual{Tag, V, N}}) where {Tag, V, N}
+    rhs = [ForwardDiff.partials(f)[i] for f in fx, i in 1:N]
+    partials = J \ rhs
+    return [Dual{Tag}(zero(V), ntuple(i -> partials[j, i], Val(N))) for j in axes(partials, 1)]
 end
 
 function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
