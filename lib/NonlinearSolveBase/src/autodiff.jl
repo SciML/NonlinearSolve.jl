@@ -440,6 +440,9 @@ function implicit_sensitivity_solve(
     ) where {M, P, K}
     T = typeof(one(eltype(A)) \ one(eltype(B)))
     S = SMatrix{P, K, T}
+    if M != P && !(T <: Union{Float32, Float64, ComplexF32, ComplexF64})
+        return _singular_static_sensitivity_solve(A, B, S)
+    end
     z = try
         A \ B
     catch e
@@ -455,6 +458,9 @@ function implicit_sensitivity_solve(
     ) where {M, P}
     T = typeof(one(eltype(A)) \ one(eltype(B)))
     S = SVector{P, T}
+    if M != P && !(T <: Union{Float32, Float64, ComplexF32, ComplexF64})
+        return _singular_static_sensitivity_solve(A, B, S)
+    end
     z = try
         A \ B
     catch e
@@ -466,6 +472,16 @@ function implicit_sensitivity_solve(
 end
 
 function implicit_sensitivity_solve(A::StaticArray, B::StaticArray)
+    T = typeof(one(eltype(A)) \ one(eltype(B)))
+    if size(A, 1) != size(A, 2) && !(T <: Union{Float32, Float64, ComplexF32, ComplexF64})
+        S_static = B isa AbstractVector ? SVector{size(A, 2), T} :
+            SMatrix{size(A, 2), size(B, 2), T}
+        res = _singular_static_sensitivity_solve(A, B, S_static)
+        if ismutable(B) && eltype(B) === T && size(res) == size(B)
+            return typeof(B)(res)
+        end
+        return res
+    end
     z = try
         A \ B
     catch e

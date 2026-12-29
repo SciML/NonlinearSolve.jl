@@ -1,5 +1,5 @@
 using NonlinearSolve, NonlinearSolveBase, SciMLBase, SciMLStructures
-using ForwardDiff, LinearAlgebra, PolyesterForwardDiff, StaticArrays
+using ForwardDiff, LinearAlgebra, PolyesterForwardDiff, SparseArrays, StaticArrays
 using Test
 
 # Compute structured parameter sensitivities implicitly. In quasi-Newton iteration,
@@ -6725,4 +6725,181 @@ end
     t_sv_big = @elapsed z_sv_big = FDExt._dual_zero(v_sv_big)
     @test z_sv_big isa D
     @test t_sv_big < 0.1
+end
+
+@testset "R39 regressions: shared TriSymHess wrappers, Union SubArray/reinit!, rect static solves" begin
+    FDExt = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:r39_rev, Float64}, Float64, 1}
+    Ds1 = ForwardDiff.Dual{:r39_sym_a, Float64, 1}
+    Ds2 = ForwardDiff.Dual{:r39_sym_b, Float64, 1}
+    d(x, dx = 1.0) = D(x, ForwardDiff.Partials((dx,)))
+    ds1(x, dx = 1.0) = Ds1(x, ForwardDiff.Partials((dx,)))
+    ds2(x, dx = 1.0) = Ds2(x, ForwardDiff.Partials((dx,)))
+
+    # P0-1: Shared mutable parent across wrappers with different active regions and raw refs
+    function f_sym_shared(x)
+        M = Union{Float64, typeof(x)}[3.0 0.0; x 1.0]
+        p = (SU = Symmetric(M, :U), SL = Symmetric(M, :L))
+        return solve(
+            NonlinearProblem{false}((u, p) -> [u[1] - p.SU[1, 1] - p.SL[2, 1]], [1.0], p),
+            NewtonRaphson(),
+        ).u[1]
+    end
+    @test f_sym_shared(5.0) ≈ 8.0 atol = 1.0e-10
+    @test ForwardDiff.derivative(f_sym_shared, 5.0) ≈ 1.0 atol = 1.0e-10
+    s_sym_d = f_sym_shared(d(5.0, 1.0))
+    @test ForwardDiff.value(s_sym_d) ≈ 8.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_sym_d, 1) ≈ 1.0 atol = 1.0e-10
+
+    M2 = Union{Float64, D}[3.0 0.0; d(5.0, 1.0) 1.0]
+    s_raw = solve(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - p.U[1, 1] - p.raw[2, 1]], [1.0],
+            (U = UpperTriangular(M2), raw = M2),
+        ),
+        NewtonRaphson(),
+    ).u[1]
+    @test ForwardDiff.value(s_raw) ≈ 8.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_raw, 1) ≈ 1.0 atol = 1.0e-10
+
+    M3 = Real[3.0 0.0; d(5.0, 1.0) 1.0]
+    s_ul = solve(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - p.U[1, 1] - p.L[2, 1]], [1.0],
+            (U = UpperTriangular(M3), L = LowerTriangular(M3)),
+        ),
+        Broyden(),
+    ).u[1]
+    @test ForwardDiff.value(s_ul) ≈ 8.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_ul, 1) ≈ 1.0 atol = 1.0e-10
+
+    # P0-2: Dual-free SubArray with Union{Float64, D} eltype must strip eltype (no double tag)
+    function f_sub_union(x)
+        A = Union{Float64, typeof(x)}[3.0, 4.0]
+        p = (v = view(A, 1:1), b = x)
+        return solve(
+            NonlinearProblem{false}((u, p) -> [u[1] - p.v[1] - p.b], [1.0], p),
+            NewtonRaphson(),
+        ).u[1]
+    end
+    df_su = ForwardDiff.derivative(f_sub_union, 5.0)
+    @test df_su isa Float64
+    @test df_su ≈ 1.0 atol = 1.0e-10
+
+    function f_sub_empty(x)
+        A = Union{Float64, typeof(x)}[3.0]
+        p = (v = view(A, 1:0), b = x)
+        return solve(
+            NonlinearProblem{false}((u, p) -> [u[1] - p.b], [1.0], p),
+            NewtonRaphson(),
+        ).u[1]
+    end
+    df_se = ForwardDiff.derivative(f_sub_empty, 5.0)
+    @test df_se isa Float64
+    @test df_se ≈ 1.0 atol = 1.0e-10
+
+    # P0-3: _strip_all_duals on Complex{Dual} and inactive foreign-Dual container
+    M_c = Union{Ds1, Complex{Ds2}, Float64}[
+        ds1(3.0, 1.0) 0.0; Complex(ds2(5.0, 1.0), ds2(1.0, 0.0)) 1.0
+    ]
+    sol_mc = solve(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], UpperTriangular(M_c)),
+        NewtonRaphson(),
+    )
+    @test sol_mc.u isa Vector{Ds1}
+    @test ForwardDiff.value(sol_mc.u[1]) ≈ sqrt(3.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_mc.u[1], 1) ≈ 1 / (2 * sqrt(3.0)) atol = 1.0e-10
+
+    M_box = Any[ds1(3.0, 1.0) 0.0; [ds2(5.0, 1.0)] 1.0]
+    U_box_s = FDExt._map_duals(FDExt.StripDual{Ds1}(), UpperTriangular(M_box))
+    @test parent(U_box_s)[1, 1] === 3.0
+    @test parent(U_box_s)[2, 1] === 0.0
+
+    # P0-4: SubArray over Diagonal/UpperTriangular with Union eltypes (including conflict)
+    d_diag_u = ForwardDiff.derivative(4.0) do x
+        Dm = Diagonal(Union{Float64, typeof(x)}[x, 2.0])
+        prob = NonlinearProblem{false}((u, p) -> [u[1]^2 - p.v[1]], [1.5], (; v = view(Dm, :, 1)))
+        return solve(prob, NewtonRaphson()).u[1]
+    end
+    @test d_diag_u ≈ 0.25 atol = 1.0e-10
+
+    sol_dc = solve(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[1]], [1.5],
+            view(Diagonal(Union{Ds1, Ds2}[ds1(3.0, 1.0), ds2(5.0, 1.0)]), :, 1),
+        ),
+        NewtonRaphson(),
+    )
+    @test sol_dc.u isa Vector{Ds1}
+    @test ForwardDiff.value(sol_dc.u[1]) ≈ sqrt(3.0) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_dc.u[1], 1) ≈ 1 / (2 * sqrt(3.0)) atol = 1.0e-10
+
+    # P0-5: reinit! lifting Real into Union{Complex{D1}, ...} primal cache.values_p
+    D1_r = ForwardDiff.Dual{ForwardDiff.Tag{Symbol, Float64}, Float64, 1}
+    d1_r(x, dx = 1.0) = D1_r(x, ForwardDiff.Partials((dx,)))
+    NT_c = NamedTuple{(:a, :b), Tuple{Union{Complex{D1_r}, String}, D1_r}}
+    c_nt_r = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - (p.a isa Number ? real(p.a) : 0.0) - p.b],
+            [2.0], NT_c(("hi", d1_r(4.0))),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_nt_r)
+    SciMLBase.reinit!(c_nt_r; p = (; a = 5.0, b = 4.0))
+    s_nt_r = solve!(c_nt_r)
+    @test ForwardDiff.value(s_nt_r.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_nt_r.u[1], 1) == 0.0
+
+    # P0-6: SubArray-indexed and Adjoint-indexed SubArrays in conflict solves
+    v_sa_idx = view(Real[ds1(3.0, 1.0), ds2(5.0, 1.0)], view([1, 2], 1:1))
+    s_sa_idx = solve(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1]], [1.5], v_sa_idx), Broyden(),
+    )
+    @test ForwardDiff.value(s_sa_idx.u[1]) ≈ sqrt(3.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_sa_idx.u[1], 1) ≈ 1 / (2 * sqrt(3.0)) atol = 1.0e-10
+
+    v_adj_idx = view(Real[ds1(3.0, 1.0), ds2(5.0, 1.0)], [1, 1]')
+    s_adj_idx = solve(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1]], [1.5], v_adj_idx), Broyden(),
+    )
+    @test ForwardDiff.value(s_adj_idx.u[1]) ≈ sqrt(3.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_adj_idx.u[1], 1) ≈ 1 / (2 * sqrt(3.0)) atol = 1.0e-10
+
+    # P1-2: rectangular rank-deficient SMatrix / MMatrix with BigFloat, Complex{BigFloat}, Dual
+    A_bf = SMatrix{2, 3, BigFloat}(1, 2, 2, 4, 3, 6)
+    B_bf = SMatrix{2, 1, BigFloat}(1, 2)
+    z_bf = NonlinearSolveBase.implicit_sensitivity_solve(A_bf, B_bf)
+    ref_bf = pinv(Matrix{Float64}(A_bf)) * Matrix{Float64}(B_bf)
+    @test norm(Float64.(z_bf) - ref_bf) < 1.0e-12
+
+    A_cbf = SMatrix{2, 3, Complex{BigFloat}}(1, 2, 2, 4, 3, 6)
+    B_cbf = SMatrix{2, 1, Complex{BigFloat}}(1, 2)
+    z_cbf = NonlinearSolveBase.implicit_sensitivity_solve(A_cbf, B_cbf)
+    @test norm(ComplexF64.(z_cbf) - ComplexF64.(ref_bf)) < 1.0e-12
+
+    z_mbf = NonlinearSolveBase.implicit_sensitivity_solve(MMatrix(A_bf), MMatrix(B_bf))
+    @test norm(Float64.(z_mbf) - ref_bf) < 1.0e-12
+
+    f_mat_r(x) = sum(
+        abs2,
+        NonlinearSolveBase.implicit_sensitivity_solve(
+            SA[1.0 x 2 * x; 2.0 2 * x 4 * x], SA[1.0; 2.0;;],
+        ),
+    )
+    @test ForwardDiff.derivative(f_mat_r, 2.0) ≈ -20.0 / (1 + 5 * 4.0)^2 atol = 1.0e-10
+
+    D_s32 = ForwardDiff.Dual{ForwardDiff.Tag{:r39_s32, Float64}, Float64, 1}
+    ds32(v, dv = 0.0) = D_s32(v, ForwardDiff.Partials((dv,)))
+    x32 = ds32(2.0, 1.0)
+    z_32 = NonlinearSolveBase.implicit_sensitivity_solve(
+        SA[ds32(1.0) x32; ds32(2.0) 2 * x32; ds32(3.0) 3 * x32],
+        SA[ds32(1.0); ds32(2.0); ds32(3.0);;],
+    )
+    @test ForwardDiff.value.(z_32) ≈ [0.2; 0.4;;] atol = 1.0e-10
+    @test ForwardDiff.partials.(z_32, 1) ≈ [-0.16; -0.12;;] atol = 1.0e-10
+
+    # P2-1: _strip_type preserves Base.IdDict concrete type
+    @test FDExt._strip_type(FDExt.StripDual{D}(), Base.IdDict{Symbol, D}) ===
+        Base.IdDict{Symbol, Float64}
 end

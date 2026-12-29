@@ -589,6 +589,142 @@ end
         !(x.indices[1] isa AbstractArray{<:CartesianIndex})
 end
 
+
+const _LAStructuredParent = Union{
+    _TriSymHessWrapper,
+    LinearAlgebra.Diagonal,
+    LinearAlgebra.Bidiagonal,
+    LinearAlgebra.Tridiagonal,
+    LinearAlgebra.SymTridiagonal,
+}
+
+@inline function _in_sub_idx(idx, k::Int)
+    return idx isa Colon || k in idx
+end
+
+@inline function _visit_la_stored_ij(visit::F, p::_LAStructuredParent, i::Int, j::Int) where {F}
+    if p isa LinearAlgebra.Diagonal
+        if i == j
+            d = p.diag
+            (1 <= i <= length(d) && isassigned(d, i)) && return visit(d[i])
+        end
+    elseif p isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
+        ri, ci = p.uplo == 'U' ? (min(i, j), max(i, j)) : (max(i, j), min(i, j))
+        pm = parent(p)
+        (checkbounds(Bool, pm, ri, ci) && isassigned(pm, ri, ci)) && return visit(pm[ri, ci])
+    elseif p isa _TriSymHessWrapper
+        if _is_active_entry(p, i, j)
+            pm = parent(p)
+            (checkbounds(Bool, pm, i, j) && isassigned(pm, i, j)) && return visit(pm[i, j])
+        end
+    elseif p isa LinearAlgebra.Bidiagonal
+        if i == j
+            dv = p.dv
+            (1 <= i <= length(dv) && isassigned(dv, i)) && return visit(dv[i])
+        elseif (p.uplo == 'U' ? j == i + 1 : i == j + 1)
+            ev = p.ev
+            k = min(i, j)
+            (1 <= k <= length(ev) && isassigned(ev, k)) && return visit(ev[k])
+        end
+    elseif p isa LinearAlgebra.Tridiagonal
+        if i == j
+            d = p.d
+            (1 <= i <= length(d) && isassigned(d, i)) && return visit(d[i])
+        elseif i == j + 1
+            dl = p.dl
+            (1 <= j <= length(dl) && isassigned(dl, j)) && return visit(dl[j])
+        elseif j == i + 1
+            du = p.du
+            (1 <= i <= length(du) && isassigned(du, i)) && return visit(du[i])
+        end
+    elseif p isa LinearAlgebra.SymTridiagonal
+        if i == j
+            dv = p.dv
+            (1 <= i <= length(dv) && isassigned(dv, i)) && return visit(dv[i])
+        elseif abs(i - j) == 1
+            ev = p.ev
+            k = min(i, j)
+            (1 <= k <= length(ev) && isassigned(ev, k)) && return visit(ev[k])
+        end
+    end
+    return false
+end
+
+function _visit_la_subarray(visit::F, x::SubArray) where {F}
+    p = parent(x)
+    m, n = size(p)
+    inds = x.indices
+    if length(inds) == 2 &&
+            !(inds[1] isa AbstractArray{<:CartesianIndex}) &&
+            !(inds[2] isa AbstractArray{<:CartesianIndex})
+        ridx, cidx = inds[1], inds[2]
+        if p isa LinearAlgebra.Diagonal
+            d = p.diag
+            for i in 1:min(m, n)
+                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i) && isassigned(d, i)) || continue
+                visit(d[i]) && return true
+            end
+            return false
+        elseif p isa LinearAlgebra.Bidiagonal
+            dv, ev = p.dv, p.ev
+            for i in 1:min(m, n)
+                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i) && isassigned(dv, i)) &&
+                    (visit(dv[i]) && return true)
+            end
+            is_u = p.uplo == 'U'
+            for k in eachindex(ev)
+                ri, ci = is_u ? (k, k + 1) : (k + 1, k)
+                (_in_sub_idx(ridx, ri) && _in_sub_idx(cidx, ci) && isassigned(ev, k)) &&
+                    (visit(ev[k]) && return true)
+            end
+            return false
+        elseif p isa LinearAlgebra.Tridiagonal
+            dl, d, du = p.dl, p.d, p.du
+            for i in eachindex(d)
+                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i) && isassigned(d, i)) &&
+                    (visit(d[i]) && return true)
+            end
+            for k in eachindex(dl)
+                (_in_sub_idx(ridx, k + 1) && _in_sub_idx(cidx, k) && isassigned(dl, k)) &&
+                    (visit(dl[k]) && return true)
+            end
+            for k in eachindex(du)
+                (_in_sub_idx(ridx, k) && _in_sub_idx(cidx, k + 1) && isassigned(du, k)) &&
+                    (visit(du[k]) && return true)
+            end
+            return false
+        elseif p isa LinearAlgebra.SymTridiagonal
+            dv, ev = p.dv, p.ev
+            for i in eachindex(dv)
+                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i) && isassigned(dv, i)) &&
+                    (visit(dv[i]) && return true)
+            end
+            for k in eachindex(ev)
+                if (
+                        (_in_sub_idx(ridx, k) && _in_sub_idx(cidx, k + 1)) ||
+                            (_in_sub_idx(ridx, k + 1) && _in_sub_idx(cidx, k))
+                    ) &&
+                        isassigned(ev, k)
+                    visit(ev[k]) && return true
+                end
+            end
+            return false
+        end
+        rows = ridx isa Integer ? (ridx:ridx) : (ridx isa Colon ? (1:m) : ridx)
+        cols = cidx isa Integer ? (cidx:cidx) : (cidx isa Colon ? (1:n) : cidx)
+        for j in cols, i in rows
+            _visit_la_stored_ij(visit, p, i, j) && return true
+        end
+        return false
+    end
+    cinds = CartesianIndices(p)
+    for I in Base.Iterators.product(inds...)
+        ci = cinds[I...]
+        _visit_la_stored_ij(visit, p, ci[1], ci[2]) && return true
+    end
+    return false
+end
+
 function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
     D = _static_dual_type(x)
     D === Nothing && return false
@@ -646,9 +782,15 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
             acc = _combine_dual(acc, _dual_zero_runtime(p[i, j], seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
         end
+    elseif x isa SubArray && parent(x) isa _LAStructuredParent
+        _visit_la_subarray(x) do v
+            acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
+            return acc isa _UnorderableDual
+        end
+        acc isa _UnorderableDual && return acc
     elseif x isa AbstractArray && (
             _is_dense_indexable(x) ||
-                (x isa SubArray && _is_structured_array(parent(x))) ||
+                x isa SubArray ||
                 fieldcount(typeof(x)) == 0
         )
         for i in eachindex(x)
@@ -814,6 +956,8 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
             return Dict{keytype(T), _strip_type(g, V)}
         elseif T isa DataType && T <: Base.ImmutableDict && isconcretetype(T)
             return Base.ImmutableDict{keytype(T), _strip_type(g, V)}
+        elseif T isa DataType && T <: Base.IdDict && isconcretetype(T)
+            return Base.IdDict{keytype(T), _strip_type(g, V)}
         end
         return AbstractDict
     end
@@ -971,7 +1115,14 @@ function _map_diagonal(g::G, x::LinearAlgebra.Diagonal, state) where {G}
     return d_new === parent(x) ? x : LinearAlgebra.Diagonal(d_new)
 end
 
-function _map_tri_sym_hess_parent(g::G, x::_TriSymHessWrapper, state) where {G}
+@inline function _wrap_tri_sym_hess(x::_TriSymHessWrapper, d_new)
+    if x isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
+        return typeof(x).name.wrapper(d_new, Symbol(x.uplo))
+    end
+    return typeof(x).name.wrapper(d_new)
+end
+
+function _map_tri_sym_hess_wrapper(g::G, x::_TriSymHessWrapper, state) where {G}
     p = parent(x)
     D = _leaf_target_dual(g)
     if D !== nothing
@@ -982,22 +1133,28 @@ function _map_tri_sym_hess_parent(g::G, x::_TriSymHessWrapper, state) where {G}
             (d_p isa Dual && !(d_x isa Dual))
         if conflict
             st = state === nothing ? _MapState() : state
+            imm_key = _imm_key!(st.slot, x, st.intern)
             m, n = size(p)
             E = eltype(p)
-            is_mut = ismutable(p)
-            if is_mut
-                if haskey(st.memo, p)
-                    cached = st.memo[p]
-                    cached !== p && (st.changes += 1)
-                    return cached
+            if imm_key !== nothing
+                cached = get(st.imm_memo, imm_key, nothing)
+                if cached !== nothing
+                    st.slot[] = nothing
+                    cached_out, cached_changed = cached
+                    cached_changed && (st.changes += 1)
+                    return cached_out
                 end
-                if p in st.active
-                    cyc = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
-                    st.memo[p] = cyc
+                if imm_key in st.imm_active
+                    st.slot[] = nothing
+                    cyc_parent = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
+                    cyc_out = _wrap_tri_sym_hess(x, cyc_parent)
                     st.changes += 1
-                    return cyc
+                    st.imm_memo[imm_key] = (cyc_out, true)
+                    return cyc_out
                 end
-                push!(st.active, p)
+                push!(st.imm_roots, st.slot[])
+                st.slot[] = nothing
+                push!(st.imm_active, imm_key)
             end
             tmp = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
             changed = false
@@ -1009,30 +1166,42 @@ function _map_tri_sym_hess_parent(g::G, x::_TriSymHessWrapper, state) where {G}
                         nv = _map_duals(g, v, st)
                         tmp[i, j] = nv
                         changed |= nv !== v
+                    elseif v isa Dual || v isa Complex{<:Dual}
+                        nv = zero(typeof(_strip_all_duals(v)))
+                        tmp[i, j] = nv
+                        changed |= nv !== v
+                    elseif _has_duals(v)
+                        tmp[i, j] = 0.0
+                        changed = true
                     else
-                        tmp[i, j] = (v isa Dual || v isa Complex{<:Dual}) ?
-                            zero(typeof(_strip_all_duals(v))) : v
+                        tmp[i, j] = v
                     end
                 end
             finally
-                is_mut && delete!(st.active, p)
+                imm_key !== nothing && delete!(st.imm_active, imm_key)
             end
-            if is_mut && haskey(st.memo, p)
-                out_c = st.memo[p]
-                out_c === p && return p
-                return _fill_array!(out_c, tmp, p)
+            if imm_key !== nothing
+                cached_after = get(st.imm_memo, imm_key, nothing)
+                if cached_after !== nothing
+                    out_c = cached_after[1]
+                    out_c === x && return x
+                    _fill_array!(parent(out_c), tmp, p)
+                    return out_c
+                end
             end
             if !changed && !(!_is_open_scalar_type(E) && _strip_type(g, E) !== E)
-                is_mut && (st.memo[p] = p)
-                return p
+                imm_key !== nothing && (st.imm_memo[imm_key] = (x, false))
+                return x
             end
             out_arr = _is_open_scalar_type(E) ? tmp : _narrow_array(tmp, tmp, _strip_type(g, E))
+            out = _wrap_tri_sym_hess(x, out_arr)
             st.changes += 1
-            is_mut && (st.memo[p] = out_arr)
-            return out_arr
+            imm_key !== nothing && (st.imm_memo[imm_key] = (out, true))
+            return out
         end
     end
-    return _map_duals(g, p, state)
+    d_new = _map_duals(g, p, state)
+    return d_new === p ? x : _wrap_tri_sym_hess(x, d_new)
 end
 
 function _map_triangular(
@@ -1043,8 +1212,7 @@ function _map_triangular(
         },
         state,
     ) where {G}
-    d_new = _map_tri_sym_hess_parent(g, x, state)
-    return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new)
+    return _map_tri_sym_hess_wrapper(g, x, state)
 end
 
 function _map_sparse_csc(g::G, x, state) where {G}
@@ -1058,8 +1226,7 @@ end
 function _map_sym_herm(
         g::G, x::Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}, state,
     ) where {G}
-    d_new = _map_tri_sym_hess_parent(g, x, state)
-    return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new, Symbol(x.uplo))
+    return _map_tri_sym_hess_wrapper(g, x, state)
 end
 
 function _map_adj_trans(
@@ -1072,8 +1239,7 @@ function _map_adj_trans(
 end
 
 function _map_upper_hessenberg(g::G, x::LinearAlgebra.UpperHessenberg, state) where {G}
-    d_new = _map_tri_sym_hess_parent(g, x, state)
-    return d_new === parent(x) ? x : LinearAlgebra.UpperHessenberg(d_new)
+    return _map_tri_sym_hess_wrapper(g, x, state)
 end
 
 function _map_bidiagonal(g::G, x::LinearAlgebra.Bidiagonal, state) where {G}
@@ -1145,8 +1311,9 @@ function _subarray_shape(template::SubArray, p_size::Tuple)
             raw_ci = N == 0 ? fill(CartesianIndex(), n_el) :
                 [CartesianIndex(j, ntuple(_ -> 1, Val(N - 1))...) for j in 1:n_el]
             shaped_ci = idx_ndims == 1 ? raw_ci : reshape(raw_ci, sub_dims)
-            new_inds[i] = (idx isa StaticArray && size(idx) != sub_dims) ? shaped_ci :
-                convert(typeof(idx), shaped_ci)
+            new_inds[i] = (
+                    (idx isa Array) || (idx isa StaticArray && size(idx) == sub_dims)
+                ) ? convert(typeof(idx), shaped_ci) : shaped_ci
         else
             idx_ndims = ndims(idx)
             sub_dims = ntuple(d -> p_size[k + d - 1], idx_ndims)
@@ -1164,11 +1331,13 @@ function _subarray_shape(template::SubArray, p_size::Tuple)
             elseif idx isa AbstractUnitRange && idx == axes(parent(template), i)
                 (:)
             elseif idx isa AbstractVector
-                (idx isa StaticArray && length(idx) != sz) ? collect(1:sz) :
-                    convert(typeof(idx), collect(1:sz))
+                cand = collect(1:sz)
+                (idx isa Array || (idx isa StaticArray && length(idx) == sz)) ?
+                    convert(typeof(idx), cand) : cand
             elseif idx isa AbstractArray
-                (idx isa StaticArray && size(idx) != sub_dims) ? reshape(collect(1:sz), sub_dims) :
-                    convert(typeof(idx), reshape(collect(1:sz), sub_dims))
+                cand = reshape(collect(1:sz), sub_dims)
+                (idx isa Array || (idx isa StaticArray && size(idx) == sub_dims)) ?
+                    convert(typeof(idx), cand) : cand
             else
                 1:sz
             end
@@ -1177,8 +1346,36 @@ function _subarray_shape(template::SubArray, p_size::Tuple)
     return parent_dims, new_inds
 end
 
+@inline function _subarray_parent_ij(inds::Tuple, I::Tuple, cinds_p::CartesianIndices)
+    if length(inds) == 2 && !(inds[1] isa AbstractArray{<:CartesianIndex}) &&
+            !(inds[2] isa AbstractArray{<:CartesianIndex})
+        ridx, cidx = inds[1], inds[2]
+        if ridx isa Integer
+            ci = cidx isa Integer ? Int(cidx) : Int(cidx[I[1]])
+            return Int(ridx), ci
+        elseif cidx isa Integer
+            return Int(ridx[I[1]]), Int(cidx)
+        else
+            return Int(ridx[I[1]]), Int(cidx[I[2]])
+        end
+    elseif length(inds) == 1 && !(inds[1] isa AbstractArray{<:CartesianIndex})
+        idx = inds[1]
+        k = idx isa Integer ? Int(idx) : Int(idx[I[1]])
+        ci = cinds_p[k]
+        return ci[1], ci[2]
+    elseif length(inds) == 1 && inds[1] isa AbstractArray{<:CartesianIndex}
+        ci = inds[1][I[1]]
+        return length(ci) == 2 ? (ci[1], ci[2]) : nothing
+    end
+    return nothing
+end
+
 function _map_subarray(g::G, x::SubArray, state) where {G}
-    _static_dual_type(x) === Any && !_has_duals(x) && return x
+    if _static_dual_type(x) === Any && !_has_duals(x) && (
+            _is_open_scalar_type(eltype(x)) || _strip_type(g, eltype(x)) === eltype(x)
+        )
+        return x
+    end
     p = parent(x)
     D = _leaf_target_dual(g)
     if D !== nothing
@@ -1211,15 +1408,50 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 st.slot[] = nothing
                 push!(st.imm_active, imm_key)
             end
-            tmp = similar(Array{_is_open_scalar_type(eltype(x)) ? eltype(x) : Any}, axes(x))
+            tmp = similar(Array{_is_open_scalar_type(eltype(x)) ? eltype(x) : Any}, size(x))
             changed = false
+            la_union_p = p isa _LAStructuredParent && !isconcretetype(eltype(p))
             try
-                for i in eachindex(x)
-                    isassigned(x, i) || continue
-                    v = x[i]
-                    nv = _map_duals(g, v, st)
-                    tmp[i] = nv
-                    changed |= nv !== v
+                if la_union_p
+                    inds_x = x.indices
+                    cinds_p = CartesianIndices(p)
+                    for (ti, I) in zip(eachindex(tmp), CartesianIndices(axes(x)))
+                        ri_ci = _subarray_parent_ij(inds_x, Tuple(I), cinds_p)
+                        if ri_ci === nothing
+                            isassigned(x, I) || continue
+                            v = x[I]
+                        else
+                            ri, ci = ri_ci
+                            has_v = Ref(false)
+                            val_v = Ref{Any}(nothing)
+                            _visit_la_stored_ij(p, ri, ci) do ev
+                                has_v[] = true
+                                val_v[] = ev
+                                return true
+                            end
+                            v = if has_v[]
+                                val_v[]
+                            elseif p isa Union{
+                                    LinearAlgebra.UnitUpperTriangular,
+                                    LinearAlgebra.UnitLowerTriangular,
+                                } && ri == ci
+                                1.0
+                            else
+                                0.0
+                            end
+                        end
+                        nv = _map_duals(g, v, st)
+                        tmp[ti] = nv
+                        changed |= nv !== v
+                    end
+                else
+                    for (ti, i) in zip(eachindex(tmp), eachindex(x))
+                        isassigned(x, i) || continue
+                        v = x[i]
+                        nv = _map_duals(g, v, st)
+                        tmp[ti] = nv
+                        changed |= nv !== v
+                    end
                 end
             finally
                 imm_key !== nothing && delete!(st.imm_active, imm_key)
@@ -1229,7 +1461,11 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 if cached_after !== nothing
                     out_c = cached_after[1]
                     out_c === x && return x
-                    _fill_array!(out_c, tmp, x)
+                    for (oi, ti, i) in zip(eachindex(out_c), eachindex(tmp), eachindex(x))
+                        (la_union_p || isassigned(x, i)) || continue
+                        isassigned(tmp, ti) || continue
+                        out_c[oi] = tmp[ti]
+                    end
                     return out_c
                 end
             end
@@ -1365,6 +1601,12 @@ function _accept_custom_mapped(g, x, out)
 end
 
 function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
+    if _is_array_partition(x)
+        st = state === nothing ? _MapState() : state
+        tx = getfield(x, :x)
+        tx_new = _map_duals(g, tx, st)
+        return tx_new === tx ? x : typeof(x).name.wrapper(tx_new)
+    end
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     if !_is_builtin_array(x)
         if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
@@ -2384,9 +2626,14 @@ function _collect_dual_types!(
             isassigned(p, i, j) || continue
             _collect_dual_types!(p[i, j], out, seen, imm_seen, imm_roots, slot, intern)
         end
+    elseif x isa SubArray && parent(x) isa _LAStructuredParent
+        _visit_la_subarray(x) do v
+            _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
+            return false
+        end
     elseif x isa AbstractArray && (
             _is_dense_indexable(x) ||
-                (x isa SubArray && _is_structured_array(parent(x))) ||
+                x isa SubArray ||
                 fieldcount(typeof(x)) == 0
         )
         for i in eachindex(x)
@@ -3688,14 +3935,6 @@ function _finish_mutable_lift_sciml!(::Type{T}, p, out, st::_LiftState) where {T
     return out
 end
 
-const _LAStructuredParent = Union{
-    _TriSymHessWrapper,
-    LinearAlgebra.Diagonal,
-    LinearAlgebra.Bidiagonal,
-    LinearAlgebra.Tridiagonal,
-    LinearAlgebra.SymTridiagonal,
-}
-
 function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     pt0 = parent(template)
     if p isa SubArray && !(pt0 isa StaticArray && size(parent(p)) != size(pt0))
@@ -3906,7 +4145,7 @@ function _find_union_dual_target_pass(
                 elseif allow_complex_for_real
                     v isa Dual && V <: Complex{<:Dual} &&
                         _safe_promote_dual(real(V), typeof(v)) === real(V) && return V
-                    v isa Real && !(v isa Dual) && V <: Complex{<:Dual} && return V
+                    v isa Real && !(v isa Dual) && V <: Complex && return V
                 else
                     v isa Dual && V <: Dual && _safe_promote_dual(V, typeof(v)) === V && return V
                     v isa Real && !(v isa Dual) && V <: Dual && return V
@@ -4709,6 +4948,7 @@ function InternalAPI.forwarddiff_solve(
 end
 
 _strip_all_duals(x::Dual) = _strip_all_duals(ForwardDiff.value(x))
+_strip_all_duals(x::Complex) = Complex(_strip_all_duals(real(x)), _strip_all_duals(imag(x)))
 _strip_all_duals(x) = x
 
 function _unwrap_interval_source(f, p)
