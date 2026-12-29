@@ -242,7 +242,7 @@ end
                 fx = prob.f(x, prob.p)
                 δf = fx - fo
 
-                maximum(abs, fx) ≤ abstol && return true, (; x, fx, δx)
+                maximum(abs, fx) ≤ abstol && return true, (; x, fx, δx, U, Vᵀ)
 
                 Uₚ = first_n_getindex(U, $(static_idx))
                 Vᵀₚ = first_n_getindex(Vᵀ, $(static_idx))
@@ -267,7 +267,7 @@ end
     push!(
         calls, quote
             # Termination Check
-            maximum(abs, fx) ≤ abstol && return true, (; x, fx, δx)
+            maximum(abs, fx) ≤ abstol && return true, (; x, fx, δx, U, Vᵀ)
 
             return false, (; x, fx, δx, U, Vᵀ)
         end

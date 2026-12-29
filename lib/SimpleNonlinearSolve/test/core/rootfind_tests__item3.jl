@@ -84,3 +84,15 @@ end
         @test histories[1][i] ≈ histories[2][i]
     end
 end
+
+@testset "SimpleLimitedMemoryBroyden static initialization inference" begin
+    f(u, p) = u .* u .- p
+    x = @SVector[1.0f0, 1.0f0]
+    prob = convert(SciMLBase.ImmutableNonlinearProblem, NonlinearProblem{false}(f, x, 2.0f0))
+    fx = f(x, 2.0f0)
+    U, Vᵀ = SimpleNonlinearSolve.init_low_rank_jacobian(x, fx, Val(2))
+    result = @inferred SimpleNonlinearSolve.internal_unrolled_lbroyden_initial_iterations(
+        prob, x, fx, -fx, 1.0f-6, U, Vᵀ, Val(2), nothing, 1.0f0
+    )
+    @test result[1] isa Bool
+end
