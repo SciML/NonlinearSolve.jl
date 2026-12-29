@@ -1450,6 +1450,11 @@ end
 Base.size(::ImmVecNoSet) = (2,)
 Base.getindex(v::ImmVecNoSet, i::Int) = i == 1 ? v.a : v.b
 NonlinearSolveBase.ArrayInterface.can_setindex(::Type{<:ImmVecNoSet}) = false
+SciMLStructures.isscimlstructure(::ImmVecNoSet) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, v::ImmVecNoSet) =
+    (Any[v.a, v.b], vals -> ImmVecNoSet{Any}(vals[1], vals[2]), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, ::ImmVecNoSet, vals) =
+    ImmVecNoSet{Any}(vals[1], vals[2])
 
 @testset "Dual-capturing postcondition falls back safely" begin
     d_oop_gn = ForwardDiff.derivative(2.0) do a
@@ -1775,7 +1780,7 @@ end
     end
     iv_el = @elapsed siv = NonlinearSolveBase.nodual_value(iv)
     @test iv_el < 5.0
-    @test typeof(siv) === Vector{Any}
+    @test typeof(siv) === ImmVecNoSet{Any}
     @test siv[1] === siv[2]
 end
 
@@ -2450,7 +2455,7 @@ end
 Base.size(v::GcArrayR8) = size(v.data)
 Base.getindex(v::GcArrayR8, i::Int) = (GC.gc(false); v.data[i])
 Base.setindex!(v::GcArrayR8, x, i::Int) = (v.data[i] = x)
-Base.similar(v::GcArrayR8, ::Type{S}, dims::Dims) where {S} = Vector{S}(undef, dims)
+Base.similar(v::GcArrayR8, ::Type{S}, dims::Dims) where {S} = GcArrayR8(Vector{S}(undef, dims))
 
 struct SReinitR8{T}
     x::T
@@ -6125,4 +6130,144 @@ end
     @test ForwardDiff.value(sol_sub.u[2])^3 + ForwardDiff.value(sol_sub.u[2]) ≈ 3.0 atol = 1.0e-10
     @test ForwardDiff.partials(sol_sub.u[1], 1) == 0.0
     @test ForwardDiff.partials(sol_sub.u[2], 1) == 0.0
+end
+
+mutable struct _R35CyclicSciMLRev{T}
+    self::Any
+    vals::Vector{T}
+end
+SciMLStructures.isscimlstructure(::_R35CyclicSciMLRev) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::_R35CyclicSciMLRev) =
+    (s.self, v -> _R35CyclicSciMLRev(v, s.vals), true)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::_R35CyclicSciMLRev, v) =
+    _R35CyclicSciMLRev(v, s.vals)
+SciMLStructures.canonicalize(::SciMLStructures.Discrete, s::_R35CyclicSciMLRev) =
+    (s.vals, v -> _R35CyclicSciMLRev(s.self, v), true)
+SciMLStructures.replace(::SciMLStructures.Discrete, s::_R35CyclicSciMLRev, v) =
+    _R35CyclicSciMLRev(s.self, v)
+
+struct _R35CustomAnyVec <: AbstractVector{Any}
+    vals::Vector{Any}
+end
+Base.size(v::_R35CustomAnyVec) = size(v.vals)
+Base.getindex(v::_R35CustomAnyVec, i::Int) = v.vals[i]
+
+struct _R35TwoFieldAnyVec <: AbstractVector{Any}
+    x::Any
+    meta::Any
+end
+Base.size(::_R35TwoFieldAnyVec) = (1,)
+Base.getindex(v::_R35TwoFieldAnyVec, i::Int) = v.x
+
+struct _R35PackedMetaVec{T} <: AbstractVector{T}
+    store::Tuple{Vector{T}, T}
+end
+Base.size(v::_R35PackedMetaVec) = size(v.store[1])
+Base.getindex(v::_R35PackedMetaVec, i::Int) = v.store[1][i]
+
+@testset "R35: Cyclic SciMLStructures, SubArray Retag/nested/cyclic, lift_subarray, custom wrappers" begin
+    struct _R35Tag1 end
+    struct _R35Tag2 end
+    DR1 = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R35Tag1(), Float64)), Float64, 1}
+    DR2 = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R35Tag2(), Float64)), Float64, 1}
+    dr1(x) = DR1(x, ForwardDiff.Partials((1.0,)))
+    dr2(x) = DR2(x, ForwardDiff.Partials((1.0,)))
+
+    # P0-1(b): reversed-portion cyclic SciMLStructures stripping
+    p_rev = _R35CyclicSciMLRev(nothing, [dr1(2.0)])
+    p_rev.self = p_rev
+    p_rev_s = NonlinearSolveBase.nodual_value(p_rev)
+    @test p_rev_s.self === p_rev_s
+    @test p_rev_s isa _R35CyclicSciMLRev{Float64}
+    @test p_rev_s.vals == [2.0]
+
+    # P0-2(a)-(d): SubArray out-of-view tag / chunk / nested / cyclic
+    u_exact = [cbrt(2.0)]
+    d_exact = 1 / (3 * cbrt(2.0)^2)
+    v1 = view(Any[dr1(2.0), dr2(5.0)], 1:1)
+    s1 = solve(NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], u_exact, v1), Broyden())
+    @test ForwardDiff.value(s1.u[1]) ≈ cbrt(2.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s1.u[1], 1) ≈ d_exact atol = 1.0e-10
+
+    T1 = typeof(ForwardDiff.Tag(_R35Tag1(), Float64))
+    v2 = view(
+        Any[
+            ForwardDiff.Dual{T1}(2.0, ForwardDiff.Partials((1.0,))),
+            ForwardDiff.Dual{T1}(5.0, ForwardDiff.Partials((1.0, 2.0))),
+        ],
+        1:1,
+    )
+    s2 = solve(NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], u_exact, v2), Broyden())
+    @test ForwardDiff.value(s2.u[1]) ≈ cbrt(2.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s2.u[1], 1) ≈ d_exact atol = 1.0e-10
+
+    d_nested = ForwardDiff.derivative(5.0) do outer
+        return ForwardDiff.derivative(2.0) do inner
+            v = view(Any[inner, outer], 1:1)
+            return solve(
+                NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], u_exact, v), Broyden(),
+            ).u[1]
+        end
+    end
+    @test d_nested ≈ 0.0 atol = 1.0e-10
+
+    a_cyc = Any[nothing, dr2(5.0)]
+    vc = view(a_cyc, 1:1)
+    a_cyc[1] = (vc, dr1(2.0))
+    vc_s = NonlinearSolveBase.nodual_value(vc)
+    @test vc_s[1][2] === 2.0
+    @test vc_s[1][1] === vc_s
+
+    # P1-1: _lift_subarray with shorter SubArray and Vector{Any}
+    sv_sub = view(SA[dr1(3.0), dr1(4.0), dr1(5.0)], 1:2)
+    c_sub = init(
+        NonlinearProblem{false}((u, p) -> u .^ 3 .+ u .- p, [1.0, 1.0], sv_sub), Broyden(),
+    )
+    solve!(c_sub)
+    SciMLBase.reinit!(c_sub; p = view([2.0, 3.0], 1:2))
+    s_sub1 = solve!(c_sub)
+    @test ForwardDiff.value(s_sub1.u[1])^3 + ForwardDiff.value(s_sub1.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_sub1.u[1], 1) == 0.0
+    SciMLBase.reinit!(c_sub; p = Any[2.0, 3.0])
+    s_sub2 = solve!(c_sub)
+    @test ForwardDiff.value(s_sub2.u[1])^3 + ForwardDiff.value(s_sub2.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_sub2.u[1], 1) == 0.0
+
+    # P1-2: custom 1-field and Any-typed AbstractVector wrappers stay intact
+    d_cav = ForwardDiff.derivative(2.0) do x
+        p = _R35CustomAnyVec(Any[x])
+        return solve(
+            NonlinearProblem{false}((u, p) -> [u[1]^3 - p.vals[1]], [1.2], p),
+            NewtonRaphson(),
+        ).u[1]
+    end
+    @test d_cav ≈ d_exact atol = 1.0e-10
+
+    d_tf = ForwardDiff.derivative(2.0) do x
+        p = _R35TwoFieldAnyVec(x, 3x)
+        return solve(
+            NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1] - p.meta], [1.5], p),
+            NewtonRaphson(),
+        ).u[1]
+    end
+    @test d_tf ≈ 1 / 3 atol = 1.0e-10
+
+    d_pmv = ForwardDiff.derivative(2.0) do x
+        p = _R35PackedMetaVec(([x], 3x))
+        return solve(
+            NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1] - p.store[2]], [1.5], p),
+            NewtonRaphson(),
+        ).u[1]
+    end
+    @test d_pmv ≈ 1 / 3 atol = 1.0e-10
+
+    # P2-1: reinit! with Dual p into Dual-bounds-only cache throws ArgumentError
+    c_bnd = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - p[1]], [2.5], [1.0]; lb = [dr1(2.0)], ub = [10.0],
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_bnd)
+    @test_throws ArgumentError SciMLBase.reinit!(c_bnd; p = [dr1(5.0)])
 end

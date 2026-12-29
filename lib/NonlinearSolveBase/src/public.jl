@@ -169,10 +169,11 @@ with parameter partials.
 This is developer API for solver packages that need to propagate dual-number sensitivities
 through specialized nonlinear solve implementations.
 
-For box-constrained least-squares problems, sensitivities use the projected stationarity
-equation, including active bounds. They assume parameter-independent bounds, a locally
-unchanged active set, and a nonsingular stationarity Jacobian on the free variables.
-A classical derivative need not exist where the active set changes.
+For box-constrained nonlinear and least-squares problems, sensitivities use the
+projected stationarity equation, including active bounds (and differentiating Dual
+`lb`/`ub` bounds when present). They assume a locally unchanged active set and a
+nonsingular stationarity Jacobian on the free variables. A classical derivative need
+not exist where the active set changes.
 
 ### Arguments
 

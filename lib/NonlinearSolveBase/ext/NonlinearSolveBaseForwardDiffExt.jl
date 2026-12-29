@@ -973,28 +973,76 @@ function _map_permuted_dims(g::G, x::PermutedDimsArray, state) where {G}
     return p_new === p ? x : PermutedDimsArray(p_new, _permuted_dims_perm(x))
 end
 
+_leaf_target_dual(::StripDual{D}) where {D} = D
+_leaf_target_dual(::RetagDual{T, D}) where {T, D} = D
+_leaf_target_dual(::Any) = nothing
+
 function _map_subarray(g::G, x::SubArray, state) where {G}
     _static_dual_type(x) === Any && !_has_duals(x) && return x
     p = parent(x)
-    if g isa StripDual
-        D = typeof(g).parameters[1]
+    D = _leaf_target_dual(g)
+    if D !== nothing
         d_p = _dual_zero(p)
-        if d_p isa _UnorderableDual || (d_p isa Dual && !_same_tag(zero(D), d_p))
+        if d_p isa _UnorderableDual || (d_p isa Dual && _safe_promote_dual(D, typeof(d_p)) !== D)
             st = state === nothing ? _MapState() : state
+            imm_key = _imm_key!(st.slot, x, st.intern)
+            if imm_key !== nothing
+                cached = get(st.imm_memo, imm_key, nothing)
+                if cached !== nothing
+                    st.slot[] = nothing
+                    cached_out, cached_changed = cached
+                    cached_changed && (st.changes += 1)
+                    return cached_out
+                end
+                if imm_key in st.imm_active
+                    st.slot[] = nothing
+                    if !_has_duals(x)
+                        st.imm_memo[imm_key] = (x, false)
+                        return x
+                    end
+                    cyc_parent = similar(Array{Real <: eltype(x) ? eltype(x) : Any}, axes(x))
+                    out_cyc = view(cyc_parent, ntuple(_ -> (:), ndims(cyc_parent))...)
+                    st.changes += 1
+                    st.imm_memo[imm_key] = (out_cyc, true)
+                    return out_cyc
+                end
+                push!(st.imm_roots, st.slot[])
+                st.slot[] = nothing
+                push!(st.imm_active, imm_key)
+            end
             tmp = similar(Array{Real <: eltype(x) ? eltype(x) : Any}, axes(x))
             changed = false
-            for i in eachindex(x)
-                isassigned(x, i) || continue
-                v = x[i]
-                nv = _map_duals(g, v, st)
-                tmp[i] = nv
-                changed |= nv !== v
+            try
+                for i in eachindex(x)
+                    isassigned(x, i) || continue
+                    v = x[i]
+                    nv = _map_duals(g, v, st)
+                    tmp[i] = nv
+                    changed |= nv !== v
+                end
+            finally
+                imm_key !== nothing && delete!(st.imm_active, imm_key)
             end
-            !changed && !(
-                !(Real <: eltype(x)) && _strip_type(g, eltype(x)) !== eltype(x)
-            ) && return x
-            out = Real <: eltype(x) ? tmp : _narrow_array(tmp, tmp, _strip_type(g, eltype(x)))
-            return view(out, ntuple(_ -> (:), ndims(out))...)
+            if imm_key !== nothing
+                cached_after = get(st.imm_memo, imm_key, nothing)
+                if cached_after !== nothing
+                    out_c = cached_after[1]
+                    out_c === x && return x
+                    _fill_array!(parent(out_c), tmp, x)
+                    return out_c
+                end
+            end
+            if !changed && !(
+                    !(Real <: eltype(x)) && _strip_type(g, eltype(x)) !== eltype(x)
+                )
+                imm_key !== nothing && (st.imm_memo[imm_key] = (x, false))
+                return x
+            end
+            out_arr = Real <: eltype(x) ? tmp : _narrow_array(tmp, tmp, _strip_type(g, eltype(x)))
+            out = view(out_arr, ntuple(_ -> (:), ndims(out_arr))...)
+            st.changes += 1
+            imm_key !== nothing && (st.imm_memo[imm_key] = (out, true))
+            return out
         end
     end
     p_new = _map_duals(g, p, state)
@@ -1093,17 +1141,6 @@ function _strip_tag_cleared(g, out)
     return !(d_out isa Dual && _same_tag(zero(D), d_out))
 end
 
-function _has_non_elem_fields(@nospecialize(x::AbstractArray))
-    T = typeof(x)
-    nf = fieldcount(T)
-    nf <= 1 && return false
-    E = eltype(x)
-    for i in 1:nf
-        fieldtype(T, i) === E || return true
-    end
-    return false
-end
-
 function _is_array_partition(x)
     return nameof(typeof(x)) === :ArrayPartition && hasfield(typeof(x), :x)
 end
@@ -1112,18 +1149,15 @@ function _is_vector_of_array(x)
     return nameof(typeof(x)) === :VectorOfArray && hasfield(typeof(x), :u)
 end
 
-function _is_self_aliasing_portion_buf(x, buf)
-    buf === x && return true
+function _is_self_aliasing_array_buf(x, buf)
     buf isa Base.ReshapedArray && parent(buf) === x && return true
     buf isa SubArray && parent(buf) === x && return true
+    x isa AbstractArray && buf === x && return true
     return false
 end
 
 function _accept_custom_mapped(g, x, out)
-    _strip_tag_cleared(g, out) || return false
-    typeof(out).name.wrapper === typeof(x).name.wrapper && return true
-    x isa AbstractArray && !_has_non_elem_fields(x) && return true
-    return false
+    return typeof(out).name.wrapper === typeof(x).name.wrapper && _strip_tag_cleared(g, out)
 end
 
 function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
@@ -1977,8 +2011,13 @@ end
 function _map_portion(g::G, x, portion::S, state) where {G, S}
     hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(x)}) || return x
     buf, repack, _ = SciMLStructures.canonicalize(portion, x)
-    (buf === nothing || _is_self_aliasing_portion_buf(x, buf) || !_has_duals(buf)) &&
-        return x
+    is_active_cycle = state !== nothing && ismutable(x) && x in state.active
+    (
+        buf === nothing ||
+            _is_self_aliasing_array_buf(x, buf) ||
+            (buf === x && !is_active_cycle) ||
+            !_has_duals(buf)
+    ) && return x
     mapped = _map_duals(g, buf, state)
     if hasmethod(SciMLStructures.replace, Tuple{S, typeof(x), typeof(mapped)})
         return SciMLStructures.replace(portion, x, mapped)
@@ -2218,6 +2257,7 @@ end
 struct _SanitizeAndRetag{T, D, S <: _SanitizeSymbolTags}
     san::S
 end
+_leaf_target_dual(::_SanitizeAndRetag{T, D}) where {T, D} = D
 _SanitizeAndRetag{T, D}(san::S) where {T, D, S <: _SanitizeSymbolTags} =
     _SanitizeAndRetag{T, D, S}(san)
 function (r::_SanitizeAndRetag{T, D})(x::Dual) where {T, D}
@@ -3229,7 +3269,8 @@ function _finish_mutable_lift_sciml!(::Type{T}, p, out, st::_LiftState) where {T
 end
 
 function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
-    if p isa SubArray && typeof(p.indices) === typeof(template.indices)
+    if p isa SubArray && typeof(p.indices) === typeof(template.indices) &&
+            !(parent(template) isa StaticArray && size(parent(p)) != size(parent(template)))
         return view(_lift_to_dual_p(parent(template), parent(p), st), p.indices...)
     end
     t_inds = template.indices
@@ -3262,7 +3303,13 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     end
     pt = parent(template)
     arr = if pt isa StaticArray && Tuple(parent_dims) != size(pt)
-        buf = zeros(eltype(p), size(pt)...)
+        buf = if isconcretetype(eltype(p)) && eltype(p) <: Number
+            zeros(eltype(p), size(pt)...)
+        elseif isconcretetype(eltype(pt)) && eltype(pt) <: Number
+            fill(zero(eltype(pt)), size(pt)...)
+        else
+            fill!(Array{Any}(undef, size(pt)...), zero(first(pt)))
+        end
         copyto!(view(buf, new_inds...), p)
         buf
     else
@@ -3795,8 +3842,9 @@ function _lift_portion(template, p, portion::S, st::_LiftState) where {S}
     pbuf, repack, _ = SciMLStructures.canonicalize(portion, p)
     (tbuf === nothing || pbuf === nothing) && return p
     (
-        _is_self_aliasing_portion_buf(template, tbuf) ||
-            _is_self_aliasing_portion_buf(p, pbuf)
+        _is_self_aliasing_array_buf(template, tbuf) ||
+            _is_self_aliasing_array_buf(p, pbuf) ||
+            (tbuf === template && pbuf === p && !(ismutable(p) && (typeof(template), p) in st.active))
     ) && return p
     typeof(pbuf) === typeof(tbuf) && return p
     _has_duals(tbuf) || return p
@@ -3873,6 +3921,13 @@ function InternalAPI.reinit!(
     if has_p_tag
         _is_stripped(p, raw_values_p) || throw(
             ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
+        )
+    end
+    if has_p_tag && !_has_duals(cache.p)
+        throw(
+            ArgumentError(
+                lazy"cannot reinitialize a cache initialized with primal parameters of type $(typeof(cache.p)) using Dual-valued parameters of type $(typeof(p))"
+            )
         )
     end
     # A Dual-free `p` lifts to the Dual container type with zero partials before stripping
