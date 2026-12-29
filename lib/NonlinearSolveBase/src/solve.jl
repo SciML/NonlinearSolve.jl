@@ -591,8 +591,7 @@ end
     push!(
         calls, quote
             fus = Base.tuple($(Tuple(resids)...))
-            # Use findmin_resids directly since fus already contains residual vectors from get_fu
-            minfu, idx = findmin_resids(cache.prob, fus)
+            idx = best_stage(cache.prob, fus, cache.caches)
         end
     )
     for i in 1:N
@@ -759,14 +758,16 @@ end
     end
 
     resids = map(Base.Fix2(Symbol, :resid), sol_syms)
-    for (sym, resid) in zip(sol_syms, resids)
+    stages = map(Base.Fix2(Symbol, :stage), sol_syms)
+    for (sym, resid, stage) in zip(sol_syms, resids, stages)
+        push!(calls, :($(stage) = @isdefined($(sym)) ? $(sym) : nothing))
         push!(calls, :($(resid) = @isdefined($(sym)) ? $(sym).resid : nothing))
     end
 
     push!(
         calls, quote
             resids = Base.tuple($(Tuple(resids)...))
-            minfu, idx = findmin_resids(prob, resids)
+            idx = best_stage(prob, resids, Base.tuple($(Tuple(stages)...)))
         end
     )
 
