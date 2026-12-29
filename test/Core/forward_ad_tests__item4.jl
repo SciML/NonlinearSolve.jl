@@ -6389,3 +6389,145 @@ end
     solve!(c_in)
     @test_throws ArgumentError SciMLBase.reinit!(c_in; p = [d_out])
 end
+
+@testset "R37: Interval jac, SubArray out-of-view/repeated/multidim/parent-type, nested StepRange, IdDict" begin
+    FDExt = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+
+    # P0-1: non-NewtonBracket bracketing solver ignores Dual-capturing jac
+    let c_other = ForwardDiff.Dual{:r37_sym2}(1.0, 1.0)
+        fn = IntervalNonlinearFunction{false}(
+            (t, p) -> t^2 - p; jac = (t, p) -> 2t + 0 * c_other,
+        )
+        prob_iv = IntervalNonlinearProblem(fn, (0.0, 5.0), ForwardDiff.Dual{:r37_sym1}(2.0, 1.0))
+        sol_iv = solve(prob_iv, Bisection())
+        @test sol_iv.u isa ForwardDiff.Dual{:r37_sym1, Float64, 1}
+        @test ForwardDiff.value(sol_iv.u) ≈ sqrt(2.0) atol = 1.0e-10
+        @test ForwardDiff.partials(sol_iv.u, 1) ≈ 1 / (2 * sqrt(2.0)) atol = 1.0e-10
+    end
+
+    # P0-2: _lift_subarray ignores out-of-view parent elements
+    ds1 = ForwardDiff.Dual{:r37_s1}(2.0, 1.0)
+    ds2 = ForwardDiff.Dual{:r37_s2}(5.0, 1.0)
+    c_a = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], [1.2], view(Any[ds2, ds1], 2:2)),
+        Broyden(),
+    )
+    solve!(c_a)
+    SciMLBase.reinit!(c_a; p = view([4.0], 1:1))
+    s_a = solve!(c_a)
+    @test ForwardDiff.value(s_a.u[1]) ≈ cbrt(4.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_a.u[1], 1) == 0.0
+
+    struct _R37T1 end
+    struct _R37T2 end
+    d1 = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R37T1(), Float64))}(2.0, 1.0)
+    d2 = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R37T2(), Float64))}(5.0, 1.0)
+    c_b = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], [1.2], view(Any[d2, d1], 2:2)),
+        Broyden(),
+    )
+    solve!(c_b)
+    SciMLBase.reinit!(c_b; p = view([4.0], 1:1))
+    s_b = solve!(c_b)
+    @test ForwardDiff.value(s_b.u[1]) ≈ cbrt(4.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_b.u[1], 1) == 0.0
+
+    TT1 = typeof(ForwardDiff.Tag(_R37T1(), Float64))
+    v_c = view(
+        Any[
+            ForwardDiff.Dual{TT1}(5.0, (1.0, 2.0)),
+            ForwardDiff.Dual{TT1}(2.0, (1.0,)),
+        ],
+        2:2,
+    )
+    c_c = init(NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], [1.2], v_c), Broyden())
+    solve!(c_c)
+    SciMLBase.reinit!(c_c; p = view([4.0], 1:1))
+    s_c = solve!(c_c)
+    @test ForwardDiff.value(s_c.u[1]) ≈ cbrt(4.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_c.u[1], 1) == 0.0
+
+    # P0-3: _lift_subarray larger StaticArray with repeated indices
+    v_rep = view(SA[d1, d1 + 1.0, d1 + 2.0], [1, 1])
+    c_rep = init(NonlinearProblem{false}((u, p) -> u .^ 3 .- p, [1.2, 1.2], v_rep), Broyden())
+    solve!(c_rep)
+    SciMLBase.reinit!(c_rep; p = [5.0, 6.0])
+    s_rep = solve!(c_rep)
+    @test ForwardDiff.value(s_rep.u[1]) ≈ cbrt(5.0) atol = 1.0e-10
+    @test ForwardDiff.value(s_rep.u[2]) ≈ cbrt(6.0) atol = 1.0e-10
+
+    # P0-4: StepRange{Dual} inside NamedTuple on reinit!
+    D_sr = ForwardDiff.Dual{typeof(ForwardDiff.Tag(:r37_sr, Float64)), Float64, 1}
+    d_sr(x, dx = 1.0) = D_sr(x, ForwardDiff.Partials((dx,)))
+    sr = StepRange{D_sr, D_sr}(d_sr(0.0, 0.0), d_sr(0.5, 1.0), d_sr(2.0, 0.0))
+    c_sr = init(
+        NonlinearProblem{false}((u, p) -> [u[1] - p.r[4]], [2.0], (; r = sr)),
+        NewtonRaphson(),
+    )
+    solve!(c_sr)
+    SciMLBase.reinit!(c_sr; p = (; r = 1.0:0.3:1.9))
+    s_sr = solve!(c_sr)
+    @test ForwardDiff.value(s_sr.u[1]) ≈ 1.9 atol = 1.0e-10
+    @test ForwardDiff.partials(s_sr.u[1], 1) == 0.0
+
+    # P0-5: SubArray over SparseMatrixCSC{Any} with out-of-view unorderable Dual
+    S_sp = SparseArrays.sparse([1, 2], [1, 1], Any[ds1, ds2], 2, 1)
+    v_sp = view(S_sp, 1:1, 1)
+    s_sp = solve(
+        NonlinearProblem{false}((u, p) -> [u[1]^3 + u[1] - p[1]], [0.5], v_sp), Broyden(),
+    )
+    @test ForwardDiff.value(s_sp.u[1]) ≈ 1.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_sp.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    # P1-1: multi-dimensional index arrays in _subarray_shape
+    v_md1 = view([d1, d1 + 1.0], [1 2; 2 1])
+    c_md1 = init(
+        NonlinearProblem{false}((u, p) -> u .^ 3 .- p, [1.2 1.4; 1.4 1.2], v_md1), Broyden(),
+    )
+    solve!(c_md1)
+    SciMLBase.reinit!(c_md1; p = [5.0 6.0; 6.0 5.0])
+    s_md1 = solve!(c_md1)
+    @test ForwardDiff.value.(s_md1.u) ≈ cbrt.([5.0 6.0; 6.0 5.0]) atol = 1.0e-10
+
+    v_md2 = view(Any[ds1, ds2], [1 1; 1 1])
+    s_md2 = solve(
+        NonlinearProblem{false}((u, p) -> u .^ 3 .- p, [1.2 1.2; 1.2 1.2], v_md2), Broyden(),
+    )
+    @test ForwardDiff.value.(s_md2.u) ≈ fill(cbrt(2.0), 2, 2) atol = 1.0e-10
+    @test ForwardDiff.partials.(s_md2.u, 1) ≈ fill(1 / (3 * cbrt(2.0)^2), 2, 2) atol = 1.0e-10
+
+    M_md = [d1 d1 + 1.0; d1 + 2.0 d1 + 3.0]
+    idx_md = [CartesianIndex(1, 1) CartesianIndex(1, 2); CartesianIndex(2, 1) CartesianIndex(2, 2)]
+    c_md3 = init(
+        NonlinearProblem{false}((u, p) -> u .^ 3 .- p, [1.2 1.4; 1.5 1.6], view(M_md, idx_md)),
+        Broyden(),
+    )
+    solve!(c_md3)
+    SciMLBase.reinit!(c_md3; p = [5.0 6.0; 7.0 8.0])
+    s_md3 = solve!(c_md3)
+    @test ForwardDiff.value.(s_md3.u) ≈ cbrt.([5.0 6.0; 7.0 8.0]) atol = 1.0e-10
+
+    # P1-2: SubArray parent-type transitions (SVector <-> Vector) top-level & in NamedTuple
+    v_pt0 = view(SVector{2, Any}(ds2, ds1), 2:2)
+    c_pt0 = init(NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], [1.2], v_pt0), Broyden())
+    solve!(c_pt0)
+    SciMLBase.reinit!(c_pt0; p = view(SVector{2, Any}(1.0, ForwardDiff.Dual{:r37_s1}(4.0, 1.0)), 2:2))
+    s_pt0 = solve!(c_pt0)
+    @test ForwardDiff.value(s_pt0.u[1]) ≈ cbrt(4.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_pt0.u[1], 1) ≈ 1 / (3 * cbrt(4.0)^2) atol = 1.0e-10
+
+    v_pt1 = view(SVector{2, Any}(1.0, ds1), 2:2)
+    c_pt1 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^3 - p.v[1]], [1.2], (; v = v_pt1)), Broyden(),
+    )
+    solve!(c_pt1)
+    SciMLBase.reinit!(
+        c_pt1; p = (; v = view(SVector{2, Any}(ds2, ForwardDiff.Dual{:r37_s1}(4.0, 1.0)), 2:2)),
+    )
+    s_pt1 = solve!(c_pt1)
+    @test ForwardDiff.value(s_pt1.u[1]) ≈ cbrt(4.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_pt1.u[1], 1) ≈ 1 / (3 * cbrt(4.0)^2) atol = 1.0e-10
+
+    # P2-1: _dual_type short-circuits Base.IdDict
+    @test FDExt._dual_type(Base.IdDict{Symbol, Float64}) === Nothing
+end

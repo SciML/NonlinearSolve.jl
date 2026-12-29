@@ -270,7 +270,7 @@ function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
         (eltype(T),)
     elseif T <: AbstractArray
         (eltype(T), fieldtypes(T)...)
-    elseif T <: Union{Dict, Base.ImmutableDict}
+    elseif T <: Union{Dict, Base.ImmutableDict, Base.IdDict}
         (keytype(T), valtype(T))
     elseif T <: AbstractDict
         (keytype(T), valtype(T), fieldtypes(T)...)
@@ -573,7 +573,28 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
         end
     end
     acc = false
-    if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
+    if x isa SubArray && _is_sparse_csc(parent(x))
+        sp = parent(x)
+        ridx = length(x.indices) >= 1 ? x.indices[1] : (:)
+        cidx = length(x.indices) >= 2 ? x.indices[2] : (:)
+        rv = sp.rowval
+        cp = sp.colptr
+        nz = sp.nzval
+        cols = cidx isa Integer ? (cidx:cidx) : (cidx isa Colon ? (1:size(sp, 2)) : cidx)
+        for col in cols
+            (1 <= col <= size(sp, 2)) || continue
+            for ptr in cp[col]:(cp[col + 1] - 1)
+                row = rv[ptr]
+                (ridx isa Colon || row in ridx) || continue
+                acc = _combine_dual(acc, _dual_zero_runtime(nz[ptr], seen, imm_seen, slot, intern))
+                acc isa _UnorderableDual && return acc
+            end
+        end
+    elseif x isa AbstractArray && (
+            _is_dense_indexable(x) ||
+                (x isa SubArray && _is_structured_array(parent(x))) ||
+                fieldcount(typeof(x)) == 0
+        )
         for i in eachindex(x)
             isassigned(x, i) || continue
             acc = _combine_dual(acc, _dual_zero_runtime(x[i], seen, imm_seen, slot, intern))
@@ -987,21 +1008,25 @@ function _subarray_shape(template::SubArray, p_size::Tuple)
         if idx isa Int
             push!(parent_dims, 1)
             new_inds[i] = 1
-        elseif idx isa AbstractVector{<:CartesianIndex}
-            sz = p_size[k]
-            k += 1
+        elseif idx isa AbstractArray{<:CartesianIndex}
+            idx_ndims = ndims(idx)
+            sub_dims = ntuple(d -> p_size[k + d - 1], idx_ndims)
+            k += idx_ndims
+            n_el = prod(sub_dims)
             N = length(eltype(idx))
-            push!(parent_dims, sz)
+            push!(parent_dims, n_el)
             for _ in 2:N
                 push!(parent_dims, 1)
             end
+            raw_ci = [CartesianIndex(j, ntuple(_ -> 1, Val(N - 1))...) for j in 1:n_el]
             new_inds[i] = convert(
-                typeof(idx),
-                [CartesianIndex(j, ntuple(_ -> 1, Val(N - 1))...) for j in 1:sz],
+                typeof(idx), idx_ndims == 1 ? raw_ci : reshape(raw_ci, sub_dims)
             )
         else
-            sz = p_size[k]
-            k += 1
+            idx_ndims = ndims(idx)
+            sub_dims = ntuple(d -> p_size[k + d - 1], idx_ndims)
+            k += idx_ndims
+            sz = prod(sub_dims)
             push!(parent_dims, sz)
             new_inds[i] = if nameof(typeof(idx)) === :Slice
                 (:)
@@ -1015,6 +1040,8 @@ function _subarray_shape(template::SubArray, p_size::Tuple)
                 (:)
             elseif idx isa AbstractVector
                 convert(typeof(idx), collect(1:sz))
+            elseif idx isa AbstractArray
+                convert(typeof(idx), reshape(collect(1:sz), sub_dims))
             else
                 1:sz
             end
@@ -2196,7 +2223,27 @@ function _collect_dual_types!(
             push!(imm_seen, imm_key)
         end
     end
-    if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
+    if x isa SubArray && _is_sparse_csc(parent(x))
+        sp = parent(x)
+        ridx = length(x.indices) >= 1 ? x.indices[1] : (:)
+        cidx = length(x.indices) >= 2 ? x.indices[2] : (:)
+        rv = sp.rowval
+        cp = sp.colptr
+        nz = sp.nzval
+        cols = cidx isa Integer ? (cidx:cidx) : (cidx isa Colon ? (1:size(sp, 2)) : cidx)
+        for col in cols
+            (1 <= col <= size(sp, 2)) || continue
+            for ptr in cp[col]:(cp[col + 1] - 1)
+                row = rv[ptr]
+                (ridx isa Colon || row in ridx) || continue
+                _collect_dual_types!(nz[ptr], out, seen, imm_seen, imm_roots, slot, intern)
+            end
+        end
+    elseif x isa AbstractArray && (
+            _is_dense_indexable(x) ||
+                (x isa SubArray && _is_structured_array(parent(x))) ||
+                fieldcount(typeof(x)) == 0
+        )
         for i in eachindex(x)
             isassigned(x, i) || continue
             _collect_dual_types!(x[i], out, seen, imm_seen, imm_roots, slot, intern)
@@ -3048,6 +3095,139 @@ function _step_range_zero_partials(d::Dual{T, V, N}, r::StepRange) where {T, V, 
     return true
 end
 
+function _scan_sr_zero_partials(
+        d::Dual, x, has_sr::Ref{Bool}, seen::Base.IdSet{Any},
+    )
+    if x isa Dual
+        return !_same_tag(d, x) || iszero(ForwardDiff.partials(x))
+    elseif x isa Complex{<:Dual}
+        return _scan_sr_zero_partials(d, real(x), has_sr, seen) &&
+            _scan_sr_zero_partials(d, imag(x), has_sr, seen)
+    elseif x isa StepRange
+        if _has_tag_in_container(d, x)
+            has_sr[] = true
+            return _step_range_zero_partials(d, x)
+        end
+        return true
+    end
+    _static_dual_type(x) === Nothing && return true
+    if ismutable(x)
+        x in seen && return true
+        push!(seen, x)
+    end
+    if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            _scan_sr_zero_partials(d, x[i], has_sr, seen) || return false
+        end
+        return true
+    elseif x isa AbstractDict
+        for (k, v) in x
+            _scan_sr_zero_partials(d, k, has_sr, seen) || return false
+            _scan_sr_zero_partials(d, v, has_sr, seen) || return false
+        end
+        return true
+    elseif x isa Core.SimpleVector
+        for i in 1:length(x)
+            isassigned(x, i) || continue
+            _scan_sr_zero_partials(d, x[i], has_sr, seen) || return false
+        end
+        return true
+    end
+    for i in 1:fieldcount(typeof(x))
+        isdefined(x, i) || continue
+        _scan_sr_zero_partials(d, getfield(x, i), has_sr, seen) || return false
+    end
+    return true
+end
+
+function _may_contain_step_range_type(@nospecialize(T), seen = Base.IdSet{Any}())
+    T <: StepRange && return true
+    T <: Union{Number, String, Symbol, Type, Module} && return false
+    isconcretetype(T) || return true
+    T in seen && return false
+    push!(seen, T)
+    if T <: AbstractArray
+        return _may_contain_step_range_type(eltype(T), seen) ||
+            any(S -> _may_contain_step_range_type(S, seen), fieldtypes(T))
+    elseif T <: AbstractDict
+        return _may_contain_step_range_type(keytype(T), seen) ||
+            _may_contain_step_range_type(valtype(T), seen)
+    end
+    return any(S -> _may_contain_step_range_type(S, seen), fieldtypes(T))
+end
+
+@generated function _may_contain_step_range(::Type{T}) where {T}
+    return _may_contain_step_range_type(T)
+end
+
+@inline function _has_step_range(x)
+    _may_contain_step_range(typeof(x)) || return false
+    return _has_step_range_runtime(x, Base.IdSet{Any}())
+end
+
+function _has_step_range_runtime(x, seen::Base.IdSet{Any})
+    x isa StepRange && return true
+    (x isa Number || x isa String || x isa Symbol || x isa Type || x isa Module) && return false
+    if ismutable(x)
+        x in seen && return false
+        push!(seen, x)
+    end
+    if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            _has_step_range_runtime(x[i], seen) && return true
+        end
+        return false
+    elseif x isa AbstractDict
+        for (k, v) in x
+            _has_step_range_runtime(k, seen) && return true
+            _has_step_range_runtime(v, seen) && return true
+        end
+        return false
+    end
+    for i in 1:fieldcount(typeof(x))
+        isdefined(x, i) || continue
+        _has_step_range_runtime(getfield(x, i), seen) && return true
+    end
+    return false
+end
+
+@inline function _step_range_only_zero_partials(d::Dual, p)
+    p isa StepRange && return _step_range_zero_partials(d, p)
+    _may_contain_step_range(typeof(p)) || return false
+    has_sr = Ref(false)
+    ok = _scan_sr_zero_partials(d, p, has_sr, Base.IdSet{Any}())
+    return has_sr[] && ok
+end
+
+function _has_subarray_in_container(x, seen = Base.IdSet{Any}())
+    x isa SubArray && return true
+    (x isa Number || x isa String || x isa Symbol || x isa Type || x isa Module) && return false
+    if ismutable(x)
+        x in seen && return false
+        push!(seen, x)
+    end
+    if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            _has_subarray_in_container(x[i], seen) && return true
+        end
+        return false
+    elseif x isa AbstractDict
+        for (k, v) in x
+            _has_subarray_in_container(k, seen) && return true
+            _has_subarray_in_container(v, seen) && return true
+        end
+        return false
+    end
+    for i in 1:fieldcount(typeof(x))
+        isdefined(x, i) || continue
+        _has_subarray_in_container(getfield(x, i), seen) && return true
+    end
+    return false
+end
+
 function _build_dual_solution(
         prob, alg, sol, p, values_p, d, u = sol.u;
         alias_u0::Bool = false, postcondition = nothing, post_cache = nothing,
@@ -3067,7 +3247,7 @@ function _build_dual_solution(
     else
         post_cache
     end
-    has_p_tag = _has_tag_in_container(d, p) && !(p isa StepRange && _step_range_zero_partials(d, p))
+    has_p_tag = _has_tag_in_container(d, p) && !_step_range_only_zero_partials(d, p)
     has_bound_tag = hasfield(typeof(prob), :lb) && (
         _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
     )
@@ -3128,7 +3308,7 @@ function NonlinearSolveBase.nonlinearsolve_forwarddiff_solve(
         _problem_outer_dual(prob)
     end
     has_p_tag = d isa Dual && _has_tag_in_container(d, prob.p) &&
-        !(prob.p isa StepRange && _step_range_zero_partials(d, prob.p))
+        !_step_range_only_zero_partials(d, prob.p)
     has_bound_tag = d isa Dual && hasfield(typeof(prob), :lb) && (
         _has_tag_in_container(d, prob.lb) || _has_tag_in_container(d, prob.ub)
     )
@@ -3319,9 +3499,15 @@ function _finish_mutable_lift_sciml!(::Type{T}, p, out, st::_LiftState) where {T
 end
 
 function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
+    pt0 = parent(template)
     if p isa SubArray && typeof(p.indices) === typeof(template.indices) &&
-            !(parent(template) isa StaticArray && size(parent(p)) != size(parent(template)))
-        return view(_lift_to_dual_p(parent(template), parent(p), st), p.indices...)
+            !(pt0 isa StaticArray && size(parent(p)) != size(pt0)) && (
+            (isconcretetype(eltype(pt0)) && eltype(pt0) <: Number) || (
+                typeof(_dual_zero(pt0)) === typeof(_dual_zero(template)) &&
+                    size(parent(p)) == size(pt0) && p.indices == template.indices
+            )
+        )
+        return view(_lift_to_dual_p(pt0, parent(p), st), p.indices...)
     end
     parent_dims, new_inds = _subarray_shape(template, size(p))
     pt = parent(template)
@@ -3348,7 +3534,12 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         return out
     end
     if pt isa StaticArray && Tuple(parent_dims) != size(pt)
-        use_inds = size(p) == size(template) ? template.indices : new_inds
+        is_injective = all(
+            idx -> idx isa Int || idx isa AbstractRange ||
+                nameof(typeof(idx)) === :Slice || allunique(idx),
+            template.indices,
+        )
+        use_inds = (size(p) == size(template) && is_injective) ? template.indices : new_inds
         buf = if isconcretetype(eltype(p)) && eltype(p) <: Number
             zeros(eltype(p), size(pt)...)
         elseif isconcretetype(eltype(pt)) && eltype(pt) <: Number
@@ -3850,6 +4041,16 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 end
                 return out
             end
+            if template isa Array && !(ismutable(p) && ArrayInterface.can_setindex(p))
+                out = similar(Array{eltype(T)}, axes(p))
+                same_size = size(template) == size(p)
+                for i in eachindex(p)
+                    isassigned(p, i) || continue
+                    has_pos = same_size && isassigned(template, i)
+                    out[i] = _lift_array_elem(template, i, has_pos, p[i], eltype(T), st)
+                end
+                return out
+            end
             if size(template) == size(p)
                 return map(
                     (tv, pv) -> (pv isa typeof(tv) || _lift_compatible(tv, pv)) ?
@@ -3998,7 +4199,7 @@ function InternalAPI.reinit!(
     dual_p = _lift_to_dual_p(cache.p, p)
     values_p = if dual_p === p && has_p_tag
         raw_values_p
-    elseif !has_p_tag && cache.p isa StepRange
+    elseif !has_p_tag && !_has_tag_in_container(cache.dual, cache.values_p)
         _lift_to_dual_p(cache.values_p, raw_values_p)
     else
         d_p = _dual_zero(dual_p)
@@ -4011,9 +4212,8 @@ function InternalAPI.reinit!(
             (GC.@preserve dual_p _map_duals(StripDual{typeof(d_strip)}(), dual_p)) :
             dual_p
     end
-    if cache.values_p isa SubArray && values_p isa SubArray &&
-            typeof(values_p) !== typeof(cache.values_p)
-        values_p = _lift_subarray(cache.values_p, values_p, _LiftState())
+    if typeof(values_p) !== typeof(cache.values_p) && _has_subarray_in_container(cache.values_p)
+        values_p = _lift_to_dual_p(cache.values_p, values_p)
     end
     u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
     _dual_zero(u0_state) isa _UnorderableDual && throw(
@@ -4576,7 +4776,9 @@ function InternalAPI.forwarddiff_solve(
     d_p = _dual_zero(prob.p)
     d_t = _combine_dual(_dual_zero(t1), _dual_zero(t2))
     d_f = _dual_zero(_unwrap_f(prob).f.f)
-    if SciMLBase.has_jac(prob.f)
+    is_newton_bracket = alg_in_early !== nothing &&
+        hasfield(typeof(alg_in_early), :autodiff) && hasfield(typeof(alg_in_early), :alg)
+    if is_newton_bracket && SciMLBase.has_jac(prob.f)
         d_f = _combine_dual(d_f, _dual_zero(prob.f.jac))
     end
     input_d = _combine_dual(d_p, d_t)
@@ -4747,6 +4949,7 @@ function InternalAPI.forwarddiff_init(
         !has_incompatible_jac_prototype && !has_incompatible_resid_prototype &&
         ad_prob.p isa Union{NamedTuple, Tuple} &&
         _static_dual_type(ad_prob.p) === typeof(d) &&
+        !_has_step_range(ad_prob.p) &&
         (eltype(ad_prob.u0) === target_dual || eltype(SciMLBase.promote_u0(ad_prob.u0, ad_prob.p, nothing)) === target_dual) &&
         _native_parameter_tag(d) &&
         typeof(ForwardDiff.value(d)) === eltype(newprob.u0) &&
