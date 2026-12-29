@@ -120,6 +120,82 @@ end
     @test NonlinearSolveBase.get_fu(cache) == [-1.0]
 end
 
+struct RestartJacobianProbe <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
+
+mutable struct RestartJacobianCache{P, U} <: NonlinearSolveBase.AbstractNonlinearSolveCache
+    prob::P
+    alg::RestartJacobianProbe
+    u::U
+    p::Float64
+    jacobian::Float64
+    fu::Vector{Float64}
+    trace::Nothing
+    retcode::ReturnCode.T
+end
+
+function SciMLBase.__init(prob::SciMLBase.AbstractNonlinearProblem, alg::RestartJacobianProbe; kwargs...)
+    u = copy(prob.u0)
+    return RestartJacobianCache(prob, alg, u, prob.p, prob.p, prob.f(u, prob.p), nothing, ReturnCode.Default)
+end
+
+function NonlinearSolveBase.InternalAPI.reinit!(cache::RestartJacobianCache; u, u0, p)
+    if u0 != NonlinearSolveBase.get_u(cache)
+        cache.jacobian = p
+    end
+    cache.u = u0
+    cache.p = p
+    cache.fu = cache.prob.f(u0, p)
+    cache.retcode = ReturnCode.Default
+    return nothing
+end
+
+function NonlinearSolve.solve!(cache::RestartJacobianCache)
+    x = only(cache.u) - only(cache.fu) / cache.jacobian
+    cache.u = typeof(cache.u)([x])
+    cache.fu = cache.prob.f(cache.u, cache.p)
+    retcode = cache.retcode = iszero(only(cache.fu)) ? ReturnCode.Success : ReturnCode.Failure
+    return SciMLBase.build_solution(cache.prob, cache.alg, cache.u, cache.fu; retcode)
+end
+
+@testset "Restart detects a changed child iterate" for (wrapped, alias_u0) in ((false, true), (true, true), (true, false))
+    f(u, p) = [only(u) * p - 1]
+    prob = NonlinearProblem(f, [1.0], 1.0)
+    child = RestartJacobianProbe()
+    alg = wrapped ? NonlinearSolvePolyAlgorithm((child,)) : child
+    alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0)
+    cache = init(prob, alg; alias)
+    reinit!(cache, [0.25]; p = 2.0)
+    reinit!(cache, [0.0]; p = 4.0)
+    sol = solve!(cache)
+    @test sol.u == [0.25]
+    @test sol.resid == f(sol.u, 4.0) == [0.0]
+    @test sol.retcode == ReturnCode.Success
+end
+
+struct ReadOnlyRestartSeed <: AbstractVector{Float64}
+    value::Float64
+end
+
+ReadOnlyRestartSeed(u::AbstractVector) = ReadOnlyRestartSeed(only(u))
+Base.size(::ReadOnlyRestartSeed) = (1,)
+Base.getindex(u::ReadOnlyRestartSeed, i::Int) = (checkbounds(u, i); u.value)
+Base.copy(u::ReadOnlyRestartSeed) = u
+Base.setindex!(::ReadOnlyRestartSeed, args...) = throw(ArgumentError("read-only restart seed"))
+
+@testset "Read-only restart seeds are not mutated" begin
+    f(u, p) = [only(u) * p - 1]
+    u0 = ReadOnlyRestartSeed(1.0)
+    prob = NonlinearProblem(f, u0, 1.0)
+    cache = init(prob, NonlinearSolvePolyAlgorithm((RestartJacobianProbe(),)))
+    reinit!(cache, ReadOnlyRestartSeed(0.0); p = 2.0)
+    sol = solve!(cache)
+    @test sol.u isa ReadOnlyRestartSeed
+    @test sol.u == [0.5]
+    @test sol.resid == f(sol.u, 2.0) == [0.0]
+    @test sol.retcode == ReturnCode.Success
+    @test only(u0) == 1.0
+end
+
 @testset "Failed steps do not select an excluded lazy cache" for materialize in (false, true)
     alg = NonlinearSolvePolyAlgorithm((Broyden(), NewtonRaphson()); start_index = 2)
     prob = NonlinearProblem((u, p) -> u .^ 3 .- p, [0.0], 8.0)

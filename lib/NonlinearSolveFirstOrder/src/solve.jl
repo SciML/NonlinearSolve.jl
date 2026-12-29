@@ -135,6 +135,9 @@ function NonlinearSolveBase.set_du!(cache::GeneralizedFirstOrderAlgorithmCache, 
     return NonlinearSolveBase.set_du!(cache.descent_cache, δu)
 end
 
+NonlinearSolveBase.copies_polyalg_restart_seed(cache::GeneralizedFirstOrderAlgorithmCache) =
+    SciMLBase.isinplace(cache)
+
 function InternalAPI.reinit_self!(
         cache::GeneralizedFirstOrderAlgorithmCache, args...; p = cache.p, u0 = cache.u,
         alias_u0::Bool = hasproperty(cache, :alias_u0) ? cache.alias_u0 : false,

@@ -35,6 +35,22 @@ using LinearSolve, SciMLOperators, LinearAlgebra, ForwardDiff
     end
 end
 
+@testset "Rejected reflective restart preserves the aliased solution" begin
+    f(u, p) = u .- p
+    p = 0.2
+    prob = NonlinearProblem(f, [0.5], p; lb = [0.0], ub = [1.0])
+    alg = NonlinearSolvePolyAlgorithm((TrustRegionReflective(),))
+    alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = true)
+    cache = init(prob, alg; alias)
+    @test solve!(cache).u ≈ [p]
+    @test_throws ArgumentError reinit!(cache, [2.0])
+    sol = solve!(cache)
+    @test sol.u === prob.u0
+    @test sol.u ≈ [p]
+    @test sol.resid == f(sol.u, p)
+    @test sol.retcode == ReturnCode.Success
+end
+
 @testset "Bounded defaults preserve physical coordinates" begin
     for constructor in (NonlinearProblem, NonlinearLeastSquaresProblem),
             u0 in (0.0, [0.0, 1.0], @SVector([0.0, 1.0]), zeros(2, 2), Float32[0, 1])

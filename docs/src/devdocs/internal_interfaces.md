@@ -84,6 +84,7 @@ NonlinearSolveBase.supports_postcondition
 
 ```@docs
 NonlinearSolveBase.shares_polyalg_stats
+NonlinearSolveBase.copies_polyalg_restart_seed
 ```
 
 ## Descent Directions

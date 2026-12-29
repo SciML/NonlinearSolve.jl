@@ -1,5 +1,9 @@
 # Release Notes
 
+## Unreleased
+
+  - NonlinearSolveBase now provides `shares_polyalg_stats(alg)` for solver developers whose polyalgorithm stages always return the shared `NLStats` supplied at initialization.
+
 ## Oct '24
 
 ### Breaking Changes in `NonlinearSolve.jl` v4

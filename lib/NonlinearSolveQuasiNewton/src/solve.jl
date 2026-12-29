@@ -135,6 +135,9 @@ function NonlinearSolveBase.get_reltol(cache::QuasiNewtonCache)
     return NonlinearSolveBase.get_reltol(cache.termination_cache)
 end
 
+NonlinearSolveBase.copies_polyalg_restart_seed(cache::QuasiNewtonCache) =
+    SciMLBase.isinplace(cache)
+
 function InternalAPI.reinit_self!(
         cache::QuasiNewtonCache, args...; p = cache.p, u0 = cache.u,
         alias_u0::Bool = hasproperty(cache, :alias_u0) ? cache.alias_u0 : false,

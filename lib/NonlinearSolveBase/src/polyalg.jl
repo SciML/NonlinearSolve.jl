@@ -102,6 +102,7 @@ end
     init_kwargs <: NamedTuple
     reinit_args::Tuple
     reinit_kwargs::NamedTuple
+    reinit_seeds
 
     best::Int
     current::Int
@@ -164,7 +165,7 @@ end
     if !isempty(args) || !isempty(kwargs)
         stats = cache.stats
         counts = (stats.nf, stats.njacs, stats.nfactors, stats.nsolve, stats.nsteps)
-        reinit_polyalg_child!(cache, child, u0, p, args...; kwargs...)
+        reinit_polyalg_child!(cache, child, i, u0, p, args...; kwargs...)
         stats.nf, stats.njacs, stats.nfactors, stats.nsolve, stats.nsteps = counts
     end
     return caches[i] = child
@@ -186,9 +187,9 @@ end
 function update_initial_values!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
     seed = snapshot_polyalg_u0!(cache, u0)
     cache.deferred_p = p
-    for subcache in getfield(cache, :caches)
+    for (i, subcache) in enumerate(getfield(cache, :caches))
         subcache === nothing || update_initial_values!(
-            subcache, polyalg_child_seed(cache, get_u(subcache), seed), p
+            subcache, polyalg_child_seed!(cache, i, get_u(subcache), seed), p
         )
     end
     cache.prob = SciMLBase.remake(cache.prob; u0, p)
@@ -197,7 +198,7 @@ function update_initial_values!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
 end
 
 @inline function reuse_polyalg_seed(buf, u0)
-    if typeof(buf) === typeof(u0) && ArrayInterface.ismutable(u0) && axes(buf) == axes(u0)
+    if buf isa Array && typeof(buf) === typeof(u0) && axes(buf) == axes(u0)
         buf === u0 || copyto!(buf, u0)
         return buf
     end
@@ -208,11 +209,33 @@ end
     return cache.deferred_u0 = reuse_polyalg_seed(cache.deferred_u0, u0)
 end
 
-@inline polyalg_child_seed(cache, u, u0) = cache.alias_u0 ? reuse_polyalg_seed(u, u0) : u0
+"""
+    copies_polyalg_restart_seed(cache) -> Bool
 
-@inline function reinit_polyalg_child!(cache, child, u0, p, args...; kwargs...)
+Whether the child copies the restart seed into its own state without modifying or
+retaining the seed. The default is `false`; children that return `true` may be passed
+the polyalgorithm's reusable restart snapshot.
+"""
+copies_polyalg_restart_seed(::AbstractNonlinearSolveCache) = false
+
+@inline function polyalg_child_seed!(cache, i, u, u0)
+    buffers = cache.reinit_seeds
+    (buffers === nothing || !(u isa Array)) && return Utils.maybe_unaliased(u0, false)
+    buf, spare = buffers[i]
+    # An out-of-place child may keep the seed as its iterate until the next reset.
+    swap = buf !== nothing && pointer(buf) == pointer(u)
+    if swap
+        buf, spare = spare, buf
+    end
+    seed = reuse_polyalg_seed(buf, u0)
+    (swap || seed !== buf) && (buffers[i] = (seed, spare))
+    return seed
+end
+
+@inline function reinit_polyalg_child!(cache, child, i, u0, p, args...; kwargs...)
     u = get_u(child)
-    return InternalAPI.reinit!(child, args...; u, u0 = polyalg_child_seed(cache, u, u0), p, kwargs...)
+    seed = copies_polyalg_restart_seed(child) ? u0 : polyalg_child_seed!(cache, i, u, u0)
+    return InternalAPI.reinit!(child, args...; u, u0 = seed, p, kwargs...)
 end
 
 function NonlinearSolveBase.get_abstol(cache::NonlinearSolvePolyAlgorithmCache)
@@ -280,7 +303,6 @@ function InternalAPI.reinit!(
     )
     seed = snapshot_polyalg_u0!(cache, u0)
     cache.deferred_p = p
-    cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, seed)
     cache.retain_best = retain_best
     cache.retain_count = retain_best ? cache.retain_count + 1 : 0
     retained = retain_best && 1 ≤ cache.best ≤ Utils.unwrap_val(cache.static_length)
@@ -305,18 +327,19 @@ function InternalAPI.reinit!(
         if starting_child === nothing
             current_polyalg_subcache(cache)
         else
-            reinit_polyalg_child!(cache, starting_child, seed, p)
+            reinit_polyalg_child!(cache, starting_child, cache.current, seed, p)
         end
     else
         subcache = cache.start_cache
-        reinit_polyalg_child!(cache, subcache, seed, p, args...; kwargs...)
+        reinit_polyalg_child!(cache, subcache, cache.alg.start_index, seed, p, args...; kwargs...)
         for (i, subcache) in enumerate(caches)
             i == cache.alg.start_index && continue
             subcache === nothing && continue
-            reinit_polyalg_child!(cache, subcache, seed, p, args...; kwargs...)
+            reinit_polyalg_child!(cache, subcache, i, seed, p, args...; kwargs...)
         end
         starting_child === nothing && current_polyalg_subcache(cache)
     end
+    cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, seed)
     InternalAPI.reinit!(cache.stats)
     cache.nsteps = 0
     cache.force_stop = false
@@ -332,7 +355,7 @@ function prepare_polyalg_subcache!(cache::NonlinearSolvePolyAlgorithmCache, i::I
     child = caches[i]
     child === nothing && return init_polyalg_subcache!(cache, caches, i)
     if cache.defer_reinit && i != cache.start_current
-        reinit_polyalg_child!(cache, child, cache.deferred_u0, cache.deferred_p)
+        reinit_polyalg_child!(cache, child, i, cache.deferred_u0, cache.deferred_p)
     end
     return child
 end
@@ -396,8 +419,13 @@ function SciMLBase.__init(
     start_cache = SciMLBase.__init(prob, alg.algs[start], args...; init_kwargs...)
     caches = Vector{Union{Nothing, AbstractNonlinearSolveCache}}(nothing, length(alg.algs))
     caches[start] = start_cache
+    reinit_seeds = if seed isa Array
+        fill!(Vector{NTuple{2, Union{Nothing, typeof(seed)}}}(undef, length(caches)), (nothing, nothing))
+    else
+        nothing
+    end
     cache = NonlinearSolvePolyAlgorithmCache(
-        alg.static_length, prob, caches, start_cache, alg, args, init_kwargs, (), (;),
+        alg.static_length, prob, caches, start_cache, alg, args, init_kwargs, (), (;), reinit_seeds,
         -1, start, 0, false, false, start, false, 0, false, seed, prob.p,
         stats, 0.0, maxtime,
         ReturnCode.Default, false, maxiters, internalnorm,
