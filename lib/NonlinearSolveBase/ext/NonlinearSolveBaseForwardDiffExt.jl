@@ -602,57 +602,200 @@ const _LAStructuredParent = Union{
     return idx isa Colon || k in idx
 end
 
-@inline function _visit_la_stored_ij(visit::F, p::_LAStructuredParent, i::Int, j::Int) where {F}
-    if p isa LinearAlgebra.Diagonal
-        if i == j
-            d = p.diag
-            (1 <= i <= length(d) && isassigned(d, i)) && return visit(d[i])
+@inline function _transform_sym_herm(p, ri::Int, ci::Int, v)
+    if p isa LinearAlgebra.Hermitian
+        if ri == ci
+            return real(v)
+        elseif (p.uplo == 'U' ? ri > ci : ri < ci)
+            return adjoint(v)
         end
-    elseif p isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
-        ri, ci = p.uplo == 'U' ? (min(i, j), max(i, j)) : (max(i, j), min(i, j))
-        pm = parent(p)
-        (checkbounds(Bool, pm, ri, ci) && isassigned(pm, ri, ci)) && return visit(pm[ri, ci])
-    elseif p isa _TriSymHessWrapper
-        if _is_active_entry(p, i, j)
-            pm = parent(p)
-            (checkbounds(Bool, pm, i, j) && isassigned(pm, i, j)) && return visit(pm[i, j])
-        end
-    elseif p isa LinearAlgebra.Bidiagonal
-        if i == j
-            dv = p.dv
-            (1 <= i <= length(dv) && isassigned(dv, i)) && return visit(dv[i])
-        elseif (p.uplo == 'U' ? j == i + 1 : i == j + 1)
-            ev = p.ev
-            k = min(i, j)
-            (1 <= k <= length(ev) && isassigned(ev, k)) && return visit(ev[k])
-        end
-    elseif p isa LinearAlgebra.Tridiagonal
-        if i == j
-            d = p.d
-            (1 <= i <= length(d) && isassigned(d, i)) && return visit(d[i])
-        elseif i == j + 1
-            dl = p.dl
-            (1 <= j <= length(dl) && isassigned(dl, j)) && return visit(dl[j])
-        elseif j == i + 1
-            du = p.du
-            (1 <= i <= length(du) && isassigned(du, i)) && return visit(du[i])
-        end
-    elseif p isa LinearAlgebra.SymTridiagonal
-        if i == j
-            dv = p.dv
-            (1 <= i <= length(dv) && isassigned(dv, i)) && return visit(dv[i])
-        elseif abs(i - j) == 1
-            ev = p.ev
-            k = min(i, j)
-            (1 <= k <= length(ev) && isassigned(ev, k)) && return visit(ev[k])
+    elseif p isa LinearAlgebra.Symmetric &&
+            (p.uplo == 'U' ? ri > ci : ri < ci) && !(v isa Number)
+        return transpose(v)
+    end
+    return v
+end
+
+const _AnyWrappedArray = Union{
+    _LAStructuredParent,
+    LinearAlgebra.Transpose,
+    LinearAlgebra.Adjoint,
+    Base.ReshapedArray,
+    PermutedDimsArray,
+}
+
+@inline function _has_union_sparse_or_la_parent(p)
+    isconcretetype(eltype(p)) && return false
+    cur = p
+    while true
+        (_is_sparse_csc(cur) || _is_sparse_vec(cur) || cur isa _LAStructuredParent) && return true
+        if cur isa _AnyWrappedArray
+            cur = parent(cur)
+        else
+            return false
         end
     end
-    return false
+    return
+end
+
+# Status codes: Int8(-1) = unassigned, Int8(0) = structural zero,
+# Int8(1) = structural unit, Int8(2) = stored value (with wrapper transforms applied).
+function _safe_stored_1d(p, k::Int)
+    if _is_sparse_vec(p)
+        found, v = _sparse_vec_lookup(p, k)
+        return found ? (Int8(2), v) : (Int8(0), nothing)
+    elseif _is_sparse_csc(p) || p isa _AnyWrappedArray
+        if p isa Base.ReshapedArray
+            pp = parent(p)
+            return ndims(pp) == 1 ? _safe_stored_1d(pp, k) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[k]))
+        end
+        if ndims(p) == 2
+            ci = CartesianIndices(p)[k]
+            return _safe_stored_entry(p, ci[1], ci[2])
+        end
+        return _safe_stored_coords(p, Tuple(CartesianIndices(p)[k]))
+    end
+    return (checkbounds(Bool, p, k) && isassigned(p, k)) ? (Int8(2), p[k]) : (Int8(-1), nothing)
+end
+
+function _safe_stored_coords(p, coords::Vector{Int})
+    return _safe_stored_coords(p, Tuple(coords))
+end
+
+function _safe_stored_coords(p, coords::Tuple)
+    isempty(coords) && return (Int8(0), nothing)
+    if length(coords) == 1
+        return _safe_stored_1d(p, coords[1])
+    elseif p isa Base.ReshapedArray
+        pp = parent(p)
+        lin = LinearIndices(size(p))[coords...]
+        return ndims(pp) == 1 ? _safe_stored_1d(pp, lin) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[lin]))
+    elseif p isa PermutedDimsArray
+        perm = _permuted_dims_perm(p)
+        N = length(perm)
+        length(coords) == N || return _safe_stored_1d(p, LinearIndices(size(p))[coords...])
+        pcoords = ntuple(j -> coords[findfirst(==(j), perm)::Int], N)
+        return _safe_stored_coords(parent(p), pcoords)
+    elseif length(coords) == 2
+        return _safe_stored_entry(p, coords[1], coords[2])
+    else
+        all(c -> coords[c] == 1, 3:length(coords)) && return _safe_stored_entry(p, coords[1], coords[2])
+        return (Int8(0), nothing)
+    end
+end
+
+function _safe_stored_entry(p, ri::Int, ci::Int)
+    if _is_sparse_csc(p)
+        (1 <= ri <= size(p, 1) && 1 <= ci <= size(p, 2)) || return (Int8(-1), nothing)
+        found, v = _sparse_csc_lookup(p, ri, ci)
+        return found ? (Int8(2), v) : (Int8(0), nothing)
+    elseif _is_sparse_vec(p)
+        ci == 1 || return (Int8(-1), nothing)
+        return _safe_stored_1d(p, ri)
+    elseif p isa LinearAlgebra.Diagonal
+        return ri == ci ? _safe_stored_1d(p.diag, ri) : (Int8(0), nothing)
+    elseif p isa LinearAlgebra.UnitUpperTriangular
+        return ri == ci ? (Int8(1), nothing) :
+            (ri < ci ? _safe_stored_entry(parent(p), ri, ci) : (Int8(0), nothing))
+    elseif p isa LinearAlgebra.UnitLowerTriangular
+        return ri == ci ? (Int8(1), nothing) :
+            (ri > ci ? _safe_stored_entry(parent(p), ri, ci) : (Int8(0), nothing))
+    elseif p isa LinearAlgebra.UpperTriangular
+        return ri <= ci ? _safe_stored_entry(parent(p), ri, ci) : (Int8(0), nothing)
+    elseif p isa LinearAlgebra.LowerTriangular
+        return ri >= ci ? _safe_stored_entry(parent(p), ri, ci) : (Int8(0), nothing)
+    elseif p isa LinearAlgebra.UpperHessenberg
+        return ri <= ci + 1 ? _safe_stored_entry(parent(p), ri, ci) : (Int8(0), nothing)
+    elseif p isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
+        sr, sc = p.uplo == 'U' ? (min(ri, ci), max(ri, ci)) : (max(ri, ci), min(ri, ci))
+        st_e, v = _safe_stored_entry(parent(p), sr, sc)
+        st_e == Int8(2) && (v = _transform_sym_herm(p, ri, ci, v))
+        return st_e, v
+    elseif p isa LinearAlgebra.Transpose
+        pp = parent(p)
+        if pp isa AbstractVector
+            ri == 1 || return (Int8(-1), nothing)
+            st_e, v = _safe_stored_1d(pp, ci)
+        else
+            st_e, v = _safe_stored_entry(pp, ci, ri)
+        end
+        st_e == Int8(2) && !(v isa Number) && (v = transpose(v))
+        return st_e, v
+    elseif p isa LinearAlgebra.Adjoint
+        pp = parent(p)
+        if pp isa AbstractVector
+            ri == 1 || return (Int8(-1), nothing)
+            st_e, v = _safe_stored_1d(pp, ci)
+        else
+            st_e, v = _safe_stored_entry(pp, ci, ri)
+        end
+        st_e == Int8(2) && (v = adjoint(v))
+        return st_e, v
+    elseif p isa LinearAlgebra.Bidiagonal
+        if ri == ci
+            return _safe_stored_1d(p.dv, ri)
+        elseif (p.uplo == 'U' ? ci == ri + 1 : ri == ci + 1)
+            return _safe_stored_1d(p.ev, min(ri, ci))
+        end
+        return (Int8(0), nothing)
+    elseif p isa LinearAlgebra.Tridiagonal
+        if ri == ci
+            return _safe_stored_1d(p.d, ri)
+        elseif ri == ci + 1
+            return _safe_stored_1d(p.dl, ci)
+        elseif ci == ri + 1
+            return _safe_stored_1d(p.du, ri)
+        end
+        return (Int8(0), nothing)
+    elseif p isa LinearAlgebra.SymTridiagonal
+        if ri == ci
+            return _safe_stored_1d(p.dv, ri)
+        elseif abs(ri - ci) == 1
+            return _safe_stored_1d(p.ev, min(ri, ci))
+        end
+        return (Int8(0), nothing)
+    elseif p isa Base.ReshapedArray
+        pp = parent(p)
+        lin = LinearIndices(size(p))[ri, ci]
+        return ndims(pp) == 1 ? _safe_stored_1d(pp, lin) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[lin]))
+    elseif p isa PermutedDimsArray
+        perm = _permuted_dims_perm(p)
+        pcoords = ntuple(j -> (ri, ci)[findfirst(==(j), perm)::Int], length(perm))
+        return _safe_stored_coords(parent(p), pcoords)
+    end
+    return (checkbounds(Bool, p, ri, ci) && isassigned(p, ri, ci)) ? (Int8(2), p[ri, ci]) : (Int8(-1), nothing)
+end
+
+@inline function _visit_la_stored_ij(visit::F, p, i::Int, j::Int) where {F}
+    st_e, v = _safe_stored_entry(p, i, j)
+    return st_e == Int8(2) ? visit(v) : false
+end
+
+@inline function _subarray_parent_coords(inds::Tuple, I::Tuple)
+    coords = Int[]
+    k = 1
+    for idx in inds
+        if idx isa Integer
+            push!(coords, Int(idx))
+        else
+            idx_ndims = ndims(idx)
+            val = idx_ndims == 0 ? idx[] : idx[ntuple(d -> I[k + d - 1], idx_ndims)...]
+            k += idx_ndims
+            if val isa CartesianIndex
+                for c in Tuple(val)
+                    push!(coords, Int(c))
+                end
+            else
+                push!(coords, Int(val))
+            end
+        end
+    end
+    return coords
 end
 
 function _visit_la_subarray(visit::F, x::SubArray) where {F}
     p = parent(x)
-    m, n = size(p)
+    m, n = ndims(p) >= 2 ? (size(p, 1), size(p, 2)) : (length(p), 1)
     inds = x.indices
     if length(inds) == 2 &&
             !(inds[1] isa AbstractArray{<:CartesianIndex}) &&
@@ -717,10 +860,10 @@ function _visit_la_subarray(visit::F, x::SubArray) where {F}
         end
         return false
     end
-    cinds = CartesianIndices(p)
-    for I in Base.Iterators.product(inds...)
-        ci = cinds[I...]
-        _visit_la_stored_ij(visit, p, ci[1], ci[2]) && return true
+    for I in CartesianIndices(axes(x))
+        coords = _subarray_parent_coords(inds, Tuple(I))
+        st_e, v = _safe_stored_coords(p, coords)
+        st_e == Int8(2) && (visit(v) && return true)
     end
     return false
 end
@@ -744,7 +887,7 @@ function _visit_tri_sym_hess(visit::F, x::_TriSymHessWrapper) where {F}
             end
         end
         return false
-    elseif p isa _LAStructuredParent
+    elseif p isa _AnyWrappedArray
         m, n = size(p)
         for j in 1:n, i in 1:m
             _is_active_entry(x, i, j) || continue
@@ -815,7 +958,7 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
             return acc isa _UnorderableDual
         end
         acc isa _UnorderableDual && return acc
-    elseif x isa SubArray && parent(x) isa _LAStructuredParent
+    elseif x isa SubArray && (parent(x) isa _LAStructuredParent || _has_union_sparse_or_la_parent(parent(x)))
         _visit_la_subarray(x) do v
             acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
             return acc isa _UnorderableDual
@@ -1238,23 +1381,13 @@ function _map_tri_sym_hess_wrapper(g::G, x::_TriSymHessWrapper, state) where {G}
             end
             tmp = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
             changed = false
-            nested_la_p = p isa _LAStructuredParent && !isconcretetype(eltype(p))
+            nested_la_p = !isconcretetype(eltype(p)) && _has_union_sparse_or_la_parent(p)
             try
                 for j in 1:n, i in 1:m
                     if nested_la_p
-                        has_v = Ref(false)
-                        val_v = Ref{Any}(nothing)
-                        _visit_la_stored_ij(p, i, j) do ev
-                            has_v[] = true
-                            val_v[] = ev
-                            return true
-                        end
-                        v = has_v[] ? val_v[] : (
-                                p isa Union{
-                                    LinearAlgebra.UnitUpperTriangular,
-                                    LinearAlgebra.UnitLowerTriangular,
-                                } && i == j ? one(T0) : zero(T0)
-                            )
+                        st_e, val_e = _safe_stored_entry(p, i, j)
+                        st_e == Int8(-1) && continue
+                        v = st_e == Int8(2) ? val_e : (st_e == Int8(1) ? one(T0) : zero(T0))
                     else
                         isassigned(p, i, j) || continue
                         v = p[i, j]
@@ -1443,37 +1576,6 @@ function _subarray_shape(template::SubArray, p_size::Tuple)
     return parent_dims, new_inds
 end
 
-@inline function _subarray_parent_ij(inds::Tuple, I::Tuple, cinds_p::CartesianIndices)
-    coords = Int[]
-    k = 1
-    for idx in inds
-        if idx isa Integer
-            push!(coords, Int(idx))
-        else
-            idx_ndims = ndims(idx)
-            val = idx_ndims == 0 ? idx[] : idx[ntuple(d -> I[k + d - 1], idx_ndims)...]
-            k += idx_ndims
-            if val isa CartesianIndex
-                for c in Tuple(val)
-                    push!(coords, Int(c))
-                end
-            else
-                push!(coords, Int(val))
-            end
-        end
-    end
-    if length(coords) == 1
-        ci = cinds_p[coords[1]]
-        return ci[1], ci[2]
-    elseif length(coords) >= 2
-        for c in 3:length(coords)
-            coords[c] == 1 || return nothing
-        end
-        return coords[1], coords[2]
-    end
-    return nothing
-end
-
 @inline function _sparse_csc_lookup(sp, ri::Int, ci::Int)
     cp = getfield(sp, :colptr)
     rv = getfield(sp, :rowval)
@@ -1534,78 +1636,18 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
             tmp = similar(Array{_is_open_scalar_type(eltype(x)) ? eltype(x) : Any}, size(x))
             changed = false
             T0 = _scalar_proto_type(D)
-            la_union_p = p isa _LAStructuredParent && !isconcretetype(eltype(p))
-            sp_union_p = !isconcretetype(eltype(p)) && (_is_sparse_csc(p) || _is_sparse_vec(p))
+            safe_union_p = _has_union_sparse_or_la_parent(p)
             try
-                if la_union_p
+                if safe_union_p
                     inds_x = x.indices
-                    cinds_p = CartesianIndices(p)
                     for (ti, I) in zip(eachindex(tmp), CartesianIndices(axes(x)))
-                        ri_ci = _subarray_parent_ij(inds_x, Tuple(I), cinds_p)
-                        if ri_ci === nothing
-                            isassigned(x, I) || continue
-                            v = x[I]
-                        else
-                            ri, ci = ri_ci
-                            has_v = Ref(false)
-                            val_v = Ref{Any}(nothing)
-                            _visit_la_stored_ij(p, ri, ci) do ev
-                                has_v[] = true
-                                val_v[] = ev
-                                return true
-                            end
-                            if has_v[]
-                                v = val_v[]
-                                if p isa LinearAlgebra.Hermitian
-                                    if ri == ci
-                                        v = real(v)
-                                    elseif (p.uplo == 'U' ? ri > ci : ri < ci)
-                                        v = adjoint(v)
-                                    end
-                                elseif p isa LinearAlgebra.Symmetric &&
-                                        (p.uplo == 'U' ? ri > ci : ri < ci) && !(v isa Number)
-                                    v = transpose(v)
-                                end
-                            elseif p isa Union{
-                                    LinearAlgebra.UnitUpperTriangular,
-                                    LinearAlgebra.UnitLowerTriangular,
-                                } && ri == ci
-                                v = one(T0)
-                            else
-                                v = zero(T0)
-                            end
-                        end
+                        coords = _subarray_parent_coords(inds_x, Tuple(I))
+                        st_e, val_e = _safe_stored_coords(p, coords)
+                        st_e == Int8(-1) && continue
+                        v = st_e == Int8(2) ? val_e : (st_e == Int8(1) ? one(T0) : zero(T0))
                         nv = _map_duals(g, v, st)
                         tmp[ti] = nv
                         changed |= nv !== v
-                    end
-                elseif sp_union_p
-                    inds_x = x.indices
-                    cinds_p = CartesianIndices(p)
-                    if _is_sparse_csc(p)
-                        for (ti, I) in zip(eachindex(tmp), CartesianIndices(axes(x)))
-                            ri_ci = _subarray_parent_ij(inds_x, Tuple(I), cinds_p)
-                            if ri_ci === nothing
-                                isassigned(x, I) || continue
-                                v = x[I]
-                            else
-                                found, sv = _sparse_csc_lookup(p, ri_ci[1], ri_ci[2])
-                                v = found ? sv : zero(T0)
-                            end
-                            nv = _map_duals(g, v, st)
-                            tmp[ti] = nv
-                            changed |= nv !== v
-                        end
-                    else
-                        for (ti, I) in zip(eachindex(tmp), CartesianIndices(axes(x)))
-                            idx_p = inds_x[1]
-                            ri = idx_p isa Integer ? Int(idx_p) : Int(idx_p[I])
-                            found, sv = _sparse_vec_lookup(p, ri)
-                            v = found ? sv : zero(T0)
-                            nv = _map_duals(g, v, st)
-                            tmp[ti] = nv
-                            changed |= nv !== v
-                        end
                     end
                 else
                     for (ti, i) in zip(eachindex(tmp), eachindex(x))
@@ -1625,7 +1667,7 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                     out_c = cached_after[1]
                     out_c === x && return x
                     for (oi, ti, i) in zip(eachindex(out_c), eachindex(tmp), eachindex(x))
-                        (la_union_p || sp_union_p || isassigned(x, i)) || continue
+                        (safe_union_p || isassigned(x, i)) || continue
                         isassigned(tmp, ti) || continue
                         out_c[oi] = tmp[ti]
                     end
@@ -1639,6 +1681,16 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 return x
             end
             out_arr = _is_open_scalar_type(eltype(x)) ? tmp : _narrow_conflict_array(tmp, T0)
+            if any(ax -> first(ax) != 1, axes(x))
+                out_s = similar(x, eltype(out_arr))
+                for (oi, ti) in zip(eachindex(out_s), eachindex(out_arr))
+                    isassigned(out_arr, ti) || continue
+                    out_s[oi] = out_arr[ti]
+                end
+                st.changes += 1
+                imm_key !== nothing && (st.imm_memo[imm_key] = (out_s, true))
+                return out_s
+            end
             parent_dims, new_inds = _subarray_shape(x, size(out_arr))
             out_parent = Tuple(parent_dims) == size(out_arr) ? out_arr :
                 reshape(out_arr, parent_dims...)
@@ -2786,7 +2838,7 @@ function _collect_dual_types!(
             _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
             return false
         end
-    elseif x isa SubArray && parent(x) isa _LAStructuredParent
+    elseif x isa SubArray && (parent(x) isa _LAStructuredParent || _has_union_sparse_or_la_parent(parent(x)))
         _visit_la_subarray(x) do v
             _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
             return false
@@ -4448,39 +4500,71 @@ function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T
     end
 end
 
-function _lift_sym_herm_parent(
-        template::Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian},
-        p::Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian},
+function _lift_tri_sym_hess_parent(
+        template::_TriSymHessWrapper,
+        p::_TriSymHessWrapper,
         st::_LiftState,
     )
     pt = parent(template)
     pp = parent(p)
-    if template.uplo == p.uplo && isconcretetype(eltype(pt)) && eltype(pt) <: Number
+    is_sh = template isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian} &&
+        p isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
+    same_uplo = !is_sh || template.uplo == p.uplo
+    if same_uplo && isconcretetype(eltype(pt)) && eltype(pt) <: Number
         return _lift_to_dual_p(pt, pp, st)
     end
     m, n = size(pp)
     E_t = eltype(pt)
+    if _is_sparse_csc(pp)
+        rv = getfield(pp, :rowval)
+        cp = getfield(pp, :colptr)
+        nz = getfield(pp, :nzval)
+        new_cp = Vector{eltype(cp)}(undef, n + 1)
+        new_rv = eltype(rv)[]
+        new_nz = E_t[]
+        for col in 1:n
+            new_cp[col] = length(new_rv) + 1
+            for ptr in cp[col]:(cp[col + 1] - 1)
+                row = rv[ptr]
+                pv = nz[ptr]
+                if !_is_active_entry(p, row, col)
+                    if pv isa E_t
+                        push!(new_rv, row)
+                        push!(new_nz, pv)
+                    end
+                    continue
+                end
+                ti, tj = same_uplo ? (row, col) : (col, row)
+                if _is_active_entry(template, ti, tj)
+                    st_t, tv = _safe_stored_entry(pt, ti, tj)
+                    lv = st_t == Int8(2) ? _lift_to_dual_p(tv, pv, st) :
+                        _convert_leaf_target(E_t, pv)
+                else
+                    lv = _convert_leaf_target(E_t, pv)
+                end
+                push!(new_rv, row)
+                push!(new_nz, lv)
+            end
+        end
+        new_cp[n + 1] = length(new_rv) + 1
+        return _is_sparse_csc(pt) ?
+            typeof(pt).name.wrapper(m, n, new_cp, new_rv, new_nz) :
+            typeof(pp).name.wrapper(m, n, new_cp, new_rv, new_nz)
+    end
     out = Array{E_t}(undef, m, n)
-    same_uplo = template.uplo == p.uplo
-    t_is_u = template.uplo == 'U'
-    p_is_u = p.uplo == 'U'
     for j in 1:n, i in 1:m
         isassigned(pp, i, j) || continue
         pv = pp[i, j]
-        p_active = p_is_u ? (i <= j) : (i >= j)
-        if !p_active
-            # Leave inactive slot free of template's foreign Duals
-            out[i, j] = pv
+        if !_is_active_entry(p, i, j)
+            # Only copy inactive entries that fit E_t; never promote them to foreign Duals.
+            pv isa E_t && (out[i, j] = pv)
             continue
         end
-        ti, tj = if same_uplo
-            (i, j)
-        else
-            (j, i)
-        end
-        if checkbounds(Bool, pt, ti, tj) && isassigned(pt, ti, tj) &&
-                (t_is_u ? (ti <= tj) : (ti >= tj))
-            out[i, j] = _lift_to_dual_p(pt[ti, tj], pv, st)
+        ti, tj = same_uplo ? (i, j) : (j, i)
+        if _is_active_entry(template, ti, tj)
+            st_t, tv = _safe_stored_entry(pt, ti, tj)
+            out[i, j] = st_t == Int8(2) ? _lift_to_dual_p(tv, pv, st) :
+                _convert_leaf_target(E_t, pv)
         else
             out[i, j] = _convert_leaf_target(E_t, pv)
         end
@@ -4549,13 +4633,11 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
             LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
         } && p isa typeof(template).name.wrapper
-        return typeof(template).name.wrapper(
-            _lift_to_dual_p(parent(template), parent(p), st)
-        )
+        return typeof(template).name.wrapper(_lift_tri_sym_hess_parent(template, p, st))
     elseif template isa LinearAlgebra.Symmetric && p isa LinearAlgebra.Symmetric
-        return LinearAlgebra.Symmetric(_lift_sym_herm_parent(template, p, st), Symbol(p.uplo))
+        return LinearAlgebra.Symmetric(_lift_tri_sym_hess_parent(template, p, st), Symbol(p.uplo))
     elseif template isa LinearAlgebra.Hermitian && p isa LinearAlgebra.Hermitian
-        return LinearAlgebra.Hermitian(_lift_sym_herm_parent(template, p, st), Symbol(p.uplo))
+        return LinearAlgebra.Hermitian(_lift_tri_sym_hess_parent(template, p, st), Symbol(p.uplo))
     elseif template isa LinearAlgebra.Adjoint && p isa AbstractArray
         p_parent = if p isa LinearAlgebra.Adjoint
             parent(p)
@@ -4575,7 +4657,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         end
         return LinearAlgebra.Transpose(_lift_to_dual_p(parent(template), p_parent, st))
     elseif template isa LinearAlgebra.UpperHessenberg && p isa LinearAlgebra.UpperHessenberg
-        return LinearAlgebra.UpperHessenberg(_lift_to_dual_p(parent(template), parent(p), st))
+        return LinearAlgebra.UpperHessenberg(_lift_tri_sym_hess_parent(template, p, st))
     elseif template isa LinearAlgebra.Bidiagonal && p isa LinearAlgebra.Bidiagonal
         return LinearAlgebra.Bidiagonal(
             _lift_to_dual_p(template.dv, p.dv, st),
