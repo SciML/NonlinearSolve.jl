@@ -6531,3 +6531,198 @@ end
     # P2-1: _dual_type short-circuits Base.IdDict
     @test FDExt._dual_type(Base.IdDict{Symbol, Float64}) === Nothing
 end
+
+@testset "R38 regressions: open-scalar unions, sparse/TriSymHess views, SubArray reinit!, DAG memoization" begin
+    FDExt = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    D = ForwardDiff.Dual{ForwardDiff.Tag{:r38_rev, Float64}, Float64, 1}
+    D2 = ForwardDiff.Dual{ForwardDiff.Tag{:r38_adv2, Float64}, Float64, 1}
+    Ds1 = ForwardDiff.Dual{:r38_sym_a, Float64, 1}
+    Ds2 = ForwardDiff.Dual{:r38_sym_b, Float64, 1}
+    d(x, p = 1.0) = D(x, ForwardDiff.Partials((p,)))
+    d2(x, p = 1.0) = D2(x, ForwardDiff.Partials((p,)))
+    ds1(x, p = 1.0) = Ds1(x, ForwardDiff.Partials((p,)))
+    ds2(x, p = 1.0) = Ds2(x, ForwardDiff.Partials((p,)))
+    r_ref = 1.2134116627622296
+    dr_ref = 1 / (3 * r_ref^2 + 1)
+
+    # P0-1: Union{Real/Number, Dual container} must not be treated as open scalar type
+    p1 = Union{Real, Vector{D}}[[d(3.0, 1.0)]]
+    s1 = solve(NonlinearProblem((u, p) -> u .^ 3 .+ u .- p[1], [1.0], p1), Broyden())
+    @test ForwardDiff.value(s1.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(s1.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    p1n = Union{Number, Vector{D}}[[d(3.0, 1.0)]]
+    s1n = solve(NonlinearProblem((u, p) -> u .^ 3 .+ u .- p[1], [1.0], p1n), Broyden())
+    @test ForwardDiff.value(s1n.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(s1n.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    p2 = Dict{Symbol, Union{Real, Vector{Union{Real, Vector{D}}}}}(:a => p1)
+    s2 = solve(NonlinearProblem((u, p) -> u .^ 3 .+ u .- p[:a][1], [1.0], p2), Broyden())
+    @test ForwardDiff.value(s2.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(s2.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    p2i = Base.ImmutableDict(:a => p1)
+    s2i = solve(NonlinearProblem((u, p) -> u .^ 3 .+ u .- p[:a][1], [1.0], p2i), Broyden())
+    @test ForwardDiff.value(s2i.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(s2i.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    A_u = Union{Real, Vector{D}, D2}[[d(3.0, 1.0)], d2(5.0, 1.0)]
+    s3 = solve(
+        NonlinearProblem((u, p) -> u .^ 3 .+ u .- p[1], [1.0], view(A_u, 1:1)), Broyden(),
+    )
+    @test ForwardDiff.value(s3.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(s3.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    # P0-2: SubArray over SparseMatrixCSC indexed by CartesianIndex array
+    sp_ci = SparseArrays.sparse([1], [1], Real[ds1(3.0, 1.0)], 2, 2)
+    v_ci = view(sp_ci, [CartesianIndex(1, 1)])
+    @test FDExt._dual_zero(v_ci) isa Ds1
+    @test FDExt._has_duals(v_ci)
+    s_ci1 = solve(NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1]], [1.0], v_ci), Broyden())
+    @test ForwardDiff.value(s_ci1.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(s_ci1.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    s_ci2 = solve(
+        NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p.v[1]], [1.0], (; v = v_ci, x = ds1(1.0, 0.0))),
+        Broyden(),
+    )
+    @test ForwardDiff.value(s_ci2.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(s_ci2.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    # P0-3: Triangular/Symmetric/Hermitian/UpperHessenberg wrappers ignore inactive entries
+    p_tri_primal = LinearAlgebra.UpperTriangular(Real[3.0 0.0; ds2(5.0, 1.0) 1.0])
+    sol_tp = solve(
+        NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1, 1]], [1.0], p_tri_primal), Broyden(),
+    )
+    @test sol_tp.u isa Vector{Float64}
+    @test sol_tp.u[1] ≈ r_ref atol = 1.0e-8
+
+    p_tri_u = LinearAlgebra.UpperTriangular(Real[ds1(3.0, 1.0) 0.0; ds2(5.0, 1.0) 1.0])
+    sol_tu = solve(
+        NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1, 1]], [1.0], p_tri_u), Broyden(),
+    )
+    @test ForwardDiff.value(sol_tu.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(sol_tu.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    p_sym_u = LinearAlgebra.Symmetric(Real[ds1(3.0, 1.0) 0.0; ds2(5.0, 1.0) 1.0], :U)
+    sol_su = solve(
+        NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1, 1]], [1.0], p_sym_u), Broyden(),
+    )
+    @test sol_su.u isa Vector{Ds1}
+    @test ForwardDiff.value(sol_su.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(sol_su.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    p_sym_l = LinearAlgebra.Symmetric(Real[ds1(3.0, 1.0) ds2(5.0, 1.0); 0.0 1.0], :L)
+    sol_sl = solve(
+        NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1, 1]], [1.0], p_sym_l), Broyden(),
+    )
+    @test sol_sl.u isa Vector{Ds1}
+    @test ForwardDiff.value(sol_sl.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(sol_sl.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    p_unit = LinearAlgebra.UnitUpperTriangular(
+        Real[ds2(5.0, 1.0) ds1(3.0, 1.0); ds2(9.0, 1.0) ds2(7.0, 1.0)],
+    )
+    sol_ut = solve(
+        NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1, 2]], [1.0], p_unit), Broyden(),
+    )
+    @test ForwardDiff.value(sol_ut.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(sol_ut.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    p_hess = LinearAlgebra.UpperHessenberg(
+        Real[ds1(3.0, 1.0) 1.0 0.0; 2.0 4.0 1.0; ds2(5.0, 1.0) 3.0 5.0],
+    )
+    sol_h = solve(
+        NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1, 1]], [1.0], p_hess), Broyden(),
+    )
+    @test ForwardDiff.value(sol_h.u[1]) ≈ r_ref atol = 1.0e-8
+    @test ForwardDiff.partials(sol_h.u[1], 1) ≈ dr_ref atol = 1.0e-8
+
+    # Cyclic UpperTriangular(A) with ignored foreign Dual and self-reference
+    A_cyc = Matrix{Any}(undef, 2, 2)
+    U_cyc = LinearAlgebra.UpperTriangular(A_cyc)
+    A_cyc[1, 1] = ds1(3.0, 1.0)
+    A_cyc[1, 2] = U_cyc
+    A_cyc[2, 1] = ds2(5.0, 1.0)
+    A_cyc[2, 2] = 1.0
+    @test FDExt._dual_zero(U_cyc) isa Ds1
+    U_cyc_s = FDExt._map_duals(FDExt.StripDual{Ds1}(), U_cyc)
+    @test parent(U_cyc_s)[1, 1] === 3.0
+    @test parent(U_cyc_s)[1, 2] === U_cyc_s
+    @test parent(U_cyc_s)[2, 1] === 0.0
+    @test parent(U_cyc_s)[2, 2] === 1.0
+
+    # P0-4: SubArray reinit! & _lift_subarray over LA wrappers, StaticArrays, and SVector indices
+    p0_sym = view(LinearAlgebra.Symmetric([d(3.0) d(1.0); d(1.0) d(4.0)]), 1:2, 1:2)
+    c_sym = init(NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1, 1]], [1.0], p0_sym), Broyden())
+    solve!(c_sym)
+    SciMLBase.reinit!(c_sym; p = view(LinearAlgebra.Symmetric([5.0 1.0; 1.0 6.0]), :, :))
+    sc_sym = solve!(c_sym)
+    @test ForwardDiff.value(sc_sym.u[1])^3 + ForwardDiff.value(sc_sym.u[1]) ≈ 5.0 atol = 1.0e-8
+    @test ForwardDiff.partials(sc_sym.u[1], 1) == 0.0
+
+    l_sym = FDExt._lift_subarray(p0_sym, [5.0 1.0; 1.0 6.0], FDExt._LiftState())
+    @test l_sym == [5.0 1.0; 1.0 6.0] && eltype(l_sym) === D
+
+    p1_diag = view(LinearAlgebra.Diagonal([d(3.0), d(4.0)]), 1:1, 1:2)
+    l_diag = FDExt._lift_subarray(p1_diag, [5.0 0.0], FDExt._LiftState())
+    @test l_diag == [5.0 0.0] && eltype(l_diag) === D
+
+    p2_rep = view(SA[d(1.0), d(2.0), d(3.0)], [1, 1, 1, 1])
+    l_rep = FDExt._lift_subarray(p2_rep, [5.0, 6.0, 7.0, 8.0], FDExt._LiftState())
+    @test l_rep == [5.0, 6.0, 7.0, 8.0] && eltype(l_rep) === D
+
+    p3_sv = view([d(3.0), d(4.0)], SVector(1, 2))
+    l_sv = FDExt._lift_subarray(p3_sv, [5.0, 6.0, 7.0], FDExt._LiftState())
+    @test l_sv == [5.0, 6.0, 7.0] && eltype(l_sv) === D
+
+    c_sv = init(NonlinearProblem((u, p) -> u .^ 3 .+ u .- [p[1]], [1.0], p3_sv), Broyden())
+    solve!(c_sv)
+    SciMLBase.reinit!(c_sv; p = [5.0, 6.0])
+    s_sv = solve!(c_sv)
+    @test ForwardDiff.value(s_sv.u[1])^3 + ForwardDiff.value(s_sv.u[1]) ≈ 5.0 atol = 1.0e-8
+
+    # P1-1: Shared immutable DAG memoization (boxed depth 40 and concrete depth 14..20)
+    BoxNT = NamedTuple{(:l, :r), Tuple{Any, Any}}
+    b40 = BoxNT((Any[d(3.0)], Any[d(3.0)]))
+    for _ in 1:39
+        b40 = BoxNT((b40, b40))
+    end
+    b1 = BoxNT((Any[d(3.0)], Any[d(3.0)]))
+    FDExt._has_step_range(b1)
+    FDExt._step_range_only_zero_partials(d(0.0), b1)
+    FDExt._has_subarray_in_container(b1)
+    tb_sr = @elapsed rb_sr = FDExt._has_step_range(b40)
+    tb_zp = @elapsed rb_zp = FDExt._step_range_only_zero_partials(d(0.0), b40)
+    tb_sa = @elapsed rb_sa = FDExt._has_subarray_in_container(b40)
+    @test !rb_sr && !rb_zp && !rb_sa
+    @test tb_sr < 0.5 && tb_zp < 0.5 && tb_sa < 0.5
+
+    leaf20 = Any[d(3.0)]
+    t20 = (leaf20, leaf20)
+    for _ in 1:19
+        t20 = (t20, t20)
+    end
+    FDExt._has_step_range(t20)
+    FDExt._step_range_only_zero_partials(d(0.0), t20)
+    FDExt._has_subarray_in_container(t20)
+    tc_sr = @elapsed rc_sr = FDExt._has_step_range(t20)
+    tc_zp = @elapsed rc_zp = FDExt._step_range_only_zero_partials(d(0.0), t20)
+    tc_sa = @elapsed rc_sa = FDExt._has_subarray_in_container(t20)
+    @test !rc_sr && !rc_zp && !rc_sa
+    @test tc_sr < 0.5 && tc_zp < 0.5 && tc_sa < 0.5
+
+    # P2-1: CartesianIndex{0} and SparseVector SubArray O(nnz) scan
+    v0_ci = view(Array{Any, 0}(fill(d(3.0))), [CartesianIndex()])
+    pd0, ni0 = FDExt._subarray_shape(v0_ci, (1,))
+    @test isempty(pd0) && ni0[1] == [CartesianIndex()]
+    l0_ci = FDExt._lift_subarray(v0_ci, [5.0], FDExt._LiftState())
+    @test size(l0_ci) == (1,) && l0_ci[1] == 5.0
+
+    sv_big = SparseArrays.SparseVector(10^6, [1], Real[d(3.0, 1.0)])
+    v_sv_big = view(sv_big, 1:(10^6))
+    FDExt._dual_zero(v_sv_big)
+    t_sv_big = @elapsed z_sv_big = FDExt._dual_zero(v_sv_big)
+    @test z_sv_big isa D
+    @test t_sv_big < 0.1
+end

@@ -553,6 +553,42 @@ end
     _is_sparse_csc(x) ||
     _is_sparse_vec(x)
 
+
+const _TriSymHessWrapper = Union{
+    LinearAlgebra.UpperTriangular, LinearAlgebra.LowerTriangular,
+    LinearAlgebra.UnitUpperTriangular, LinearAlgebra.UnitLowerTriangular,
+    LinearAlgebra.Symmetric, LinearAlgebra.Hermitian,
+    LinearAlgebra.UpperHessenberg,
+}
+
+@inline function _is_active_entry(x::_TriSymHessWrapper, i::Int, j::Int)
+    if x isa LinearAlgebra.UpperTriangular
+        return i <= j
+    elseif x isa LinearAlgebra.UnitUpperTriangular
+        return i < j
+    elseif x isa LinearAlgebra.LowerTriangular
+        return i >= j
+    elseif x isa LinearAlgebra.UnitLowerTriangular
+        return i > j
+    elseif x isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
+        return x.uplo == 'U' ? (i <= j) : (i >= j)
+    elseif x isa LinearAlgebra.UpperHessenberg
+        return i <= j + 1
+    end
+    return true
+end
+
+@inline function _is_rect_csc_view(x::SubArray)
+    return _is_sparse_csc(parent(x)) && length(x.indices) == 2 &&
+        !(x.indices[1] isa AbstractArray{<:CartesianIndex}) &&
+        !(x.indices[2] isa AbstractArray{<:CartesianIndex})
+end
+
+@inline function _is_1d_sparse_vec_view(x::SubArray)
+    return _is_sparse_vec(parent(x)) && length(x.indices) == 1 &&
+        !(x.indices[1] isa AbstractArray{<:CartesianIndex})
+end
+
 function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
     D = _static_dual_type(x)
     D === Nothing && return false
@@ -573,10 +609,10 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
         end
     end
     acc = false
-    if x isa SubArray && _is_sparse_csc(parent(x))
+    if x isa SubArray && _is_rect_csc_view(x)
         sp = parent(x)
-        ridx = length(x.indices) >= 1 ? x.indices[1] : (:)
-        cidx = length(x.indices) >= 2 ? x.indices[2] : (:)
+        ridx = x.indices[1]
+        cidx = x.indices[2]
         rv = sp.rowval
         cp = sp.colptr
         nz = sp.nzval
@@ -589,6 +625,26 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
                 acc = _combine_dual(acc, _dual_zero_runtime(nz[ptr], seen, imm_seen, slot, intern))
                 acc isa _UnorderableDual && return acc
             end
+        end
+    elseif x isa SubArray && _is_1d_sparse_vec_view(x)
+        sv = parent(x)
+        idx = x.indices[1]
+        ni = getfield(sv, :nzind)
+        nz = getfield(sv, :nzval)
+        for ptr in eachindex(ni)
+            row = ni[ptr]
+            (idx isa Colon || row in idx) || continue
+            acc = _combine_dual(acc, _dual_zero_runtime(nz[ptr], seen, imm_seen, slot, intern))
+            acc isa _UnorderableDual && return acc
+        end
+    elseif x isa _TriSymHessWrapper
+        p = parent(x)
+        m, n = size(p)
+        for j in 1:n, i in 1:m
+            _is_active_entry(x, i, j) || continue
+            isassigned(p, i, j) || continue
+            acc = _combine_dual(acc, _dual_zero_runtime(p[i, j], seen, imm_seen, slot, intern))
+            acc isa _UnorderableDual && return acc
         end
     elseif x isa AbstractArray && (
             _is_dense_indexable(x) ||
@@ -726,6 +782,8 @@ function _abstract_super_param_bound(
     return Any
 end
 
+@inline _is_open_scalar_type(@nospecialize(T)) = T === Any || T === Number || T === Real
+
 function _strip_type(g::G, @nospecialize(T)) where {G}
     T === Union{} && return Union{}
     T === Any && return Any
@@ -742,7 +800,7 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
     if T <: AbstractArray
         E = (T isa DataType && isconcretetype(T)) ? eltype(T) :
             _abstract_super_param_bound(T, Core, :AbstractArray, 1)
-        (_dual_type(E) === Nothing || Real <: E) && return T
+        (_dual_type(E) === Nothing || _is_open_scalar_type(E)) && return T
         if T isa DataType && T <: Array && isconcretetype(T)
             return Array{_strip_type(g, E), ndims(T)}
         end
@@ -751,7 +809,7 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
     if T <: AbstractDict
         V = (T isa DataType && isconcretetype(T)) ? valtype(T) :
             _abstract_super_param_bound(T, Base, :AbstractDict, 2)
-        (_dual_type(V) === Nothing || Real <: V) && return T
+        (_dual_type(V) === Nothing || _is_open_scalar_type(V)) && return T
         if T isa DataType && T <: Dict && isconcretetype(T)
             return Dict{keytype(T), _strip_type(g, V)}
         elseif T isa DataType && T <: Base.ImmutableDict && isconcretetype(T)
@@ -913,6 +971,70 @@ function _map_diagonal(g::G, x::LinearAlgebra.Diagonal, state) where {G}
     return d_new === parent(x) ? x : LinearAlgebra.Diagonal(d_new)
 end
 
+function _map_tri_sym_hess_parent(g::G, x::_TriSymHessWrapper, state) where {G}
+    p = parent(x)
+    D = _leaf_target_dual(g)
+    if D !== nothing
+        d_p = _dual_zero(p)
+        d_x = _dual_zero(x)
+        conflict = d_p isa _UnorderableDual ||
+            (d_p isa Dual && _safe_promote_dual(D, typeof(d_p)) !== D) ||
+            (d_p isa Dual && !(d_x isa Dual))
+        if conflict
+            st = state === nothing ? _MapState() : state
+            m, n = size(p)
+            E = eltype(p)
+            is_mut = ismutable(p)
+            if is_mut
+                if haskey(st.memo, p)
+                    cached = st.memo[p]
+                    cached !== p && (st.changes += 1)
+                    return cached
+                end
+                if p in st.active
+                    cyc = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
+                    st.memo[p] = cyc
+                    st.changes += 1
+                    return cyc
+                end
+                push!(st.active, p)
+            end
+            tmp = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
+            changed = false
+            try
+                for j in 1:n, i in 1:m
+                    isassigned(p, i, j) || continue
+                    v = p[i, j]
+                    if _is_active_entry(x, i, j)
+                        nv = _map_duals(g, v, st)
+                        tmp[i, j] = nv
+                        changed |= nv !== v
+                    else
+                        tmp[i, j] = (v isa Dual || v isa Complex{<:Dual}) ?
+                            zero(typeof(_strip_all_duals(v))) : v
+                    end
+                end
+            finally
+                is_mut && delete!(st.active, p)
+            end
+            if is_mut && haskey(st.memo, p)
+                out_c = st.memo[p]
+                out_c === p && return p
+                return _fill_array!(out_c, tmp, p)
+            end
+            if !changed && !(!_is_open_scalar_type(E) && _strip_type(g, E) !== E)
+                is_mut && (st.memo[p] = p)
+                return p
+            end
+            out_arr = _is_open_scalar_type(E) ? tmp : _narrow_array(tmp, tmp, _strip_type(g, E))
+            st.changes += 1
+            is_mut && (st.memo[p] = out_arr)
+            return out_arr
+        end
+    end
+    return _map_duals(g, p, state)
+end
+
 function _map_triangular(
         g::G,
         x::Union{
@@ -921,7 +1043,7 @@ function _map_triangular(
         },
         state,
     ) where {G}
-    d_new = _map_duals(g, parent(x), state)
+    d_new = _map_tri_sym_hess_parent(g, x, state)
     return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new)
 end
 
@@ -936,7 +1058,7 @@ end
 function _map_sym_herm(
         g::G, x::Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}, state,
     ) where {G}
-    d_new = _map_duals(g, parent(x), state)
+    d_new = _map_tri_sym_hess_parent(g, x, state)
     return d_new === parent(x) ? x : typeof(x).name.wrapper(d_new, Symbol(x.uplo))
 end
 
@@ -950,7 +1072,7 @@ function _map_adj_trans(
 end
 
 function _map_upper_hessenberg(g::G, x::LinearAlgebra.UpperHessenberg, state) where {G}
-    d_new = _map_duals(g, parent(x), state)
+    d_new = _map_tri_sym_hess_parent(g, x, state)
     return d_new === parent(x) ? x : LinearAlgebra.UpperHessenberg(d_new)
 end
 
@@ -1014,14 +1136,17 @@ function _subarray_shape(template::SubArray, p_size::Tuple)
             k += idx_ndims
             n_el = prod(sub_dims)
             N = length(eltype(idx))
-            push!(parent_dims, n_el)
-            for _ in 2:N
-                push!(parent_dims, 1)
+            if N >= 1
+                push!(parent_dims, n_el)
+                for _ in 2:N
+                    push!(parent_dims, 1)
+                end
             end
-            raw_ci = [CartesianIndex(j, ntuple(_ -> 1, Val(N - 1))...) for j in 1:n_el]
-            new_inds[i] = convert(
-                typeof(idx), idx_ndims == 1 ? raw_ci : reshape(raw_ci, sub_dims)
-            )
+            raw_ci = N == 0 ? fill(CartesianIndex(), n_el) :
+                [CartesianIndex(j, ntuple(_ -> 1, Val(N - 1))...) for j in 1:n_el]
+            shaped_ci = idx_ndims == 1 ? raw_ci : reshape(raw_ci, sub_dims)
+            new_inds[i] = (idx isa StaticArray && size(idx) != sub_dims) ? shaped_ci :
+                convert(typeof(idx), shaped_ci)
         else
             idx_ndims = ndims(idx)
             sub_dims = ntuple(d -> p_size[k + d - 1], idx_ndims)
@@ -1039,9 +1164,11 @@ function _subarray_shape(template::SubArray, p_size::Tuple)
             elseif idx isa AbstractUnitRange && idx == axes(parent(template), i)
                 (:)
             elseif idx isa AbstractVector
-                convert(typeof(idx), collect(1:sz))
+                (idx isa StaticArray && length(idx) != sz) ? collect(1:sz) :
+                    convert(typeof(idx), collect(1:sz))
             elseif idx isa AbstractArray
-                convert(typeof(idx), reshape(collect(1:sz), sub_dims))
+                (idx isa StaticArray && size(idx) != sub_dims) ? reshape(collect(1:sz), sub_dims) :
+                    convert(typeof(idx), reshape(collect(1:sz), sub_dims))
             else
                 1:sz
             end
@@ -1074,7 +1201,7 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                         return x
                     end
                     parent_dims, new_inds = _subarray_shape(x, size(x))
-                    cyc_parent = similar(Array{Real <: eltype(x) ? eltype(x) : Any}, parent_dims...)
+                    cyc_parent = similar(Array{_is_open_scalar_type(eltype(x)) ? eltype(x) : Any}, parent_dims...)
                     out_cyc = view(cyc_parent, new_inds...)
                     st.changes += 1
                     st.imm_memo[imm_key] = (out_cyc, true)
@@ -1084,7 +1211,7 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 st.slot[] = nothing
                 push!(st.imm_active, imm_key)
             end
-            tmp = similar(Array{Real <: eltype(x) ? eltype(x) : Any}, axes(x))
+            tmp = similar(Array{_is_open_scalar_type(eltype(x)) ? eltype(x) : Any}, axes(x))
             changed = false
             try
                 for i in eachindex(x)
@@ -1107,12 +1234,12 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 end
             end
             if !changed && !(
-                    !(Real <: eltype(x)) && _strip_type(g, eltype(x)) !== eltype(x)
+                    !_is_open_scalar_type(eltype(x)) && _strip_type(g, eltype(x)) !== eltype(x)
                 )
                 imm_key !== nothing && (st.imm_memo[imm_key] = (x, false))
                 return x
             end
-            out_arr = Real <: eltype(x) ? tmp : _narrow_array(tmp, tmp, _strip_type(g, eltype(x)))
+            out_arr = _is_open_scalar_type(eltype(x)) ? tmp : _narrow_array(tmp, tmp, _strip_type(g, eltype(x)))
             parent_dims, new_inds = _subarray_shape(x, size(out_arr))
             out_parent = Tuple(parent_dims) == size(out_arr) ? out_arr :
                 reshape(out_arr, parent_dims...)
@@ -1446,7 +1573,7 @@ function _map_readonly_array(g::G, arr, st::_MapState) where {G}
         return ro_changed ? out_arr : arr, ro_changed
     end
     out_m = map(v -> _map_duals(g, v, st), arr)
-    narrowed = !(Real <: eltype(arr)) && _strip_type(g, eltype(arr)) !== eltype(arr)
+    narrowed = !_is_open_scalar_type(eltype(arr)) && _strip_type(g, eltype(arr)) !== eltype(arr)
     ro_changed = narrowed || st.changes != c0 ||
         !(_static_dual_type(arr) === Any && _same_elements(out_m, arr))
     ro_changed && st.changes == c0 && (st.changes += 1)
@@ -1462,7 +1589,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             return sciml_out
         end
     end
-    !_is_dense_indexable(x) && Real <: eltype(x) && !_has_duals(x) && return x
+    !_is_dense_indexable(x) && _is_open_scalar_type(eltype(x)) && !_has_duals(x) && return x
     if state !== nothing && ismutable(x)
         if haskey(state.memo, x)
             cached = state.memo[x]
@@ -1571,7 +1698,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             push!(st.imm_active, imm_key)
         end
     end
-    tmp = similar(x, Real <: eltype(x) ? eltype(x) : Any)
+    tmp = similar(x, _is_open_scalar_type(eltype(x)) ? eltype(x) : Any)
     changed = false
     try
         for i in eachindex(x)
@@ -1603,7 +1730,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
         end
     end
     if !changed
-        if !(Real <: eltype(x)) && _strip_type(g, eltype(x)) !== eltype(x)
+        if !_is_open_scalar_type(eltype(x)) && _strip_type(g, eltype(x)) !== eltype(x)
             st.changes += 1
         else
             if is_mut
@@ -1614,7 +1741,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             return x
         end
     end
-    out = Real <: eltype(x) ? tmp : _narrow_array(x, tmp, _strip_type(g, eltype(x)))
+    out = _is_open_scalar_type(eltype(x)) ? tmp : _narrow_array(x, tmp, _strip_type(g, eltype(x)))
     if !_is_builtin_array(x) && !_accept_custom_mapped(g, x, out)
         if is_mut
             st.memo[x] = x
@@ -1792,7 +1919,7 @@ function _map_immutable_dict(g::G, d::Base.ImmutableDict, st::_MapState) where {
     end
     V_out = _strip_type(g, V_in)
     if !id_changed
-        if !(Real <: V_in) && V_out !== V_in
+        if !_is_open_scalar_type(V_in) && V_out !== V_in
             st.changes += 1
         else
             return d, false
@@ -1800,7 +1927,7 @@ function _map_immutable_dict(g::G, d::Base.ImmutableDict, st::_MapState) where {
     else
         st.changes == c0 && (st.changes += 1)
     end
-    if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
+    if !_is_open_scalar_type(V_in) && !all(e -> e[2] isa V_out, entries)
         V_out = _widen_entry_valtype(entries)
     end
     return _build_immutable_dict(K, V_out, entries), true
@@ -1864,7 +1991,7 @@ function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     end
     V_in = valtype(x)
     if !changed
-        if !(Real <: V_in) && _strip_type(g, V_in) !== V_in
+        if !_is_open_scalar_type(V_in) && _strip_type(g, V_in) !== V_in
             st.changes += 1
         else
             st.memo[x] = x
@@ -1872,7 +1999,7 @@ function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
         end
     end
     V_out = _strip_type(g, V_in)
-    if !(Real <: V_in) && !all(e -> e[2] isa V_out, entries)
+    if !_is_open_scalar_type(V_in) && !all(e -> e[2] isa V_out, entries)
         V_out = isempty(entries) ? V_out :
             _widen_entry_valtype(entries)
     end
@@ -2223,10 +2350,10 @@ function _collect_dual_types!(
             push!(imm_seen, imm_key)
         end
     end
-    if x isa SubArray && _is_sparse_csc(parent(x))
+    if x isa SubArray && _is_rect_csc_view(x)
         sp = parent(x)
-        ridx = length(x.indices) >= 1 ? x.indices[1] : (:)
-        cidx = length(x.indices) >= 2 ? x.indices[2] : (:)
+        ridx = x.indices[1]
+        cidx = x.indices[2]
         rv = sp.rowval
         cp = sp.colptr
         nz = sp.nzval
@@ -2238,6 +2365,24 @@ function _collect_dual_types!(
                 (ridx isa Colon || row in ridx) || continue
                 _collect_dual_types!(nz[ptr], out, seen, imm_seen, imm_roots, slot, intern)
             end
+        end
+    elseif x isa SubArray && _is_1d_sparse_vec_view(x)
+        sv = parent(x)
+        idx = x.indices[1]
+        ni = getfield(sv, :nzind)
+        nz = getfield(sv, :nzval)
+        for ptr in eachindex(ni)
+            row = ni[ptr]
+            (idx isa Colon || row in idx) || continue
+            _collect_dual_types!(nz[ptr], out, seen, imm_seen, imm_roots, slot, intern)
+        end
+    elseif x isa _TriSymHessWrapper
+        p = parent(x)
+        m, n = size(p)
+        for j in 1:n, i in 1:m
+            _is_active_entry(x, i, j) || continue
+            isassigned(p, i, j) || continue
+            _collect_dual_types!(p[i, j], out, seen, imm_seen, imm_roots, slot, intern)
         end
     elseif x isa AbstractArray && (
             _is_dense_indexable(x) ||
@@ -3096,13 +3241,15 @@ function _step_range_zero_partials(d::Dual{T, V, N}, r::StepRange) where {T, V, 
 end
 
 function _scan_sr_zero_partials(
-        d::Dual, x, has_sr::Ref{Bool}, seen::Base.IdSet{Any},
+        d::Dual, @nospecialize(x), has_sr::Ref{Bool}, seen::Base.IdSet{Any},
+        imm_seen::Base.IdSet{Any}, imm_roots::Vector{Any},
+        slot::Ref{Any}, intern::Base.IdDict{Any, Int},
     )
     if x isa Dual
         return !_same_tag(d, x) || iszero(ForwardDiff.partials(x))
     elseif x isa Complex{<:Dual}
-        return _scan_sr_zero_partials(d, real(x), has_sr, seen) &&
-            _scan_sr_zero_partials(d, imag(x), has_sr, seen)
+        return _scan_sr_zero_partials(d, real(x), has_sr, seen, imm_seen, imm_roots, slot, intern) &&
+            _scan_sr_zero_partials(d, imag(x), has_sr, seen, imm_seen, imm_roots, slot, intern)
     elseif x isa StepRange
         if _has_tag_in_container(d, x)
             has_sr[] = true
@@ -3114,118 +3261,161 @@ function _scan_sr_zero_partials(
     if ismutable(x)
         x in seen && return true
         push!(seen, x)
+    elseif !isbitstype(typeof(x))
+        imm_key = _imm_key!(slot, x, intern)
+        if imm_key !== nothing
+            if imm_key in imm_seen
+                slot[] = nothing
+                return true
+            end
+            push!(imm_roots, slot[])
+            slot[] = nothing
+            push!(imm_seen, imm_key)
+        end
     end
     if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
         for i in eachindex(x)
             isassigned(x, i) || continue
-            _scan_sr_zero_partials(d, x[i], has_sr, seen) || return false
+            _scan_sr_zero_partials(d, x[i], has_sr, seen, imm_seen, imm_roots, slot, intern) ||
+                return false
         end
         return true
     elseif x isa AbstractDict
         for (k, v) in x
-            _scan_sr_zero_partials(d, k, has_sr, seen) || return false
-            _scan_sr_zero_partials(d, v, has_sr, seen) || return false
+            _scan_sr_zero_partials(d, k, has_sr, seen, imm_seen, imm_roots, slot, intern) ||
+                return false
+            _scan_sr_zero_partials(d, v, has_sr, seen, imm_seen, imm_roots, slot, intern) ||
+                return false
         end
         return true
     elseif x isa Core.SimpleVector
         for i in 1:length(x)
             isassigned(x, i) || continue
-            _scan_sr_zero_partials(d, x[i], has_sr, seen) || return false
+            _scan_sr_zero_partials(d, x[i], has_sr, seen, imm_seen, imm_roots, slot, intern) ||
+                return false
         end
         return true
     end
+    has_prev = false
+    prev = nothing
     for i in 1:fieldcount(typeof(x))
         isdefined(x, i) || continue
-        _scan_sr_zero_partials(d, getfield(x, i), has_sr, seen) || return false
+        fv = getfield(x, i)
+        if has_prev && fv === prev
+            continue
+        end
+        prev = fv
+        has_prev = true
+        _scan_sr_zero_partials(
+            d, fv, has_sr, seen, imm_seen, imm_roots, slot, intern,
+        ) || return false
     end
     return true
 end
 
-function _may_contain_step_range_type(@nospecialize(T), seen = Base.IdSet{Any}())
-    T <: StepRange && return true
+function _may_contain_type(@nospecialize(target), @nospecialize(T), seen = Base.IdSet{Any}())
+    T <: target && return true
     T <: Union{Number, String, Symbol, Type, Module} && return false
     isconcretetype(T) || return true
     T in seen && return false
     push!(seen, T)
     if T <: AbstractArray
-        return _may_contain_step_range_type(eltype(T), seen) ||
-            any(S -> _may_contain_step_range_type(S, seen), fieldtypes(T))
+        return _may_contain_type(target, eltype(T), seen) ||
+            any(S -> _may_contain_type(target, S, seen), fieldtypes(T))
     elseif T <: AbstractDict
-        return _may_contain_step_range_type(keytype(T), seen) ||
-            _may_contain_step_range_type(valtype(T), seen)
+        return _may_contain_type(target, keytype(T), seen) ||
+            _may_contain_type(target, valtype(T), seen)
     end
-    return any(S -> _may_contain_step_range_type(S, seen), fieldtypes(T))
+    return any(S -> _may_contain_type(target, S, seen), fieldtypes(T))
 end
 
 @generated function _may_contain_step_range(::Type{T}) where {T}
-    return _may_contain_step_range_type(T)
+    return _may_contain_type(StepRange, T)
 end
 
-@inline function _has_step_range(x)
-    _may_contain_step_range(typeof(x)) || return false
-    return _has_step_range_runtime(x, Base.IdSet{Any}())
+@generated function _may_contain_subarray(::Type{T}) where {T}
+    return _may_contain_type(SubArray, T)
 end
 
-function _has_step_range_runtime(x, seen::Base.IdSet{Any})
-    x isa StepRange && return true
+function _has_container_match(
+        @nospecialize(x), ::Type{Target}, seen::Base.IdSet{Any},
+        imm_seen::Base.IdSet{Any}, imm_roots::Vector{Any},
+        slot::Ref{Any}, intern::Base.IdDict{Any, Int},
+    ) where {Target}
+    x isa Target && return true
     (x isa Number || x isa String || x isa Symbol || x isa Type || x isa Module) && return false
     if ismutable(x)
         x in seen && return false
         push!(seen, x)
+    elseif !isbitstype(typeof(x))
+        imm_key = _imm_key!(slot, x, intern)
+        if imm_key !== nothing
+            if imm_key in imm_seen
+                slot[] = nothing
+                return false
+            end
+            push!(imm_roots, slot[])
+            slot[] = nothing
+            push!(imm_seen, imm_key)
+        end
     end
     if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
         for i in eachindex(x)
             isassigned(x, i) || continue
-            _has_step_range_runtime(x[i], seen) && return true
+            _has_container_match(x[i], Target, seen, imm_seen, imm_roots, slot, intern) &&
+                return true
         end
         return false
     elseif x isa AbstractDict
         for (k, v) in x
-            _has_step_range_runtime(k, seen) && return true
-            _has_step_range_runtime(v, seen) && return true
+            _has_container_match(k, Target, seen, imm_seen, imm_roots, slot, intern) &&
+                return true
+            _has_container_match(v, Target, seen, imm_seen, imm_roots, slot, intern) &&
+                return true
         end
         return false
     end
+    has_prev = false
+    prev = nothing
     for i in 1:fieldcount(typeof(x))
         isdefined(x, i) || continue
-        _has_step_range_runtime(getfield(x, i), seen) && return true
+        fv = getfield(x, i)
+        if has_prev && fv === prev
+            continue
+        end
+        prev = fv
+        has_prev = true
+        _has_container_match(fv, Target, seen, imm_seen, imm_roots, slot, intern) &&
+            return true
     end
     return false
+end
+
+@inline function _has_step_range(x)
+    _may_contain_step_range(typeof(x)) || return false
+    return GC.@preserve x _has_container_match(
+        x, StepRange, Base.IdSet{Any}(), Base.IdSet{Any}(), Any[], Ref{Any}(nothing),
+        Base.IdDict{Any, Int}(),
+    )
 end
 
 @inline function _step_range_only_zero_partials(d::Dual, p)
     p isa StepRange && return _step_range_zero_partials(d, p)
     _may_contain_step_range(typeof(p)) || return false
     has_sr = Ref(false)
-    ok = _scan_sr_zero_partials(d, p, has_sr, Base.IdSet{Any}())
+    ok = GC.@preserve p _scan_sr_zero_partials(
+        d, p, has_sr, Base.IdSet{Any}(), Base.IdSet{Any}(), Any[], Ref{Any}(nothing),
+        Base.IdDict{Any, Int}(),
+    )
     return has_sr[] && ok
 end
 
-function _has_subarray_in_container(x, seen = Base.IdSet{Any}())
-    x isa SubArray && return true
-    (x isa Number || x isa String || x isa Symbol || x isa Type || x isa Module) && return false
-    if ismutable(x)
-        x in seen && return false
-        push!(seen, x)
-    end
-    if x isa AbstractArray && (_is_dense_indexable(x) || fieldcount(typeof(x)) == 0)
-        for i in eachindex(x)
-            isassigned(x, i) || continue
-            _has_subarray_in_container(x[i], seen) && return true
-        end
-        return false
-    elseif x isa AbstractDict
-        for (k, v) in x
-            _has_subarray_in_container(k, seen) && return true
-            _has_subarray_in_container(v, seen) && return true
-        end
-        return false
-    end
-    for i in 1:fieldcount(typeof(x))
-        isdefined(x, i) || continue
-        _has_subarray_in_container(getfield(x, i), seen) && return true
-    end
-    return false
+@inline function _has_subarray_in_container(x)
+    _may_contain_subarray(typeof(x)) || return false
+    return GC.@preserve x _has_container_match(
+        x, SubArray, Base.IdSet{Any}(), Base.IdSet{Any}(), Any[], Ref{Any}(nothing),
+        Base.IdDict{Any, Int}(),
+    )
 end
 
 function _build_dual_solution(
@@ -3498,16 +3688,34 @@ function _finish_mutable_lift_sciml!(::Type{T}, p, out, st::_LiftState) where {T
     return out
 end
 
+const _LAStructuredParent = Union{
+    _TriSymHessWrapper,
+    LinearAlgebra.Diagonal,
+    LinearAlgebra.Bidiagonal,
+    LinearAlgebra.Tridiagonal,
+    LinearAlgebra.SymTridiagonal,
+}
+
 function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     pt0 = parent(template)
-    if p isa SubArray && typeof(p.indices) === typeof(template.indices) &&
-            !(pt0 isa StaticArray && size(parent(p)) != size(pt0)) && (
-            (isconcretetype(eltype(pt0)) && eltype(pt0) <: Number) || (
-                typeof(_dual_zero(pt0)) === typeof(_dual_zero(template)) &&
-                    size(parent(p)) == size(pt0) && p.indices == template.indices
+    if p isa SubArray && !(pt0 isa StaticArray && size(parent(p)) != size(pt0))
+        same_inds = typeof(p.indices) === typeof(template.indices)
+        same_la_wrapper = pt0 isa _LAStructuredParent &&
+            parent(p) isa typeof(pt0).name.wrapper
+        if (same_inds || same_la_wrapper) && (
+                (isconcretetype(eltype(pt0)) && eltype(pt0) <: Number) || (
+                    typeof(_dual_zero(pt0)) === typeof(_dual_zero(template)) &&
+                        size(parent(p)) == size(pt0) && p.indices == template.indices
+                )
             )
-        )
-        return view(_lift_to_dual_p(pt0, parent(p), st), p.indices...)
+            lifted_p = _lift_to_dual_p(pt0, parent(p), st)
+            use_inds = (
+                    !same_inds && size(parent(p)) == size(pt0) &&
+                    length(p.indices) == length(template.indices) &&
+                    all(map(==, p.indices, template.indices))
+                ) ? template.indices : p.indices
+            return view(lifted_p, use_inds...)
+        end
     end
     parent_dims, new_inds = _subarray_shape(template, size(p))
     pt = parent(template)
@@ -3534,28 +3742,43 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         return out
     end
     if pt isa StaticArray && Tuple(parent_dims) != size(pt)
-        is_injective = all(
-            idx -> idx isa Int || idx isa AbstractRange ||
-                nameof(typeof(idx)) === :Slice || allunique(idx),
-            template.indices,
-        )
-        use_inds = (size(p) == size(template) && is_injective) ? template.indices : new_inds
-        buf = if isconcretetype(eltype(p)) && eltype(p) <: Number
-            zeros(eltype(p), size(pt)...)
-        elseif isconcretetype(eltype(pt)) && eltype(pt) <: Number
-            fill(zero(eltype(pt)), size(pt)...)
-        else
-            tmp_buf = Array{Any}(undef, size(pt)...)
-            for j in eachindex(pt)
-                tmp_buf[j] = _strip_duals(pt[j])
+        fits_in_pt = length(parent_dims) == ndims(pt) &&
+            all(map(<=, parent_dims, size(pt)))
+        if fits_in_pt
+            is_injective = all(
+                idx -> idx isa Int || idx isa AbstractRange ||
+                    nameof(typeof(idx)) === :Slice || allunique(idx),
+                template.indices,
+            )
+            use_inds = (size(p) == size(template) && is_injective) ? template.indices : new_inds
+            buf = if isconcretetype(eltype(p)) && eltype(p) <: Number
+                zeros(eltype(p), size(pt)...)
+            elseif isconcretetype(eltype(pt)) && eltype(pt) <: Number
+                fill(zero(eltype(pt)), size(pt)...)
+            else
+                tmp_buf = Array{Any}(undef, size(pt)...)
+                for j in eachindex(pt)
+                    tmp_buf[j] = _strip_duals(pt[j])
+                end
+                tmp_buf
             end
-            tmp_buf
+            copyto!(view(buf, use_inds...), p)
+            lifted_parent = _lift_to_dual_p(pt, buf, st)
+            return view(lifted_parent, use_inds...)
         end
-        copyto!(view(buf, use_inds...), p)
-        lifted_parent = _lift_to_dual_p(pt, buf, st)
-        return view(lifted_parent, use_inds...)
+        arr = reshape(collect(p), parent_dims...)
+        E_t = eltype(pt)
+        lifted_arr = (isconcretetype(E_t) && E_t <: Number) ?
+            map(v -> _convert_leaf_target(E_t, v), arr) : arr
+        return view(lifted_arr, new_inds...)
     end
     arr = reshape(collect(p), parent_dims...)
+    if pt isa _LAStructuredParent && !(arr isa typeof(pt).name.wrapper)
+        E_t = eltype(pt)
+        lifted_arr = (isconcretetype(E_t) && E_t <: Number) ?
+            map(v -> _convert_leaf_target(E_t, v), arr) : arr
+        return view(lifted_arr, new_inds...)
+    end
     lifted_parent = _lift_to_dual_p(pt, arr, st)
     return view(lifted_parent, new_inds...)
 end
