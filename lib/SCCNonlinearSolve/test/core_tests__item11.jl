@@ -156,10 +156,10 @@ end
     @test init(bad_prob, NewtonRaphson(; autodiff = AutoForwardDiff())).u ≈ [1.5]
 
     # One step on a negative-slope linear residual forces a Jacobian-based corrector.
-    bad_linear(x::Float64, λ) = -2 * (x - (2 - λ / 2))
-    bad_linear(x, λ) = throw(ArgumentError("dual seen"))
-    Hlinear(u, p, λ) = [bad_linear(u[1], λ)]
-    block = SciMLBase.HomotopyProblem(Hlinear, [-3.0]; maxiters = 1)
+    bad_linear(x::Float64) = -2 * (x - 1.5)
+    bad_linear(x) = throw(ArgumentError("dual seen"))
+    Hlinear(u, p, λ) = [bad_linear(u[1])]
+    block = SciMLBase.HomotopyProblem(Hlinear, [-3.0]; λspan = (0.0, 0.0), maxiters = 1)
     linear_prob = make_init_problem((block,), (Returns(nothing),))
     @test init(linear_prob, NewtonRaphson(; autodiff = AutoFiniteDiff())).u ≈ [1.5]
     @test_throws ArgumentError("dual seen") init(linear_prob, NewtonRaphson(; autodiff = AutoForwardDiff()))
