@@ -112,8 +112,8 @@ end
     # for the next solve, `start_current` records where that solve's ladder started
     # (so wrap-around knows where the already-attempted stretch begins), and `wrapped`
     # marks that the ladder already wrapped past the end back to index 1.
-    # `deferred_u0`/`deferred_p` carry the `reinit!` arguments for the subcaches whose
-    # reinitialization was deferred until escalation reaches them.
+    # The owned `deferred_u0` snapshot and `deferred_p` carry the restart values for
+    # subcaches whose reinitialization was deferred until escalation reaches them.
     retain_best::Bool
     start_current::Int
     wrapped::Bool
@@ -157,14 +157,14 @@ end
     u0 = cache.deferred_u0
     p = cache.deferred_p
     if cache.alias_u0 || u0 !== prob.u0 || p !== prob.p
-        prob = SciMLBase.remake(prob; u0 = polyalg_child_seed(cache, u0), p)
+        prob = SciMLBase.remake(prob; u0 = Utils.maybe_unaliased(u0, false), p)
     end
     child = SciMLBase.__init(prob, cache.alg.algs[i], cache.init_args...; cache.init_kwargs...)
     args, kwargs = cache.reinit_args, cache.reinit_kwargs
     if !isempty(args) || !isempty(kwargs)
         stats = cache.stats
         counts = (stats.nf, stats.njacs, stats.nfactors, stats.nsolve, stats.nsteps)
-        InternalAPI.reinit!(child, args...; u = get_u(child), u0 = polyalg_child_seed(cache, u0), p, kwargs...)
+        reinit_polyalg_child!(cache, child, u0, p, args...; kwargs...)
         stats.nf, stats.njacs, stats.nfactors, stats.nsolve, stats.nsteps = counts
     end
     return caches[i] = child
@@ -184,17 +184,36 @@ function get_trace(cache::NonlinearSolvePolyAlgorithmCache)
 end
 
 function update_initial_values!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
-    u0 = Utils.maybe_unaliased(u0, false)
-    cache.deferred_u0, cache.deferred_p = u0, p
+    seed = snapshot_polyalg_u0!(cache, u0)
+    cache.deferred_p = p
     for subcache in getfield(cache, :caches)
-        subcache === nothing || update_initial_values!(subcache, polyalg_child_seed(cache, u0), p)
+        subcache === nothing || update_initial_values!(
+            subcache, polyalg_child_seed(cache, get_u(subcache), seed), p
+        )
     end
     cache.prob = SciMLBase.remake(cache.prob; u0, p)
     cache.stage_prepared = true
     return cache
 end
 
-@inline polyalg_child_seed(cache, u0) = cache.alias_u0 ? copy(u0) : u0
+@inline function reuse_polyalg_seed(buf, u0)
+    if typeof(buf) === typeof(u0) && ArrayInterface.ismutable(u0) && axes(buf) == axes(u0)
+        buf === u0 || copyto!(buf, u0)
+        return buf
+    end
+    return Utils.maybe_unaliased(u0, false)
+end
+
+@inline function snapshot_polyalg_u0!(cache, u0)
+    return cache.deferred_u0 = reuse_polyalg_seed(cache.deferred_u0, u0)
+end
+
+@inline polyalg_child_seed(cache, u, u0) = cache.alias_u0 ? reuse_polyalg_seed(u, u0) : u0
+
+@inline function reinit_polyalg_child!(cache, child, u0, p, args...; kwargs...)
+    u = get_u(child)
+    return InternalAPI.reinit!(child, args...; u, u0 = polyalg_child_seed(cache, u, u0), p, kwargs...)
+end
 
 function NonlinearSolveBase.get_abstol(cache::NonlinearSolvePolyAlgorithmCache)
     return NonlinearSolveBase.get_abstol(current_polyalg_subcache(cache))
@@ -259,9 +278,9 @@ function InternalAPI.reinit!(
         cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.prob.p, u0 = cache.u0,
         retain_best::Bool = false, kwargs...
     )
-    u0 = Utils.maybe_unaliased(u0, false)
-    cache.deferred_u0, cache.deferred_p = u0, p
-    cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, u0)
+    seed = snapshot_polyalg_u0!(cache, u0)
+    cache.deferred_p = p
+    cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, seed)
     cache.retain_best = retain_best
     cache.retain_count = retain_best ? cache.retain_count + 1 : 0
     retained = retain_best && 1 ≤ cache.best ≤ Utils.unwrap_val(cache.static_length)
@@ -286,15 +305,15 @@ function InternalAPI.reinit!(
         if starting_child === nothing
             current_polyalg_subcache(cache)
         else
-            InternalAPI.reinit!(starting_child; u = get_u(starting_child), p, u0 = polyalg_child_seed(cache, u0))
+            reinit_polyalg_child!(cache, starting_child, seed, p)
         end
     else
         subcache = cache.start_cache
-        InternalAPI.reinit!(subcache, args...; u = get_u(subcache), p, u0 = polyalg_child_seed(cache, u0), kwargs...)
+        reinit_polyalg_child!(cache, subcache, seed, p, args...; kwargs...)
         for (i, subcache) in enumerate(caches)
             i == cache.alg.start_index && continue
             subcache === nothing && continue
-            InternalAPI.reinit!(subcache, args...; u = get_u(subcache), p, u0 = polyalg_child_seed(cache, u0), kwargs...)
+            reinit_polyalg_child!(cache, subcache, seed, p, args...; kwargs...)
         end
         starting_child === nothing && current_polyalg_subcache(cache)
     end
@@ -313,10 +332,7 @@ function prepare_polyalg_subcache!(cache::NonlinearSolvePolyAlgorithmCache, i::I
     child = caches[i]
     child === nothing && return init_polyalg_subcache!(cache, caches, i)
     if cache.defer_reinit && i != cache.start_current
-        InternalAPI.reinit!(
-            child; u = get_u(child), p = cache.deferred_p,
-            u0 = polyalg_child_seed(cache, cache.deferred_u0)
-        )
+        reinit_polyalg_child!(cache, child, cache.deferred_u0, cache.deferred_p)
     end
     return child
 end
@@ -370,6 +386,7 @@ function SciMLBase.__init(
 
     u0 = prob.u0
     alias_u0 && (prob = SciMLBase.remake(prob; u0 = copy(u0)))
+    seed = Utils.maybe_unaliased(u0, false)
 
     init_kwargs = (;
         stats, maxtime, maxiters, internalnorm, alias, verbose,
@@ -381,7 +398,7 @@ function SciMLBase.__init(
     caches[start] = start_cache
     cache = NonlinearSolvePolyAlgorithmCache(
         alg.static_length, prob, caches, start_cache, alg, args, init_kwargs, (), (;),
-        -1, start, 0, false, false, start, false, 0, false, u0, prob.p,
+        -1, start, 0, false, false, start, false, 0, false, seed, prob.p,
         stats, 0.0, maxtime,
         ReturnCode.Default, false, maxiters, internalnorm,
         u0, alias_u0, initializealg, verbose

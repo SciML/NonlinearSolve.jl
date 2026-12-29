@@ -219,7 +219,8 @@ end
     @test sol.retcode == ReturnCode.Success
     @test (sol.u === prob.u0) == alias_u0
     if alias_u0
-        @test cache.deferred_u0 === sol.u
+        @test cache.deferred_u0 !== sol.u
+        @test cache.deferred_u0 == sol.u
     end
     reinit!(cache, sol.u; retain_best = true)
     repeated = solve!(cache)

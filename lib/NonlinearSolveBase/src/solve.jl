@@ -493,7 +493,7 @@ shares_polyalg_stats(::AbstractNonlinearAlgorithm) = false
     cache.best = cache.current
     u = if cache.alias_u0
         copyto!(cache.u0, sol.u)
-        cache.deferred_u0 = cache.u0
+        snapshot_polyalg_u0!(cache, cache.u0)
         cache.u0
     else
         sol.u
@@ -645,7 +645,7 @@ end
             retcode = child.retcode::ReturnCode.T
             if cache.alias_u0
                 copyto!(cache.u0, u)
-                cache.deferred_u0 = cache.u0
+                snapshot_polyalg_u0!(cache, cache.u0)
                 u = cache.u0
             end
             _trace = get_trace(child)::_traceType

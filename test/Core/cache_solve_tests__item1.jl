@@ -1,5 +1,6 @@
 using NonlinearSolve, SciMLBase, SymbolicIndexingInterface, Test
 using ADTypes: AutoFiniteDiff
+using LinearAlgebra: Diagonal
 using NonlinearSolveBase: get_fu, get_nsteps, get_u, refresh_residual!, solve_cache!,
     supports_deferred_residual
 
@@ -93,10 +94,43 @@ function first_rung_step_allocations(prob, alg)
 end
 
 @testset "First polyalgorithm rung steps without allocations" begin
+    function linear!(du, u, p)
+        du[1] = u[1] - p
+        return nothing
+    end
+    prob = NonlinearProblem(linear!, [1.0], 2.0)
     alg = NonlinearSolvePolyAlgorithm((NewtonRaphson(; autodiff = AutoFiniteDiff()), Broyden()))
     cache, allocations = first_rung_step_allocations(prob, alg)
     @test cache.current == alg.start_index
     @test get_nsteps(cache.start_cache) == 1
+    @test cache.retcode == ReturnCode.Success
+    @test get_u(cache) ≈ [2.0]
     @test getfield(cache, :caches)[2] === nothing
     VERSION ≥ v"1.11" && @test allocations == 0
+end
+
+function warmed_reinit_allocations(cache, seed)
+    reinit!(cache, seed)
+    return @allocated reinit!(cache, seed)
+end
+
+@testset "Polyalgorithm reuses large restart buffers" for alias_u0 in (false, true)
+    residual!(du, u, p) = (@. du = u - p; nothing)
+    jac!(J, u, p) = (fill!(J.diag, 1.0); nothing)
+    n = 4096
+    f = NonlinearFunction(residual!; jac = jac!, jac_prototype = Diagonal(ones(n)))
+    prob = NonlinearProblem(f, ones(n), 2.0)
+    newton = NewtonRaphson()
+    alg = NonlinearSolvePolyAlgorithm((newton, newton))
+    alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0)
+    cache = init(prob, alg; alias)
+    snapshot = cache.deferred_u0
+    seed = fill(3.0, n)
+    allocations = warmed_reinit_allocations(cache, seed)
+    VERSION ≥ v"1.11" && @test allocations == 0
+    @test cache.deferred_u0 === snapshot
+    @test snapshot !== seed && snapshot !== prob.u0 && snapshot !== get_u(cache)
+    @test snapshot == get_u(cache) == seed
+    @test all(==(1.0), get_fu(cache))
+    @test getfield(cache, :caches)[2] === nothing
 end
