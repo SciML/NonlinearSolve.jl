@@ -183,7 +183,7 @@ function internal_static_solve(
         prob, alg, res.x, res.fx; retcode = ReturnCode.Success
     )
 
-    xo, fo, δx = res.x, res.fx, res.δx
+    xo, fo, δx, U, Vᵀ = res.x, res.fx, res.δx, res.U, res.Vᵀ
 
     for i in 1:(maxiters - NLBUtils.unwrap_val(alg.threshold))
         if ls_cache === nothing
@@ -269,7 +269,7 @@ end
             # Termination Check
             maximum(abs, fx) ≤ abstol && return true, (; x, fx, δx)
 
-            return false, (; x, fx, δx)
+            return false, (; x, fx, δx, U, Vᵀ)
         end
     )
     return Expr(:block, calls...)

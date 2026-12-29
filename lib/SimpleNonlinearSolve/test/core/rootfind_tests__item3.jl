@@ -63,3 +63,24 @@ end
         @test maximum(abs, f(sol.u, 0.2)) ≤ 1.0e-8
     end
 end
+
+@testset "SimpleLimitedMemoryBroyden static update history" begin
+    u0 = @SVector[
+        1.5931459992967048, 0.5629489409468937,
+        1.5867473814408304, 0.31593019059258665,
+    ]
+    histories = Vector{Vector{Vector{Float64}}}()
+    for u in (u0, Vector(u0))
+        history = Vector{Float64}[]
+        f(x, p) = (push!(history, Vector(x)); sin.(x) .- p)
+        solve(
+            NonlinearProblem{false}(f, u, 0.2),
+            SimpleLimitedMemoryBroyden(; threshold = 2, alpha = 1.0);
+            abstol = 1.0e-8, maxiters = 1000
+        )
+        push!(histories, history)
+    end
+    for i in 1:5
+        @test histories[1][i] ≈ histories[2][i]
+    end
+end
