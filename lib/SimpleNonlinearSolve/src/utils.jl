@@ -289,8 +289,17 @@ function simple_solution(
         prob, alg, x, fx, x_sol, fx_sol, retcode, solved;
         failure_retcode = ReturnCode.MaxIters
     )
+    if !ReactantCore.within_compile()
+        if solved::Bool
+            code = ifelse(retcode == ReturnCode.Default, ReturnCode.Success, retcode)::ReturnCode.T
+            return SciMLBase.build_solution(prob, alg, x_sol, fx_sol; retcode = code)
+        end
+        return SciMLBase.build_solution(
+            prob, alg, x, fx; retcode = failure_retcode::ReturnCode.T
+        )
+    end
     # `solved` may not infer when the Jacobian type is only known at run time; the results
-    # have the types of their inputs on both the host and the traced path.
+    # have the types of their inputs on the traced path.
     retcode = ifelse(
         solved,
         ifelse(retcode == ReturnCode.Default, ReturnCode.Success, retcode),

@@ -214,6 +214,108 @@ end
     @test Array(value) == Float32[2]
 end
 
+mutable struct TargetKey
+    id::Int
+end
+
+@testset "Compiled Newton preserves shared host parameter identity: shared = $shared" for shared in (true, false)
+    f_tag(u, p) = u .- (p.a === p.b ? p.target : p.target .+ 8.0f0)
+    jac_tag(u, p) = Diagonal(one.(u))
+    function tagged_solve(u, target, ::Val{is_shared}) where {is_shared}
+        key = TargetKey(1)
+        p = (; a = key, b = is_shared ? key : TargetKey(1), target)
+        prob = NonlinearProblem(NonlinearFunction{false}(f_tag; jac = jac_tag), u, p)
+        sol = solve(prob, NewtonRaphson(; jacobian_reuse = false))
+        return sol.u, sol.resid, sol.retcode, f_tag(sol.u, p)
+    end
+    u, target = Float32[1], Float32[2]
+    host_u, host_resid, host_code, host_fresh = tagged_solve(u, target, Val(shared))
+    comp_u, comp_resid, comp_code, comp_fresh = Reactant.@jit tagged_solve(
+        Reactant.to_rarray(u), Reactant.to_rarray(target), Val(shared)
+    )
+    @test host_code == comp_code == ReturnCode.Success
+    @test Array(comp_u) == host_u == (shared ? Float32[2] : Float32[10])
+    @test Array(comp_resid) == host_resid == Float32[0]
+    @test Array(comp_fresh) == host_fresh == Float32[0]
+end
+
+const HOST_NODE_CONSTRUCTIONS = Ref(0)
+
+mutable struct CountedHostNode
+    left::Union{Nothing, CountedHostNode}
+    right::Union{Nothing, CountedHostNode}
+    function CountedHostNode(left, right)
+        HOST_NODE_CONSTRUCTIONS[] += 1
+        return new(left, right)
+    end
+end
+
+@testset "Dealiasing retains shared host graphs without constructing copies" begin
+    function build_host_dag(depth)
+        node = CountedHostNode(nothing, nothing)
+        for _ in 1:depth
+            node = CountedHostNode(node, node)
+        end
+        return node
+    end
+    function copy_host_dag(node, u)
+        copied_node, copied_u = NonlinearSolveBase.dealias_traced!((node, u))
+        copied_u .+= 1
+        return copied_node === node, copied_node.left === copied_node.right,
+            HOST_NODE_CONSTRUCTIONS[], copied_u, u
+    end
+    dag = build_host_dag(16)
+    HOST_NODE_CONSTRUCTIONS[] = 0
+    same_root, same_children, constructions, updated, original = Reactant.@jit copy_host_dag(
+        dag, Reactant.to_rarray(Float32[2])
+    )
+    @test Bool(same_root)
+    @test Bool(same_children)
+    @test Int(constructions) == 0
+    @test Array(updated) == Float32[3]
+    @test Array(original) == Float32[2]
+end
+
+mutable struct LinkNode
+    next::Any
+    value::Any
+end
+
+@testset "Dealiasing handles host-only and mixed cycles" begin
+    function copy_host_cycle(u)
+        a = LinkNode(nothing, 1)
+        b = LinkNode(a, 2)
+        a.next = b
+        ca, cb, cu = NonlinearSolveBase.dealias_traced!((a, b, u))
+        cu .+= 1
+        return ca === a, cb === b, cu, u
+    end
+    function copy_mixed_cycle(u)
+        a = LinkNode(nothing, u)
+        b = LinkNode(a, nothing)
+        a.next = b
+        cb, ca = NonlinearSolveBase.dealias_traced!((b, a))
+        ca.value .+= 1
+        return cb !== b, ca !== a, cb.next === ca && ca.next === cb,
+            a.next === b && b.next === a, ca.value, a.value
+    end
+    same_a, same_b, cu, orig_u = Reactant.@jit copy_host_cycle(Reactant.to_rarray(Float32[2]))
+    @test Bool(same_a)
+    @test Bool(same_b)
+    @test Array(cu) == Float32[3]
+    @test Array(orig_u) == Float32[2]
+
+    diff_b, diff_a, copied_link, orig_link, updated, original = Reactant.@jit copy_mixed_cycle(
+        Reactant.to_rarray(Float32[2])
+    )
+    @test Bool(diff_b)
+    @test Bool(diff_a)
+    @test Bool(copied_link)
+    @test Bool(orig_link)
+    @test Array(updated) == Float32[3]
+    @test Array(original) == Float32[2]
+end
+
 f(u, p) = u .* u .- p
 jac(u, p) = reshape(2 .* u, :, 1) .* Float32[1 0; 0 1]
 nonlinear_function = NonlinearFunction(f; jac)

@@ -21,15 +21,19 @@ maybe_traced(x) = ReactantCore.within_compile() ? ReactantCore.promote_to_traced
     dealias_traced!(x)
 
 Copy traced arrays and scalars reachable from `x` so independent loop-carried paths
-have separate values. Cyclic references retain their links. If a mutable type has no
+have separate values. Cyclic references retain their links. Subgraphs with no traced
+descendants are returned unchanged. If a mutable type has no
 constructor that can restore its const fields, those fields use the alias relationships
 of `deepcopy`.
 """
 function dealias_traced!(x)
     ReactantCore.within_compile() || return x
     scalar = typejoin(typeof(maybe_traced(false)), typeof(maybe_traced(0)))
+    scan = _TracedScan(IdDict{Any, Bool}(), IdDict{Any, Int}(), Any[], Bool[], 0)
+    _, traced = _scan_traced!(x, scalar, scan)
+    traced || return x
     copies = _DealiasCopies(IdDict{Any, _DealiasCopy}(), _DealiasCopy[])
-    y = _dealias_traced!(x, scalar, copies)
+    y = _dealias_traced!(x, scalar, copies, scan.has_traced)
     haskey(copies.by_source, x) && return y
     return _publish_dealiased!(x, y, scalar)
 end
@@ -136,15 +140,91 @@ function _reuse_dealias_copy!(copies, entry)
     return entry.value
 end
 
-function _dealias_traced!(x, scalar, copies)
+mutable struct _TracedScan
+    has_traced::IdDict{Any, Bool}
+    on_stack::IdDict{Any, Int}
+    stack_objs::Vector{Any}
+    stack_traced::Vector{Bool}
+    next_index::Int
+end
+
+function _is_traced_leaf(x, scalar)
+    return x isa scalar || (x isa DenseArray && !(x isa Array) && eltype(x) <: scalar)
+end
+
+function _is_host_leaf(x, scalar)
+    if x isa Array
+        return isbitstype(eltype(x))
+    elseif x isa DenseArray
+        return !(eltype(x) <: scalar)
+    end
+    return isbits(x) || x isa Union{Type, Module, AbstractString, Symbol} ||
+        isempty(fieldnames(typeof(x)))
+end
+
+# Tarjan SCC reachability marks every reachable object with a traced descendant.
+function _scan_traced!(x, scalar, scan::_TracedScan)
+    _is_traced_leaf(x, scalar) && return 0, true
+    _is_host_leaf(x, scalar) && return 0, false
+    cached = get(scan.has_traced, x, nothing)
+    cached !== nothing && return 0, cached
+    stack_idx = get(scan.on_stack, x, 0)
+    stack_idx != 0 && return stack_idx, false
+
+    idx = scan.next_index += 1
+    low = idx
+    traced = false
+    scan.on_stack[x] = idx
+    push!(scan.stack_objs, x)
+    stack_pos = length(scan.stack_objs)
+    push!(scan.stack_traced, false)
+
+    if x isa Array
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            child_low, child_traced = _scan_traced!(x[i], scalar, scan)
+            if child_low != 0 && child_low < low
+                low = child_low
+            end
+            traced |= child_traced
+        end
+    else
+        for i in 1:nfields(x)
+            isdefined(x, i) || continue
+            child_low, child_traced = _scan_traced!(getfield(x, i), scalar, scan)
+            if child_low != 0 && child_low < low
+                low = child_low
+            end
+            traced |= child_traced
+        end
+    end
+
+    scan.stack_traced[stack_pos] = traced
+    if low == idx
+        scc_traced = traced
+        for i in stack_pos:length(scan.stack_objs)
+            scc_traced |= scan.stack_traced[i]
+        end
+        while length(scan.stack_objs) >= stack_pos
+            obj = pop!(scan.stack_objs)
+            pop!(scan.stack_traced)
+            delete!(scan.on_stack, obj)
+            scan.has_traced[obj] = scc_traced
+        end
+        return 0, scc_traced
+    end
+    return low, traced
+end
+
+function _dealias_traced!(x, scalar, copies, has_traced)
     x isa scalar && return oftype(x, x + zero(x))
     if x isa Array
-        isbitstype(eltype(x)) && return x
+        get(has_traced, x, false) || return x
         haskey(copies.by_source, x) && return _reuse_dealias_copy!(copies, copies.by_source[x])::typeof(x)
         entry = _start_dealias_copy!(copies, x, copy(x))
         for i in eachindex(x)
             isassigned(x, i) || continue
-            value = _dealias_traced!(x[i], scalar, copies)
+            value = _dealias_traced!(x[i], scalar, copies, has_traced)
             entry.value[i] = value
         end
         return _finish_dealias_copy!(copies, entry)::typeof(x)
@@ -152,16 +232,15 @@ function _dealias_traced!(x, scalar, copies)
         eltype(x) <: scalar || return x
         return oftype(x, x .+ zero(eltype(x)))
     end
-    (isbits(x) || x isa Union{Type, Module, AbstractString, Symbol}) && return x
+    get(has_traced, x, false) || return x
     T = typeof(x)
     names = fieldnames(T)
-    isempty(names) && return x
     if ismutable(x)
         haskey(copies.by_source, x) && return _reuse_dealias_copy!(copies, copies.by_source[x])::T
         if _is_scalar_ref(x)
             entry = _start_dealias_copy!(copies, x, Ref{eltype(T)}())
             if isassigned(x)
-                value = _dealias_traced!(x[], scalar, copies)
+                value = _dealias_traced!(x[], scalar, copies, has_traced)
                 entry.value[] = value
             end
             return _finish_dealias_copy!(copies, entry)::T
@@ -171,20 +250,20 @@ function _dealias_traced!(x, scalar, copies)
         values = map(names) do name
             isdefined(x, name) || return nothing
             field = getfield(x, name)
-            return isconst(T, name) ? _dealias_traced!(field, scalar, copies) : field
+            return isconst(T, name) ? _dealias_traced!(field, scalar, copies, has_traced) : field
         end
         if entry.value === nothing
             entry.value = _construct_mutable_shell(x, names, values)
         end
         for name in names
             (isdefined(x, name) && !isconst(T, name)) || continue
-            value = _dealias_traced!(getfield(x, name), scalar, copies)
+            value = _dealias_traced!(getfield(x, name), scalar, copies, has_traced)
             setfield!(entry.value, name, value)
         end
         return _finish_dealias_copy!(copies, entry)::T
     end
     fields = map(name -> getfield(x, name), names)
-    values = map(field -> _dealias_traced!(field, scalar, copies), fields)
+    values = map(field -> _dealias_traced!(field, scalar, copies, has_traced), fields)
     values === fields && return x
     x isa Tuple && return values
     x isa NamedTuple && return NamedTuple{names}(values)

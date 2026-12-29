@@ -135,3 +135,29 @@ end
     @test sol.u == [Int32(0) // Int32(1)]
     @test sol.resid == [Int32(0) // Int32(1)]
 end
+
+@testset "SimpleNewtonRaphson preserves mixed-precision safe-best result" begin
+    prob = NonlinearProblem(
+        NonlinearFunction{false}((u, p) -> Float64(u) - 1; jac = (u, p) -> 1.0),
+        0.5f0
+    )
+    sol = solve(
+        prob, SimpleNewtonRaphson();
+        termination_condition = AbsNormSafeBestTerminationMode(abs)
+    )
+    @test sol.retcode == ReturnCode.Success
+    @test sol.u === 1.0f0
+    @test sol.resid === 0.0
+
+    prob_resid = NonlinearProblem(
+        NonlinearFunction{false}((u, p) -> u - 1; jac = (u, p) -> 1.0),
+        0.5f0
+    )
+    sol_resid = solve(
+        prob_resid, SimpleNewtonRaphson();
+        termination_condition = AbsNormSafeBestTerminationMode(abs)
+    )
+    @test sol_resid.retcode == ReturnCode.Success
+    @test sol_resid.u === 1.0f0
+    @test sol_resid.resid === 0.0f0
+end
