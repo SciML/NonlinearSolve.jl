@@ -44,8 +44,13 @@ struct ParameterDespecializationWrapper
     f::Any
 end
 
-function (f::ParameterDespecializationWrapper)(args...)
-    return SciMLBase.invoke_with_despecialized_parameters(f.f, args)
+# `f.f` is untyped, so this runs one dynamic dispatch per residual call. Unwrapping the
+# parameters first keeps it to that one: passing `args` on as a tuple would box it.
+function (f::ParameterDespecializationWrapper)(args::Vararg{Any, N}) where {N}
+    # These signatures were built for the wrapped parameters.
+    f.f isa Union{AutoSpecializeCallable, FunctionWrappersWrappers.FunctionWrappersWrapper} &&
+        return f.f(args...)
+    return f.f(map(SciMLBase.unwrap_parameters, args)...)
 end
 
 SciMLBase.unwrapped_f(f::ParameterDespecializationWrapper) = SciMLBase.unwrapped_f(f.f)
