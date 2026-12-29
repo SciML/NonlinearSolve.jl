@@ -274,7 +274,7 @@ end
 trust_region_dual_step(J, fx::Dual) = J \ fx
 
 function trust_region_dual_step(J, fx::AbstractVector{<:Dual{Tag, V, N}}) where {Tag, V, N}
-    rhs = [ForwardDiff.partials(f)[i] for f in fx, i in 1:N]
+    rhs = [f.partials[i] for f in fx, i in 1:N]
     partials = J \ rhs
     return [Dual{Tag}(zero(V), ntuple(i -> partials[j, i], Val(N))) for j in axes(partials, 1)]
 end
