@@ -117,12 +117,20 @@ end
         end
 
         @bb @. x = xo + α * δx
+        if ls_cache !== nothing
+            @bb @. δx *= α
+        end
         fx = NLBUtils.evaluate_f!!(prob, fx, x)
         @bb @. δf = fx - fo
 
         # Termination Checks
         solved, retcode, fx_sol, x_sol = Utils.check_termination(tc_cache, fx, x, xo, prob)
         solved && return SciMLBase.build_solution(prob, alg, x_sol, fx_sol; retcode)
+
+        # Remove the overwritten correction before forming the secant update.
+        if i > η
+            selectdim(U, 2, mod1(i, η)) .= zero(eltype(U))
+        end
 
         Uₚ = selectdim(U, 2, 1:min(η, i - 1))
         Vᵀₚ = selectdim(Vᵀ, 1, 1:min(η, i - 1))
@@ -194,11 +202,17 @@ function internal_static_solve(
         end
 
         x = xo + α * δx
+        if ls_cache !== nothing
+            δx = α * δx
+        end
         fx = NLBUtils.evaluate_f!!(prob, fx, x)
         δf = fx - fo
 
         maximum(abs, fx) ≤ abstol &&
             return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)
+
+        # The unrolled stage fills the buffer before this loop.
+        U = Base.setindex(U, zero(U[1]), mod1(i, NLBUtils.unwrap_val(alg.threshold)))
 
         vᵀ = NLBUtils.restructure(x, rmatvec!!(U, Vᵀ, vec(δx), init_α))
         mvec = NLBUtils.restructure(x, matvec!!(U, Vᵀ, vec(δf), init_α))
@@ -239,6 +253,9 @@ end
                     α = ls_sol.step_size # Ignores the return code for now
                 end
                 x = xo .+ α .* δx
+                if ls_cache !== nothing
+                    δx = α .* δx
+                end
                 fx = prob.f(x, prob.p)
                 δf = fx - fo
 
@@ -276,40 +293,40 @@ end
 end
 
 function rmatvec!!(y, xᵀU, U, Vᵀ, x)
-    # xᵀ × (-I + UVᵀ)
+    # xᵀ × (I + UVᵀ)
     η = size(U, 2)
     if η == 0
-        @bb @. y = -x
+        @bb @. y = x
         return y
     end
     x_ = vec(x)
     xᵀU_ = view(xᵀU, 1:η)
     @bb xᵀU_ = transpose(U) × x_
     @bb y = transpose(Vᵀ) × vec(xᵀU_)
-    @bb @. y -= x
+    @bb @. y += x
     return y
 end
 
-rmatvec!!(::Nothing, Vᵀ, x, init_α) = -x .* init_α
-rmatvec!!(U, Vᵀ, x, init_α) = fast_mapTdot(fast_mapdot(x, U), Vᵀ) .- x .* init_α
+rmatvec!!(::Nothing, Vᵀ, x, init_α) = x .* init_α
+rmatvec!!(U, Vᵀ, x, init_α) = fast_mapTdot(fast_mapdot(x, U), Vᵀ) .+ x .* init_α
 
 function matvec!!(y, Vᵀx, U, Vᵀ, x)
-    # (-I + UVᵀ) × x
+    # (I + UVᵀ) × x
     η = size(U, 2)
     if η == 0
-        @bb @. y = -x
+        @bb @. y = x
         return y
     end
     x_ = vec(x)
     Vᵀx_ = view(Vᵀx, 1:η)
     @bb Vᵀx_ = Vᵀ × x_
     @bb y = U × vec(Vᵀx_)
-    @bb @. y -= x
+    @bb @. y += x
     return y
 end
 
-@inline matvec!!(::Nothing, Vᵀ, x, init_α) = -x .* init_α
-@inline matvec!!(U, Vᵀ, x, init_α) = fast_mapTdot(fast_mapdot(x, Vᵀ), U) .- x .* init_α
+@inline matvec!!(::Nothing, Vᵀ, x, init_α) = x .* init_α
+@inline matvec!!(U, Vᵀ, x, init_α) = fast_mapTdot(fast_mapdot(x, Vᵀ), U) .+ x .* init_α
 
 function fast_mapdot(x::SVector{S1}, Y::SVector{S2, <:SVector{S1}}) where {S1, S2}
     return map(Base.Fix1(dot, x), Y)
