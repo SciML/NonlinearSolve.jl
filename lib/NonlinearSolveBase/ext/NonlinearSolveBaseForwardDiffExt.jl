@@ -977,6 +977,52 @@ _leaf_target_dual(::StripDual{D}) where {D} = D
 _leaf_target_dual(::RetagDual{T, D}) where {T, D} = D
 _leaf_target_dual(::Any) = nothing
 
+function _subarray_shape(template::SubArray, p_size::Tuple)
+    t_inds = template.indices
+    parent_dims = Int[]
+    new_inds = Vector{Any}(undef, length(t_inds))
+    k = 1
+    for i in eachindex(t_inds)
+        idx = t_inds[i]
+        if idx isa Int
+            push!(parent_dims, 1)
+            new_inds[i] = 1
+        elseif idx isa AbstractVector{<:CartesianIndex}
+            sz = p_size[k]
+            k += 1
+            N = length(eltype(idx))
+            push!(parent_dims, sz)
+            for _ in 2:N
+                push!(parent_dims, 1)
+            end
+            new_inds[i] = convert(
+                typeof(idx),
+                [CartesianIndex(j, ntuple(_ -> 1, Val(N - 1))...) for j in 1:sz],
+            )
+        else
+            sz = p_size[k]
+            k += 1
+            push!(parent_dims, sz)
+            new_inds[i] = if nameof(typeof(idx)) === :Slice
+                (:)
+            elseif idx isa Base.OneTo
+                convert(typeof(idx), Base.OneTo(sz))
+            elseif idx isa UnitRange
+                convert(typeof(idx), 1:sz)
+            elseif idx isa StepRange
+                convert(typeof(idx), 1:1:sz)
+            elseif idx isa AbstractUnitRange && idx == axes(parent(template), i)
+                (:)
+            elseif idx isa AbstractVector
+                convert(typeof(idx), collect(1:sz))
+            else
+                1:sz
+            end
+        end
+    end
+    return parent_dims, new_inds
+end
+
 function _map_subarray(g::G, x::SubArray, state) where {G}
     _static_dual_type(x) === Any && !_has_duals(x) && return x
     p = parent(x)
@@ -1000,8 +1046,9 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                         st.imm_memo[imm_key] = (x, false)
                         return x
                     end
-                    cyc_parent = similar(Array{Real <: eltype(x) ? eltype(x) : Any}, axes(x))
-                    out_cyc = view(cyc_parent, ntuple(_ -> (:), ndims(cyc_parent))...)
+                    parent_dims, new_inds = _subarray_shape(x, size(x))
+                    cyc_parent = similar(Array{Real <: eltype(x) ? eltype(x) : Any}, parent_dims...)
+                    out_cyc = view(cyc_parent, new_inds...)
                     st.changes += 1
                     st.imm_memo[imm_key] = (out_cyc, true)
                     return out_cyc
@@ -1028,7 +1075,7 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 if cached_after !== nothing
                     out_c = cached_after[1]
                     out_c === x && return x
-                    _fill_array!(parent(out_c), tmp, x)
+                    _fill_array!(out_c, tmp, x)
                     return out_c
                 end
             end
@@ -1039,7 +1086,10 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 return x
             end
             out_arr = Real <: eltype(x) ? tmp : _narrow_array(tmp, tmp, _strip_type(g, eltype(x)))
-            out = view(out_arr, ntuple(_ -> (:), ndims(out_arr))...)
+            parent_dims, new_inds = _subarray_shape(x, size(out_arr))
+            out_parent = Tuple(parent_dims) == size(out_arr) ? out_arr :
+                reshape(out_arr, parent_dims...)
+            out = view(out_parent, new_inds...)
             st.changes += 1
             imm_key !== nothing && (st.imm_memo[imm_key] = (out, true))
             return out
@@ -3273,48 +3323,48 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
             !(parent(template) isa StaticArray && size(parent(p)) != size(parent(template)))
         return view(_lift_to_dual_p(parent(template), parent(p), st), p.indices...)
     end
-    t_inds = template.indices
-    parent_dims = Int[]
-    new_inds = Vector{Any}(undef, length(t_inds))
-    k = 1
-    for i in eachindex(t_inds)
-        idx = t_inds[i]
-        if idx isa Int
-            push!(parent_dims, 1)
-            new_inds[i] = 1
-        else
-            sz = size(p, k)
-            k += 1
-            push!(parent_dims, sz)
-            new_inds[i] = if idx isa Base.OneTo
-                convert(typeof(idx), Base.OneTo(sz))
-            elseif idx isa UnitRange
-                convert(typeof(idx), 1:sz)
-            elseif idx isa StepRange
-                convert(typeof(idx), 1:1:sz)
-            elseif idx isa AbstractUnitRange && idx == axes(parent(template), i)
-                (:)
-            elseif idx isa AbstractVector
-                convert(typeof(idx), collect(1:sz))
-            else
-                1:sz
+    parent_dims, new_inds = _subarray_shape(template, size(p))
+    pt = parent(template)
+    if pt isa Array && !(isconcretetype(eltype(pt)) && eltype(pt) <: Number)
+        out_parent = Array{eltype(pt)}(undef, parent_dims...)
+        out = view(out_parent, new_inds...)
+        if ismutable(p)
+            st.memo[(typeof(template), p)] = out
+        elseif !isbitstype(typeof(p))
+            imm_key = _imm_key!(st.slot, p, st.intern)
+            if imm_key !== nothing
+                push!(st.imm_roots, st.slot[])
+                st.slot[] = nothing
+                st.imm_memo[(typeof(template), imm_key)] = out
             end
         end
+        same_size = size(template) == size(p)
+        t_iters = same_size ? eachindex(template) : Iterators.repeated(firstindex(template))
+        for (idx_t, idx_out, idx_p) in zip(t_iters, eachindex(out), eachindex(p))
+            isassigned(p, idx_p) || continue
+            has_pos = same_size && isassigned(template, idx_t)
+            out[idx_out] = _lift_array_elem(template, idx_t, has_pos, p[idx_p], eltype(pt), st)
+        end
+        return out
     end
-    pt = parent(template)
-    arr = if pt isa StaticArray && Tuple(parent_dims) != size(pt)
+    if pt isa StaticArray && Tuple(parent_dims) != size(pt)
+        use_inds = size(p) == size(template) ? template.indices : new_inds
         buf = if isconcretetype(eltype(p)) && eltype(p) <: Number
             zeros(eltype(p), size(pt)...)
         elseif isconcretetype(eltype(pt)) && eltype(pt) <: Number
             fill(zero(eltype(pt)), size(pt)...)
         else
-            fill!(Array{Any}(undef, size(pt)...), zero(first(pt)))
+            tmp_buf = Array{Any}(undef, size(pt)...)
+            for j in eachindex(pt)
+                tmp_buf[j] = _strip_duals(pt[j])
+            end
+            tmp_buf
         end
-        copyto!(view(buf, new_inds...), p)
-        buf
-    else
-        reshape(collect(p), parent_dims...)
+        copyto!(view(buf, use_inds...), p)
+        lifted_parent = _lift_to_dual_p(pt, buf, st)
+        return view(lifted_parent, use_inds...)
     end
+    arr = reshape(collect(p), parent_dims...)
     lifted_parent = _lift_to_dual_p(pt, arr, st)
     return view(lifted_parent, new_inds...)
 end
@@ -3753,6 +3803,9 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         if length(p) == 1 && iszero(step(p))
             return StepRange{E, S}(s_v, one(S), s_v)
         end
+        if isempty(p) && iszero(step(p))
+            return StepRange{E, S}(s_v, one(S), s_v - oneunit(s_v))
+        end
         st_v = convert(S, step(p))
         e_v = convert(E, last(p))
         e_pad = (
@@ -3776,6 +3829,16 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             ismutable(p) && ismutable(out) && (st.memo[(T, p)] = out)
             return out
         elseif p isa AbstractArray
+            if template isa StaticArray && isconcretetype(T) && size(template) == size(p)
+                vals = ntuple(length(template)) do i
+                    tv = template[i]
+                    pv = p[i]
+                    (pv isa typeof(tv) || _lift_compatible(tv, pv)) ?
+                        _lift_to_dual_p(tv, pv, st) :
+                        _lift_array_elem(template, i, true, pv, eltype(T), st)
+                end
+                return T(vals)
+            end
             if ismutable(p) && ArrayInterface.can_setindex(p)
                 out = similar(p, eltype(T))
                 st.memo[(T, p)] = out
@@ -3923,7 +3986,7 @@ function InternalAPI.reinit!(
             ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
         )
     end
-    if has_p_tag && !_has_duals(cache.p)
+    if has_p_tag && !_has_tag_in_container(cache.dual, cache.p) && !(p isa typeof(cache.p))
         throw(
             ArgumentError(
                 lazy"cannot reinitialize a cache initialized with primal parameters of type $(typeof(cache.p)) using Dual-valued parameters of type $(typeof(p))"
@@ -3947,6 +4010,10 @@ function InternalAPI.reinit!(
         d_strip isa Dual ?
             (GC.@preserve dual_p _map_duals(StripDual{typeof(d_strip)}(), dual_p)) :
             dual_p
+    end
+    if cache.values_p isa SubArray && values_p isa SubArray &&
+            typeof(values_p) !== typeof(cache.values_p)
+        values_p = _lift_subarray(cache.values_p, values_p, _LiftState())
     end
     u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
     _dual_zero(u0_state) isa _UnorderableDual && throw(

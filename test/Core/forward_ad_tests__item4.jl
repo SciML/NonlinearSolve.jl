@@ -6271,3 +6271,121 @@ Base.getindex(v::_R35PackedMetaVec, i::Int) = v.store[1][i]
     solve!(c_bnd)
     @test_throws ArgumentError SciMLBase.reinit!(c_bnd; p = [dr1(5.0)])
 end
+
+@testset "R36: SubArray shape/reinit, cyclic/StaticArray/CartesianIndex lift, empty StepRange, inner-tag reinit" begin
+    struct _R36T1 end
+    struct _R36T2 end
+    D1 = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R36T1(), Float64)), Float64, 1}
+    D2 = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R36T2(), Float64)), Float64, 1}
+    d1(x, dx = 1.0) = D1(x, ForwardDiff.Partials((dx,)))
+    d2(x, dx = 1.0) = D2(x, ForwardDiff.Partials((dx,)))
+    FDExt = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+
+    # P0-1: SubArray out-of-view transitions on reinit!
+    v1 = view(Any[d1(2.0), d2(5.0)], 1:1)
+    c1 = init(NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], [1.2], v1), Broyden())
+    solve!(c1)
+    for p_new in ([4.0], view([4.0], 1:1), view(Any[d1(4.0)], 1:1))
+        SciMLBase.reinit!(c1; p = p_new)
+        s = solve!(c1)
+        @test ForwardDiff.value(s.u[1]) ≈ cbrt(4.0) atol = 1.0e-10
+        expected_dp = p_new isa AbstractArray{Any} ? 1 / (3 * cbrt(4.0)^2) : 0.0
+        @test ForwardDiff.partials(s.u[1], 1) ≈ expected_dp atol = 1.0e-10
+    end
+
+    v2 = view(Any[d1(2.0)], 1:1)
+    c2 = init(NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], [1.2], v2), Broyden())
+    solve!(c2)
+    SciMLBase.reinit!(c2; p = view(Any[d1(4.0), d2(5.0)], 1:1))
+    s2 = solve!(c2)
+    @test ForwardDiff.value(s2.u[1]) ≈ cbrt(4.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s2.u[1], 1) ≈ 1 / (3 * cbrt(4.0)^2) atol = 1.0e-10
+
+    M_s = Any[d1(2.0) d2(5.0); 1.0 2.0]
+    c3 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1]], [1.2], view(M_s, 1, 1:1)),
+        Broyden(),
+    )
+    solve!(c3)
+    SciMLBase.reinit!(c3; p = [4.0])
+    s3 = solve!(c3)
+    @test ForwardDiff.value(s3.u[1]) ≈ cbrt(4.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s3.u[1], 1) == 0.0
+
+    # P0-2: cyclic SubArray with differing index types
+    sa_t = Any[nothing]
+    sv_t = view(sa_t, 1:1)
+    sa_t[1] = (sv_t, d1(2.0))
+    sa_p = Union{Tuple{Any, Float64}, Nothing}[nothing]
+    sv_p = view(sa_p, :)
+    sa_p[1] = (sv_p, 5.0)
+    svl = FDExt._lift_to_dual_p(sv_t, sv_p)
+    @test typeof(svl) === typeof(sv_t)
+    @test svl[1][2] === d1(5.0, 0.0)
+    @test svl[1][1] === svl
+
+    # P1-3: SubArray over larger non-numeric StaticArray
+    sv_tup = view(
+        SVector{3, Tuple{D1, Float64}}((d1(2.0), 1.0), (d1(3.0), 2.0), (d1(4.0), 3.0)), 1:2,
+    )
+    ct1 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1][1], u[2]^3 - p[2][1]], [1.2, 1.5], sv_tup),
+        Broyden(),
+    )
+    solve!(ct1)
+    SciMLBase.reinit!(ct1; p = [(5.0, 1.0), (6.0, 2.0)])
+    st1 = solve!(ct1)
+    @test ForwardDiff.value(st1.u[1]) ≈ cbrt(5.0) atol = 1.0e-10
+    @test ForwardDiff.value(st1.u[2]) ≈ cbrt(6.0) atol = 1.0e-10
+    @test ForwardDiff.partials(st1.u[1], 1) == 0.0
+    @test ForwardDiff.partials(st1.u[2], 1) == 0.0
+
+    sv_any = view(
+        SVector{3, Any}((d1(2.0), 1.0), (d1(3.0), 2.0), (d1(4.0), 3.0)), 1:2,
+    )
+    ct2 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^3 - p[1][1], u[2]^3 - p[2][1]], [1.2, 1.5], sv_any),
+        Broyden(),
+    )
+    solve!(ct2)
+    SciMLBase.reinit!(ct2; p = Any[(5.0, 1.0), (6.0, 2.0)])
+    st2 = solve!(ct2)
+    @test ForwardDiff.value(st2.u[1]) ≈ cbrt(5.0) atol = 1.0e-10
+    @test ForwardDiff.value(st2.u[2]) ≈ cbrt(6.0) atol = 1.0e-10
+    @test ForwardDiff.partials(st2.u[1], 1) == 0.0
+    @test ForwardDiff.partials(st2.u[2], 1) == 0.0
+
+    # P1-4: SubArray with CartesianIndex vector indices
+    M_ci = [d1(2.0) d1(1.0); d1(1.0) d1(3.0)]
+    sv_ci = view(M_ci, [CartesianIndex(1, 1), CartesianIndex(2, 2)])
+    c_ci = init(NonlinearProblem{false}((u, p) -> u .^ 3 .- p, [1.2, 1.4], sv_ci), Broyden())
+    solve!(c_ci)
+    SciMLBase.reinit!(c_ci; p = [5.0, 6.0])
+    s_ci = solve!(c_ci)
+    @test ForwardDiff.value(s_ci.u[1]) ≈ cbrt(5.0) atol = 1.0e-10
+    @test ForwardDiff.value(s_ci.u[2]) ≈ cbrt(6.0) atol = 1.0e-10
+    @test ForwardDiff.partials(s_ci.u[1], 1) == 0.0
+    @test ForwardDiff.partials(s_ci.u[2], 1) == 0.0
+
+    # P1-5: Empty zero-step range lifted into StepRange
+    sr_t = StepRange{D1, D1}(d1(1.0), d1(0.5), d1(2.0))
+    @test isempty(FDExt._lift_to_dual_p(sr_t, LinRange(1.0, 1.0, 0)))
+    @test isempty(FDExt._lift_to_dual_p(sr_t, StepRangeLen(1.0, 0.0, 0)))
+
+    # P1-6: reinit! outer-tag Dual p into inner-tag p / outer-tag lb cache
+    struct _R36InTag end
+    struct _R36OutTag end
+    D_in = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R36InTag(), Float64)), Float64, 1}
+    D_out = ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R36OutTag(), D_in)), D_in, 1}
+    d_in = D_in(1.0, ForwardDiff.Partials((1.0,)))
+    d_out = D_out(
+        D_in(2.0, ForwardDiff.Partials((0.0,))),
+        ForwardDiff.Partials((D_in(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    prob_in = NonlinearProblem{false}(
+        (u, p) -> [u[1] - p[1]], [3.0], [d_in]; lb = [d_out], ub = [10.0],
+    )
+    c_in = init(prob_in, BoundedTrustRegion())
+    solve!(c_in)
+    @test_throws ArgumentError SciMLBase.reinit!(c_in; p = [d_out])
+end
