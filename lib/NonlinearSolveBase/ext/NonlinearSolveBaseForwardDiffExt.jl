@@ -345,7 +345,7 @@ end
 
 function _field_val_key!(
         slot::R, @nospecialize(fv), @nospecialize(F), depth::Int,
-        intern::Base.IdDict{Any, Int}, budget::B,
+        intern::Base.IdDict{Any, Int}, budget::B, parent_sizeof::Int,
     ) where {R, B <: Ref{Int}}
     budget[] -= 1
     budget[] < 0 && return _NO_IMM_KEY
@@ -354,7 +354,7 @@ function _field_val_key!(
         return isbitstype(F) ? fv : (TF, fv)
     end
     if isconcretetype(F) && isstructtype(F) && !ismutabletype(F) &&
-            fieldcount(F) > 0 && !(F <: Base.ImmutableDict)
+            fieldcount(F) > 0 && !(F <: Base.ImmutableDict) && sizeof(F) <= parent_sizeof
         depth < 32 || return _NO_IMM_KEY
         return _struct_field_key!(slot, fv, depth + 1, intern, budget)
     end
@@ -368,17 +368,18 @@ function _struct_field_key!(
     budget[] -= 1
     budget[] < 0 && return _NO_IMM_KEY
     TU = typeof(u)
+    psz = sizeof(TU)
     nf = fieldcount(TU)
     if nf == 1
         k1 = isdefined(u, 1) ?
-            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth, intern, budget) :
+            _field_val_key!(slot, getfield(u, 1), fieldtype(TU, 1), depth, intern, budget, psz) :
             _UndefField()
         k1 === _NO_IMM_KEY && return _NO_IMM_KEY
         return _intern_struct_key!(intern, (TU, k1))
     elseif nf == 2
         d1 = isdefined(u, 1)
         f1 = d1 ? getfield(u, 1) : nothing
-        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget) : _UndefField()
+        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget, psz) : _UndefField()
         k1 === _NO_IMM_KEY && return _NO_IMM_KEY
         d2 = isdefined(u, 2)
         f2 = d2 ? getfield(u, 2) : nothing
@@ -387,14 +388,14 @@ function _struct_field_key!(
         elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 2) && f2 === f1
             k1
         else
-            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget)
+            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget, psz)
         end
         k2 === _NO_IMM_KEY && return _NO_IMM_KEY
         return _intern_struct_key!(intern, (TU, k1, k2))
     elseif nf == 3
         d1 = isdefined(u, 1)
         f1 = d1 ? getfield(u, 1) : nothing
-        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget) : _UndefField()
+        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget, psz) : _UndefField()
         k1 === _NO_IMM_KEY && return _NO_IMM_KEY
         d2 = isdefined(u, 2)
         f2 = d2 ? getfield(u, 2) : nothing
@@ -403,7 +404,7 @@ function _struct_field_key!(
         elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 2) && f2 === f1
             k1
         else
-            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget)
+            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget, psz)
         end
         k2 === _NO_IMM_KEY && return _NO_IMM_KEY
         d3 = isdefined(u, 3)
@@ -415,14 +416,14 @@ function _struct_field_key!(
         elseif d2 && fieldtype(TU, 2) === fieldtype(TU, 3) && f3 === f2
             k2
         else
-            _field_val_key!(slot, f3, fieldtype(TU, 3), depth, intern, budget)
+            _field_val_key!(slot, f3, fieldtype(TU, 3), depth, intern, budget, psz)
         end
         k3 === _NO_IMM_KEY && return _NO_IMM_KEY
         return _intern_struct_key!(intern, (TU, k1, k2, k3))
     elseif nf == 4
         d1 = isdefined(u, 1)
         f1 = d1 ? getfield(u, 1) : nothing
-        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget) : _UndefField()
+        k1 = d1 ? _field_val_key!(slot, f1, fieldtype(TU, 1), depth, intern, budget, psz) : _UndefField()
         k1 === _NO_IMM_KEY && return _NO_IMM_KEY
         d2 = isdefined(u, 2)
         f2 = d2 ? getfield(u, 2) : nothing
@@ -431,7 +432,7 @@ function _struct_field_key!(
         elseif d1 && fieldtype(TU, 1) === fieldtype(TU, 2) && f2 === f1
             k1
         else
-            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget)
+            _field_val_key!(slot, f2, fieldtype(TU, 2), depth, intern, budget, psz)
         end
         k2 === _NO_IMM_KEY && return _NO_IMM_KEY
         d3 = isdefined(u, 3)
@@ -443,7 +444,7 @@ function _struct_field_key!(
         elseif d2 && fieldtype(TU, 2) === fieldtype(TU, 3) && f3 === f2
             k2
         else
-            _field_val_key!(slot, f3, fieldtype(TU, 3), depth, intern, budget)
+            _field_val_key!(slot, f3, fieldtype(TU, 3), depth, intern, budget, psz)
         end
         k3 === _NO_IMM_KEY && return _NO_IMM_KEY
         d4 = isdefined(u, 4)
@@ -457,7 +458,7 @@ function _struct_field_key!(
         elseif d3 && fieldtype(TU, 3) === fieldtype(TU, 4) && f4 === f3
             k3
         else
-            _field_val_key!(slot, f4, fieldtype(TU, 4), depth, intern, budget)
+            _field_val_key!(slot, f4, fieldtype(TU, 4), depth, intern, budget, psz)
         end
         k4 === _NO_IMM_KEY && return _NO_IMM_KEY
         return _intern_struct_key!(intern, (TU, k1, k2, k3, k4))
@@ -470,7 +471,7 @@ function _struct_field_key!(
                     getfield(u, i) === getfield(u, i - 1)
                 ks[i] = ks[i - 1]
             else
-                ki = _field_val_key!(slot, getfield(u, i), fieldtype(TU, i), depth, intern, budget)
+                ki = _field_val_key!(slot, getfield(u, i), fieldtype(TU, i), depth, intern, budget, psz)
                 ki === _NO_IMM_KEY && return _NO_IMM_KEY
                 ks[i] = ki
             end
@@ -491,7 +492,7 @@ end
     isbitstype(TU) && return nothing
     if isconcretetype(TU) && isstructtype(TU) && !ismutabletype(TU) &&
             fieldcount(TU) > 0 && !(u isa Base.ImmutableDict)
-        fk = _struct_field_key!(slot, u, 0, intern, Ref(256))
+        fk = _struct_field_key!(slot, u, 0, intern, Ref(1024))
         fk === _NO_IMM_KEY && return nothing
         slot[] = u
         return (T, fk)
@@ -622,6 +623,7 @@ const _AnyWrappedArray = Union{
     LinearAlgebra.Adjoint,
     Base.ReshapedArray,
     PermutedDimsArray,
+    SubArray,
 }
 
 @inline function _has_union_sparse_or_la_parent(p)
@@ -645,6 +647,18 @@ function _safe_stored_1d(p, k::Int)
         found, v = _sparse_vec_lookup(p, k)
         return found ? (Int8(2), v) : (Int8(0), nothing)
     elseif _is_sparse_csc(p) || p isa _AnyWrappedArray
+        if p isa SubArray
+            checkbounds(Bool, p, k) || return (Int8(-1), nothing)
+            if ndims(p) == 0
+                coords = _subarray_parent_coords(p.indices, ())
+            elseif ndims(p) == 1
+                coords = _subarray_parent_coords(p.indices, (k,))
+            else
+                ci = CartesianIndices(axes(p))[k]
+                coords = _subarray_parent_coords(p.indices, Tuple(ci))
+            end
+            return _safe_stored_coords(parent(p), coords)
+        end
         if p isa Base.ReshapedArray
             pp = parent(p)
             return ndims(pp) == 1 ? _safe_stored_1d(pp, k) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[k]))
@@ -666,6 +680,13 @@ function _safe_stored_coords(p, coords::Tuple)
     isempty(coords) && return (Int8(0), nothing)
     if length(coords) == 1
         return _safe_stored_1d(p, coords[1])
+    elseif p isa SubArray
+        if ndims(p) == 1 && length(coords) == 2
+            coords[2] == 1 || return (Int8(-1), nothing)
+            return _safe_stored_1d(p, coords[1])
+        end
+        checkbounds(Bool, p, coords...) || return (Int8(-1), nothing)
+        return _safe_stored_coords(parent(p), _subarray_parent_coords(p.indices, coords))
     elseif p isa Base.ReshapedArray
         pp = parent(p)
         lin = LinearIndices(size(p))[coords...]
@@ -762,6 +783,13 @@ function _safe_stored_entry(p, ri::Int, ci::Int)
         perm = _permuted_dims_perm(p)
         pcoords = ntuple(j -> (ri, ci)[findfirst(==(j), perm)::Int], length(perm))
         return _safe_stored_coords(parent(p), pcoords)
+    elseif p isa SubArray
+        if ndims(p) == 1
+            ci == 1 || return (Int8(-1), nothing)
+            return _safe_stored_1d(p, ri)
+        end
+        checkbounds(Bool, p, ri, ci) || return (Int8(-1), nothing)
+        return _safe_stored_coords(parent(p), _subarray_parent_coords(p.indices, (ri, ci)))
     end
     return (checkbounds(Bool, p, ri, ci) && isassigned(p, ri, ci)) ? (Int8(2), p[ri, ci]) : (Int8(-1), nothing)
 end
@@ -804,51 +832,62 @@ function _visit_la_subarray(visit::F, x::SubArray) where {F}
         if p isa LinearAlgebra.Diagonal
             d = p.diag
             for i in 1:min(m, n)
-                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i) && isassigned(d, i)) || continue
-                visit(d[i]) && return true
+                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i)) || continue
+                st_e, val = _safe_stored_1d(d, i)
+                st_e == Int8(2) && (visit(val) && return true)
             end
             return false
         elseif p isa LinearAlgebra.Bidiagonal
             dv, ev = p.dv, p.ev
             for i in 1:min(m, n)
-                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i) && isassigned(dv, i)) &&
-                    (visit(dv[i]) && return true)
+                if _in_sub_idx(ridx, i) && _in_sub_idx(cidx, i)
+                    st_e, val = _safe_stored_1d(dv, i)
+                    st_e == Int8(2) && (visit(val) && return true)
+                end
             end
             is_u = p.uplo == 'U'
             for k in eachindex(ev)
                 ri, ci = is_u ? (k, k + 1) : (k + 1, k)
-                (_in_sub_idx(ridx, ri) && _in_sub_idx(cidx, ci) && isassigned(ev, k)) &&
-                    (visit(ev[k]) && return true)
+                if _in_sub_idx(ridx, ri) && _in_sub_idx(cidx, ci)
+                    st_e, val = _safe_stored_1d(ev, k)
+                    st_e == Int8(2) && (visit(val) && return true)
+                end
             end
             return false
         elseif p isa LinearAlgebra.Tridiagonal
             dl, d, du = p.dl, p.d, p.du
             for i in eachindex(d)
-                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i) && isassigned(d, i)) &&
-                    (visit(d[i]) && return true)
+                if _in_sub_idx(ridx, i) && _in_sub_idx(cidx, i)
+                    st_e, val = _safe_stored_1d(d, i)
+                    st_e == Int8(2) && (visit(val) && return true)
+                end
             end
             for k in eachindex(dl)
-                (_in_sub_idx(ridx, k + 1) && _in_sub_idx(cidx, k) && isassigned(dl, k)) &&
-                    (visit(dl[k]) && return true)
+                if _in_sub_idx(ridx, k + 1) && _in_sub_idx(cidx, k)
+                    st_e, val = _safe_stored_1d(dl, k)
+                    st_e == Int8(2) && (visit(val) && return true)
+                end
             end
             for k in eachindex(du)
-                (_in_sub_idx(ridx, k) && _in_sub_idx(cidx, k + 1) && isassigned(du, k)) &&
-                    (visit(du[k]) && return true)
+                if _in_sub_idx(ridx, k) && _in_sub_idx(cidx, k + 1)
+                    st_e, val = _safe_stored_1d(du, k)
+                    st_e == Int8(2) && (visit(val) && return true)
+                end
             end
             return false
         elseif p isa LinearAlgebra.SymTridiagonal
             dv, ev = p.dv, p.ev
             for i in eachindex(dv)
-                (_in_sub_idx(ridx, i) && _in_sub_idx(cidx, i) && isassigned(dv, i)) &&
-                    (visit(dv[i]) && return true)
+                if _in_sub_idx(ridx, i) && _in_sub_idx(cidx, i)
+                    st_e, val = _safe_stored_1d(dv, i)
+                    st_e == Int8(2) && (visit(val) && return true)
+                end
             end
             for k in eachindex(ev)
-                if (
-                        (_in_sub_idx(ridx, k) && _in_sub_idx(cidx, k + 1)) ||
-                            (_in_sub_idx(ridx, k + 1) && _in_sub_idx(cidx, k))
-                    ) &&
-                        isassigned(ev, k)
-                    visit(ev[k]) && return true
+                if (_in_sub_idx(ridx, k) && _in_sub_idx(cidx, k + 1)) ||
+                        (_in_sub_idx(ridx, k + 1) && _in_sub_idx(cidx, k))
+                    st_e, val = _safe_stored_1d(ev, k)
+                    st_e == Int8(2) && (visit(val) && return true)
                 end
             end
             return false
@@ -1207,14 +1246,27 @@ function _alloc_cyclic_container(g::G, x::AbstractArray) where {G}
     return similar(x, _strip_type(g, eltype(x)))
 end
 
-function _narrow_array(x, tmp, ::Type{V_strip}) where {V_strip}
+function _needs_concrete_narrow(::Type{V_in}, ::Type{V_strip}) where {V_in, V_strip}
+    _is_open_scalar_type(V_in) && return false
+    V_strip === V_in && return false
+    isconcretetype(V_strip) && return false
+    V_strip === Union{} && return true
+    if V_strip isa Union
+        return _needs_concrete_narrow(V_in, V_strip.a) || _needs_concrete_narrow(V_in, V_strip.b)
+    end
+    return true
+end
+
+function _narrow_array(x, tmp, ::Type{V_strip}, ::Type{V_in} = V_strip) where {V_strip, V_in}
     R = V_strip
-    ok = true
-    for i in eachindex(x)
-        isassigned(x, i) || continue
-        if !(tmp[i] isa R)
-            ok = false
-            break
+    ok = !_needs_concrete_narrow(V_in, V_strip)
+    if ok
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            if !(tmp[i] isa R)
+                ok = false
+                break
+            end
         end
     end
     if !ok
@@ -1228,7 +1280,7 @@ function _narrow_array(x, tmp, ::Type{V_strip}) where {V_strip}
                 n += 1
             end
         end
-        R === Union{} && (R = Any)
+        R === Union{} && (R = V_strip === Union{} ? Any : V_strip)
     end
     R === eltype(tmp) && return tmp
     return _fill_array!(similar(x, R), tmp, x)
@@ -1622,9 +1674,13 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                         st.imm_memo[imm_key] = (x, false)
                         return x
                     end
-                    parent_dims, new_inds = _subarray_shape(x, size(x))
-                    cyc_parent = similar(Array{_is_open_scalar_type(eltype(x)) ? eltype(x) : Any}, parent_dims...)
-                    out_cyc = view(cyc_parent, new_inds...)
+                    out_cyc = if any(ax -> first(ax) != 1, axes(x))
+                        similar(x, _is_open_scalar_type(eltype(x)) ? eltype(x) : Any)
+                    else
+                        parent_dims, new_inds = _subarray_shape(x, size(x))
+                        cyc_parent = similar(Array{_is_open_scalar_type(eltype(x)) ? eltype(x) : Any}, parent_dims...)
+                        view(cyc_parent, new_inds...)
+                    end
                     st.changes += 1
                     st.imm_memo[imm_key] = (out_cyc, true)
                     return out_cyc
@@ -1815,13 +1871,20 @@ function _accept_custom_mapped(g, x, out)
     return typeof(out).name.wrapper === typeof(x).name.wrapper && _strip_tag_cleared(g, out)
 end
 
-function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
-    if _is_array_partition(x)
-        st = state === nothing ? _MapState() : state
-        tx = getfield(x, :x)
-        tx_new = _map_duals(g, tx, st)
-        return tx_new === tx ? x : typeof(x).name.wrapper(tx_new)
+function _map_array_partition(g::G, x, state) where {G}
+    st = state === nothing ? _MapState() : state
+    tx = getfield(x, :x)
+    c0 = st.changes
+    tx_new = _map_duals(g, tx, st)
+    if tx_new === tx && st.changes == c0
+        return x
     end
+    st.changes == c0 && (st.changes += 1)
+    return typeof(x).name.wrapper(tx_new)
+end
+
+function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
+    _is_array_partition(x) && return _map_array_partition(g, x, state)
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     if !_is_builtin_array(x)
         if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
@@ -1926,6 +1989,7 @@ function _map_duals(g::G, x::Array{Complex{D}, N}, state = nothing) where {G, D 
 end
 
 function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {G, D <: Dual}
+    _is_array_partition(x) && return _map_array_partition(g, x, state)
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     mg = _MapComplex(g)
     if !_is_builtin_array(x)
@@ -2039,6 +2103,7 @@ end
 
 function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
+    _is_array_partition(x) && return _map_array_partition(g, x, state)
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     if !_is_builtin_array(x) && !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
         sciml_out = _map_sciml(g, x, state)
@@ -2198,7 +2263,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             return x
         end
     end
-    out = _is_open_scalar_type(eltype(x)) ? tmp : _narrow_array(x, tmp, _strip_type(g, eltype(x)))
+    out = _is_open_scalar_type(eltype(x)) ? tmp : _narrow_array(x, tmp, _strip_type(g, eltype(x)), eltype(x))
     if !_is_builtin_array(x) && !_accept_custom_mapped(g, x, out)
         if is_mut
             st.memo[x] = x
@@ -2246,15 +2311,81 @@ end
     return map(v -> _map_duals(g, v, st), x)
 end
 
-function _map_nonbits_tuple(g::G, x::Tuple, st::_MapState) where {G}
-    return _imm_memo_call(st, x) do t
-        c0 = st.changes
-        out = _map_tuple_elems(g, t, st)
-        changed = st.changes != c0 ||
-            !(_static_dual_type(t) === Any && _same_elements(out, t))
-        changed && st.changes == c0 && (st.changes += 1)
-        return changed ? out : t, changed
+Base.@assume_effects :foldable function _is_deep_nonbits_tuple(::Type{T}, rem::Int = 2) where {T}
+    isbitstype(T) && return false
+    if T <: Tuple
+        isconcretetype(T) || return true
+        rem <= 0 && return true
+        for i in 1:fieldcount(T)
+            _is_deep_nonbits_tuple(fieldtype(T, i), rem - 1) && return true
+        end
+        return false
+    elseif T <: NamedTuple
+        isconcretetype(T) || return true
+        return _is_deep_nonbits_tuple(T.parameters[2], rem)
     end
+    return false
+end
+
+function _map_tuple_elems_dyn(g::G, @nospecialize(x), st::_MapState) where {G}
+    n = nfields(x)
+    vals = Vector{Any}(undef, n)
+    changed = false
+    for i in 1:n
+        v = getfield(x, i)
+        dup = 0
+        if n <= 8
+            for j in 1:(i - 1)
+                if v === getfield(x, j)
+                    dup = j
+                    break
+                end
+            end
+        elseif i > 1 && v === getfield(x, i - 1)
+            dup = i - 1
+        end
+        if dup > 0
+            vals[i] = vals[dup]
+        else
+            c_entry = st.changes
+            nv = if v isa Tuple && !isbitstype(typeof(v))
+                _map_nonbits_tuple(g, v, st)
+            elseif v isa NamedTuple && !isbitstype(typeof(v))
+                _map_nonbits_namedtuple(g, v, st)
+            else
+                _map_duals(g, v, st)
+            end
+            vals[i] = nv
+            changed |= st.changes != c_entry ||
+                ((ismutable(v) || isbitstype(typeof(v))) && nv !== v)
+        end
+    end
+    return vals, changed
+end
+
+function _map_nonbits_tuple(g::G, @nospecialize(x::Tuple), st::_MapState) where {G}
+    key = _imm_key!(st.slot, x, st.intern)
+    if key !== nothing
+        cached = get(st.imm_memo, key, nothing)
+        if cached !== nothing
+            st.slot[] = nothing
+            cached_out, cached_changed = cached
+            cached_changed && (st.changes += 1)
+            return cached_out
+        end
+        push!(st.imm_roots, st.slot[])
+        st.slot[] = nothing
+    end
+    c0 = st.changes
+    vals, changed = _map_tuple_elems_dyn(g, x, st)
+    out = if !changed
+        x
+    else
+        st.changes == c0 && (st.changes += 1)
+        Tuple(vals)
+    end
+    key !== nothing && (st.imm_memo[key] = (out, changed))
+    return out
 end
 
 function _map_duals(g::G, x::Tuple, state = nothing) where {G}
@@ -2265,7 +2396,7 @@ function _map_duals(g::G, x::Tuple, state = nothing) where {G}
         return map(v -> _map_duals(g, v, state), x)
     end
     if state === nothing
-        if D === Any || sizeof(x) > 256
+        if D === Any || sizeof(x) > 256 || _is_deep_nonbits_tuple(typeof(x))
             return _map_nonbits_tuple(g, x, _MapState())
         elseif nfields(x) > 1
             return let st = _MapState()
@@ -2274,46 +2405,51 @@ function _map_duals(g::G, x::Tuple, state = nothing) where {G}
         end
         return map(v -> _map_duals(g, v, nothing), x)
     end
-    (D === Any || sizeof(x) > 256) && return _map_nonbits_tuple(g, x, state)
+    (D === Any || sizeof(x) > 256 || _is_deep_nonbits_tuple(typeof(x))) &&
+        return _map_nonbits_tuple(g, x, state)
     return _map_tuple_elems(g, x, state)
 end
 
-function _map_nonbits_namedtuple(g::G, x::NamedTuple{names, T}, st::_MapState) where {G, names, T}
-    return _imm_memo_call(st, x) do nt
-        c0 = st.changes
-        if !isconcretetype(T)
-            n = nfields(nt)
-            vals = Vector{Any}(undef, n)
-            changed = false
-            for i in 1:n
-                v = getfield(nt, i)
-                c_entry = st.changes
-                nv = _map_duals(g, v, st)
-                vals[i] = nv
-                changed |= st.changes != c_entry ||
-                    ((ismutable(v) || isbitstype(typeof(v))) && nv !== v)
-            end
-            if !changed
-                return nt, false
-            end
-            st.changes == c0 && (st.changes += 1)
-            tv = Tuple(vals)
-            if all(i -> vals[i] isa fieldtype(typeof(nt), i), 1:n)
-                return typeof(nt)(tv), true
-            end
-            NT_stripped = _strip_type(g, typeof(nt))
-            if NT_stripped isa DataType && isconcretetype(NT_stripped) &&
-                    all(i -> vals[i] isa fieldtype(NT_stripped, i), 1:n)
-                return NT_stripped(tv), true
-            end
-            return NamedTuple{names}(tv), true
+function _map_nonbits_namedtuple(g::G, @nospecialize(x::NamedTuple), st::_MapState) where {G}
+    key = _imm_key!(st.slot, x, st.intern)
+    if key !== nothing
+        cached = get(st.imm_memo, key, nothing)
+        if cached !== nothing
+            st.slot[] = nothing
+            cached_out, cached_changed = cached
+            cached_changed && (st.changes += 1)
+            return cached_out
         end
-        out = NamedTuple{names}(_map_tuple_elems(g, Tuple(nt), st))
-        changed = st.changes != c0 ||
-            !(_static_dual_type(nt) === Any && _same_elements(out, nt))
-        changed && st.changes == c0 && (st.changes += 1)
-        return changed ? out : nt, changed
+        push!(st.imm_roots, st.slot[])
+        st.slot[] = nothing
     end
+    c0 = st.changes
+    vals, changed = _map_tuple_elems_dyn(g, x, st)
+    out = if !changed
+        x
+    else
+        st.changes == c0 && (st.changes += 1)
+        n = length(vals)
+        tv = Tuple(vals)
+        names = keys(x)
+        if !isconcretetype(typeof(x).parameters[2])
+            if all(i -> vals[i] isa fieldtype(typeof(x), i), 1:n)
+                typeof(x)(tv)
+            else
+                NT_stripped = _strip_type(g, typeof(x))
+                if NT_stripped isa DataType && isconcretetype(NT_stripped) &&
+                        all(i -> vals[i] isa fieldtype(NT_stripped, i), 1:n)
+                    NT_stripped(tv)
+                else
+                    NamedTuple{names}(tv)
+                end
+            end
+        else
+            NamedTuple{names}(tv)
+        end
+    end
+    key !== nothing && (st.imm_memo[key] = (out, changed))
+    return out
 end
 
 function _map_duals(g::G, x::NamedTuple{names, T}, state = nothing) where {G, names, T}
@@ -2328,7 +2464,7 @@ function _map_duals(g::G, x::NamedTuple{names, T}, state = nothing) where {G, na
         return _map_nonbits_namedtuple(g, x, st_dyn)
     end
     if state === nothing
-        if sizeof(x) > 256
+        if sizeof(x) > 256 || _is_deep_nonbits_tuple(typeof(x))
             return _map_nonbits_namedtuple(g, x, _MapState())
         elseif nfields(x) > 1
             return let st_top = _MapState()
@@ -2337,7 +2473,8 @@ function _map_duals(g::G, x::NamedTuple{names, T}, state = nothing) where {G, na
         end
         return map(v -> _map_duals(g, v, nothing), x)
     end
-    (D === Any || sizeof(x) > 256) && return _map_nonbits_namedtuple(g, x, state)
+    (D === Any || sizeof(x) > 256 || _is_deep_nonbits_tuple(typeof(x))) &&
+        return _map_nonbits_namedtuple(g, x, state)
     return NamedTuple{names}(_map_tuple_elems(g, Tuple(x), state))
 end
 
@@ -2384,7 +2521,8 @@ function _map_immutable_dict(g::G, d::Base.ImmutableDict, st::_MapState) where {
     else
         st.changes == c0 && (st.changes += 1)
     end
-    if !_is_open_scalar_type(V_in) && !all(e -> e[2] isa V_out, entries)
+    if !_is_open_scalar_type(V_in) &&
+            (_needs_concrete_narrow(V_in, V_out) || !all(e -> e[2] isa V_out, entries))
         V_out = _widen_entry_valtype(entries)
     end
     return _build_immutable_dict(K, V_out, entries), true
@@ -2456,9 +2594,9 @@ function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
         end
     end
     V_out = _strip_type(g, V_in)
-    if !_is_open_scalar_type(V_in) && !all(e -> e[2] isa V_out, entries)
-        V_out = isempty(entries) ? V_out :
-            _widen_entry_valtype(entries)
+    if !_is_open_scalar_type(V_in) &&
+            (_needs_concrete_narrow(V_in, V_out) || !all(e -> e[2] isa V_out, entries))
+        V_out = isempty(entries) ? V_out : _widen_entry_valtype(entries)
     end
     out = empty(x, keytype(x), V_out)
     _fill_dict!(out, entries)
@@ -4500,6 +4638,139 @@ function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T
     end
 end
 
+@inline function _inactive_zero(::Type{E}) where {E}
+    if isconcretetype(E) && E <: Number
+        return (true, zero(E))
+    elseif Float64 <: E
+        return (true, 0.0)
+    elseif Int <: E
+        return (true, 0)
+    end
+    return (false, nothing)
+end
+
+function _rewrap_lifted_parent(pt, out, st::_LiftState)
+    out isa typeof(pt) && return out
+    E_t = eltype(pt)
+    m, n = size(out)
+    ok_z, zv = _inactive_zero(E_t)
+    if pt isa LinearAlgebra.Diagonal
+        d_len = min(m, n)
+        d_vec = Vector{E_t}(undef, d_len)
+        for i in 1:d_len
+            if isassigned(out, i, i)
+                d_vec[i] = out[i, i]
+            elseif ok_z
+                d_vec[i] = zv
+            end
+        end
+        dp = d_vec isa typeof(parent(pt)) ? d_vec : _lift_to_dual_p(parent(pt), d_vec, st)
+        return LinearAlgebra.Diagonal(dp)
+    elseif pt isa LinearAlgebra.Transpose
+        t_out = Matrix{E_t}(undef, n, m)
+        for j in 1:n, i in 1:m
+            if isassigned(out, i, j)
+                v = out[i, j]
+                t_out[j, i] = v isa Number ? v : transpose(v)
+            elseif ok_z
+                t_out[j, i] = zv
+            end
+        end
+        tp = t_out isa typeof(parent(pt)) ? t_out : _lift_to_dual_p(parent(pt), t_out, st)
+        return LinearAlgebra.Transpose(tp)
+    elseif pt isa LinearAlgebra.Adjoint
+        a_out = Matrix{E_t}(undef, n, m)
+        for j in 1:n, i in 1:m
+            if isassigned(out, i, j)
+                a_out[j, i] = adjoint(out[i, j])
+            elseif ok_z
+                a_out[j, i] = zv
+            end
+        end
+        ap = a_out isa typeof(parent(pt)) ? a_out : _lift_to_dual_p(parent(pt), a_out, st)
+        return LinearAlgebra.Adjoint(ap)
+    elseif pt isa LinearAlgebra.Bidiagonal
+        d_len = min(m, n)
+        dv = Vector{E_t}(undef, d_len)
+        ev = Vector{E_t}(undef, max(d_len - 1, 0))
+        for i in 1:d_len
+            if isassigned(out, i, i)
+                dv[i] = out[i, i]
+            elseif ok_z
+                dv[i] = zv
+            end
+        end
+        is_u = pt.uplo == 'U'
+        for k in 1:max(d_len - 1, 0)
+            ri, ci = is_u ? (k, k + 1) : (k + 1, k)
+            if isassigned(out, ri, ci)
+                ev[k] = out[ri, ci]
+            elseif ok_z
+                ev[k] = zv
+            end
+        end
+        dv_p = dv isa typeof(pt.dv) ? dv : _lift_to_dual_p(pt.dv, dv, st)
+        ev_p = ev isa typeof(pt.ev) ? ev : _lift_to_dual_p(pt.ev, ev, st)
+        return LinearAlgebra.Bidiagonal(dv_p, ev_p, Symbol(pt.uplo))
+    elseif pt isa LinearAlgebra.Tridiagonal
+        d_len = min(m, n)
+        off_len = max(d_len - 1, 0)
+        dl = Vector{E_t}(undef, off_len)
+        d = Vector{E_t}(undef, d_len)
+        du = Vector{E_t}(undef, off_len)
+        for i in 1:d_len
+            if isassigned(out, i, i)
+                d[i] = out[i, i]
+            elseif ok_z
+                d[i] = zv
+            end
+        end
+        for k in 1:off_len
+            if isassigned(out, k + 1, k)
+                dl[k] = out[k + 1, k]
+            elseif ok_z
+                dl[k] = zv
+            end
+            if isassigned(out, k, k + 1)
+                du[k] = out[k, k + 1]
+            elseif ok_z
+                du[k] = zv
+            end
+        end
+        dl_p = dl isa typeof(pt.dl) ? dl : _lift_to_dual_p(pt.dl, dl, st)
+        d_p = d isa typeof(pt.d) ? d : _lift_to_dual_p(pt.d, d, st)
+        du_p = du isa typeof(pt.du) ? du : _lift_to_dual_p(pt.du, du, st)
+        return LinearAlgebra.Tridiagonal(dl_p, d_p, du_p)
+    elseif pt isa LinearAlgebra.SymTridiagonal
+        d_len = min(m, n)
+        off_len = max(d_len - 1, 0)
+        dv = Vector{E_t}(undef, d_len)
+        ev = Vector{E_t}(undef, off_len)
+        for i in 1:d_len
+            if isassigned(out, i, i)
+                dv[i] = out[i, i]
+            elseif ok_z
+                dv[i] = zv
+            end
+        end
+        for k in 1:off_len
+            if isassigned(out, k, k + 1)
+                ev[k] = out[k, k + 1]
+            elseif isassigned(out, k + 1, k)
+                ev[k] = out[k + 1, k]
+            elseif ok_z
+                ev[k] = zv
+            end
+        end
+        dv_p = dv isa typeof(pt.dv) ? dv : _lift_to_dual_p(pt.dv, dv, st)
+        ev_p = ev isa typeof(pt.ev) ? ev : _lift_to_dual_p(pt.ev, ev, st)
+        return LinearAlgebra.SymTridiagonal(dv_p, ev_p)
+    elseif pt isa _TriSymHessWrapper
+        return _wrap_tri_sym_hess(pt, _rewrap_lifted_parent(parent(pt), out, st))
+    end
+    return _lift_to_dual_p(pt, out, st)
+end
+
 function _lift_tri_sym_hess_parent(
         template::_TriSymHessWrapper,
         p::_TriSymHessWrapper,
@@ -4510,11 +4781,15 @@ function _lift_tri_sym_hess_parent(
     is_sh = template isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian} &&
         p isa Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}
     same_uplo = !is_sh || template.uplo == p.uplo
-    if same_uplo && isconcretetype(eltype(pt)) && eltype(pt) <: Number
+    E_t = eltype(pt)
+    E_p = eltype(pp)
+    if same_uplo && isconcretetype(E_t) && E_t <: Number &&
+            isconcretetype(E_p) && E_p <: Number &&
+            (E_p <: Real || E_t <: Complex) &&
+            (_dual_type(E_p) === Nothing || _dual_type(E_p) === _dual_type(E_t))
         return _lift_to_dual_p(pt, pp, st)
     end
     m, n = size(pp)
-    E_t = eltype(pt)
     if _is_sparse_csc(pp)
         rv = getfield(pp, :rowval)
         cp = getfield(pp, :colptr)
@@ -4522,13 +4797,14 @@ function _lift_tri_sym_hess_parent(
         new_cp = Vector{eltype(cp)}(undef, n + 1)
         new_rv = eltype(rv)[]
         new_nz = E_t[]
+        D_t = _dual_type(E_t)
         for col in 1:n
             new_cp[col] = length(new_rv) + 1
             for ptr in cp[col]:(cp[col + 1] - 1)
                 row = rv[ptr]
                 pv = nz[ptr]
                 if !_is_active_entry(p, row, col)
-                    if pv isa E_t
+                    if pv isa E_t && (_dual_type(typeof(pv)) === Nothing || _dual_type(typeof(pv)) === D_t)
                         push!(new_rv, row)
                         push!(new_nz, pv)
                     end
@@ -4547,17 +4823,35 @@ function _lift_tri_sym_hess_parent(
             end
         end
         new_cp[n + 1] = length(new_rv) + 1
-        return _is_sparse_csc(pt) ?
+        out_sp = _is_sparse_csc(pt) ?
             typeof(pt).name.wrapper(m, n, new_cp, new_rv, new_nz) :
             typeof(pp).name.wrapper(m, n, new_cp, new_rv, new_nz)
+        return _rewrap_lifted_parent(pt, out_sp, st)
     end
     out = Array{E_t}(undef, m, n)
+    ok_z, zv = _inactive_zero(E_t)
+    concrete_num_t = isconcretetype(E_t) && E_t <: Number
+    D_t = _dual_type(E_t)
     for j in 1:n, i in 1:m
-        isassigned(pp, i, j) || continue
-        pv = pp[i, j]
+        st_p, pv = _safe_stored_entry(pp, i, j)
         if !_is_active_entry(p, i, j)
-            # Only copy inactive entries that fit E_t; never promote them to foreign Duals.
-            pv isa E_t && (out[i, j] = pv)
+            # Only copy inactive entries that fit E_t without foreign Duals; never leave undef garbage.
+            if st_p == Int8(2) && pv isa E_t &&
+                    (_dual_type(typeof(pv)) === Nothing || _dual_type(typeof(pv)) === D_t)
+                out[i, j] = pv
+            elseif ok_z
+                out[i, j] = zv
+            end
+            continue
+        end
+        if st_p == Int8(-1)
+            concrete_num_t && (out[i, j] = zero(E_t))
+            continue
+        elseif st_p == Int8(0)
+            ok_z && (out[i, j] = zv)
+            continue
+        elseif st_p == Int8(1)
+            out[i, j] = concrete_num_t ? one(E_t) : _convert_leaf_target(E_t, 1)
             continue
         end
         ti, tj = same_uplo ? (i, j) : (j, i)
@@ -4569,7 +4863,7 @@ function _lift_tri_sym_hess_parent(
             out[i, j] = _convert_leaf_target(E_t, pv)
         end
     end
-    return out
+    return _rewrap_lifted_parent(pt, out, st)
 end
 
 function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}

@@ -7165,3 +7165,188 @@ end
     @test parent(c_ut.p)[2, 1] === 5.0
     @test ForwardDiff.value(solve!(c_ut).u[1]) ≈ 4.0 atol = 1.0e-10
 end
+
+struct _R42SciML{T}
+    v::T
+end
+SciMLStructures.isscimlstructure(::_R42SciML) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_R42SciML) = (p.v, _R42SciML, true)
+SciMLStructures.replace(::SciMLStructures.Tunable, ::_R42SciML, vals) = _R42SciML(vals)
+
+@testset "R42 regressions" begin
+    using LinearAlgebra, SparseArrays, StaticArrays, SciMLStructures
+    FDExt_r42 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    D1 = ForwardDiff.Dual{:r42_1, Float64, 1}
+    D2 = ForwardDiff.Dual{:r42_2, Float64, 1}
+    d1(x, dx = 1.0) = D1(x, ForwardDiff.Partials((dx,)))
+    d2(x, dx = 1.0) = D2(x, ForwardDiff.Partials((dx,)))
+
+    # P0-1: Concrete non-Array containers keep concrete stripped element/value types
+    f_r42_sv(u, p::Vector{<:SVector{2}}) = [u[1]^2 - p[1][1]]
+    @test ForwardDiff.derivative(4.0) do x
+        solve(NonlinearProblem{false}(f_r42_sv, [1.5], [SVector(x, one(x))]), NewtonRaphson()).u[1]
+    end ≈ 0.25 atol = 1.0e-10
+
+    f_r42_dsv(u, p::Dict{Symbol, <:SVector{2}}) = [u[1]^2 - p[:a][1]]
+    @test ForwardDiff.derivative(4.0) do x
+        solve(NonlinearProblem{false}(f_r42_dsv, [1.5], Dict(:a => SVector(x, one(x)))), NewtonRaphson()).u[1]
+    end ≈ 0.25 atol = 1.0e-10
+
+    @test FDExt_r42._strip_duals(Base.ImmutableDict(:a => SVector(d1(4.0), d1(1.0)))) isa
+        Base.ImmutableDict{Symbol, SVector{2, Float64}}
+
+    f_r42_sciml(u, p::Vector{<:_R42SciML{<:Vector{<:Real}}}) = [u[1]^2 - p[1].v[1]]
+    @test ForwardDiff.derivative(4.0) do x
+        solve(NonlinearProblem{false}(f_r42_sciml, [1.5], [_R42SciML([x])]), NewtonRaphson()).u[1]
+    end ≈ 0.25 atol = 1.0e-10
+
+    @test FDExt_r42._strip_duals([Diagonal([d1(4.0), d1(2.0)])]) isa
+        Vector{Diagonal{Float64, Vector{Float64}}}
+    @test FDExt_r42._strip_duals(Dict(:a => sparsevec([1], [d1(4.0)], 2))) isa
+        Dict{Symbol, SparseVector{Float64, Int}}
+    @test FDExt_r42._strip_duals(Union{Int, D1}[1, d1(2.0)]) isa
+        Vector{Union{Int, Float64}}
+    @test FDExt_r42._strip_duals(SVector{2, D1}[]) isa Vector{AbstractArray}
+
+    # P0-2: _lift_tri_sym_hess_parent avoids undef garbage, preserves parent wrappers,
+    # safely reads Union-eltype Diagonal, and ignores inactive foreign Duals
+    A_r42 = D1[d1(4.0) d1(1.0); d1(1.0) d1(2.0)]
+    c_r42 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], Symmetric(A_r42, :U)),
+        NewtonRaphson(),
+    )
+    solve!(c_r42)
+    reinit!(c_r42; p = Symmetric([9.0 1.0; 1.0 2.0], :L))
+    @test iszero(parent(c_r42.p)[1, 2])
+    @test ForwardDiff.value(solve!(c_r42).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    Ac_r42 = Complex{D1}[
+        Complex(d1(4.0), d1(0.0)) Complex(d1(1.0), d1(0.0))
+        Complex(d1(1.0), d1(0.0)) Complex(d1(2.0), d1(0.0))
+    ]
+    cc_r42 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - real(p[1, 1])], [1.5], Hermitian(Ac_r42, :U)),
+        NewtonRaphson(),
+    )
+    solve!(cc_r42)
+    reinit!(cc_r42; p = Hermitian([9.0 + 0.0im 1.0 + 0.0im; 1.0 + 0.0im 2.0 + 0.0im], :L))
+    @test iszero(parent(cc_r42.p)[1, 2])
+    @test ForwardDiff.value(solve!(cc_r42).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    Ad_r42 = Diagonal(D1[d1(4.0), d1(2.0)])
+    cd_r42 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], Symmetric(Ad_r42, :U)),
+        NewtonRaphson(),
+    )
+    solve!(cd_r42)
+    reinit!(cd_r42; p = Symmetric(Diagonal([9.0, 2.0]), :L))
+    @test parent(cd_r42.p) isa Diagonal{D1, Vector{D1}}
+    @test ForwardDiff.value(solve!(cd_r42).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    At_r42 = Matrix{Union{Float64, D1}}([d1(4.0) 1.0; 1.0 2.0])
+    ct_r42 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], Symmetric(transpose(At_r42), :U)),
+        NewtonRaphson(),
+    )
+    solve!(ct_r42)
+    reinit!(ct_r42; p = Symmetric(transpose([9.0 1.0; 1.0 2.0]), :U))
+    @test parent(ct_r42.p) isa Transpose{Union{Float64, D1}, Matrix{Union{Float64, D1}}}
+    @test ForwardDiff.value(solve!(ct_r42).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    Av_r42 = D1[d1(4.0) d1(1.0); d1(1.0) d1(2.0)]
+    cv_r42 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], Symmetric(view(Av_r42, 1:2, 1:2), :U)),
+        NewtonRaphson(),
+    )
+    solve!(cv_r42)
+    reinit!(cv_r42; p = Symmetric(view([9.0 1.0; 1.0 2.0], 1:2, 1:2), :L))
+    @test parent(cv_r42.p) isa SubArray
+    @test ForwardDiff.value(solve!(cv_r42).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    Au_r42 = Matrix{Union{Float64, D1}}([d1(4.0) 1.0; 0.0 2.0])
+    cu_r42 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], UpperTriangular(Au_r42)),
+        NewtonRaphson(),
+    )
+    solve!(cu_r42)
+    reinit!(cu_r42; p = UpperTriangular(Diagonal(Union{Float64, D1}[9.0, 2.0])))
+    @test ForwardDiff.value(solve!(cu_r42).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    Af_r42 = D1[d1(4.0) d1(1.0); d1(0.0) d1(2.0)]
+    cf_r42 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], Symmetric(Af_r42, :U)),
+        NewtonRaphson(),
+    )
+    solve!(cf_r42)
+    Mp_r42 = Matrix{Union{Float64, D2}}(undef, 2, 2)
+    Mp_r42[1, 1] = 9.0
+    Mp_r42[1, 2] = 1.0
+    Mp_r42[2, 1] = d2(99.0)
+    Mp_r42[2, 2] = 2.0
+    reinit!(cf_r42; p = Symmetric(Mp_r42, :U))
+    @test iszero(parent(cf_r42.p)[2, 1])
+    @test ForwardDiff.value(solve!(cf_r42).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P0-3: Nested SubArray + Union-eltype sparse/LA wrappers
+    sp_r42 = SparseMatrixCSC{Union{Float64, D1}, Int}(2, 2, [1, 2, 2], [1], Union{Float64, D1}[d1(4.0)])
+    sv_r42 = SparseVector{Union{Float64, D1}, Int}(3, [1], Union{Float64, D1}[d1(4.0)])
+    dg_r42 = Diagonal(Union{Float64, D1}[d1(4.0), 2.0])
+    bd_r42 = Bidiagonal(
+        SparseVector{Union{Float64, D1}, Int}(2, [1], Union{Float64, D1}[d1(4.0)]),
+        SparseVector{Union{Float64, D1}, Int}(1, Int[], Union{Float64, D1}[]),
+        :U,
+    )
+    for M_r42 in (
+            UpperTriangular(view(sp_r42, 1:2, 1:2)),
+            Symmetric(view(dg_r42, 1:2, 1:2), :U),
+            view(transpose(view(sp_r42, 1:2, 1:2)), 1:2, 1:2),
+            view(Symmetric(view(sp_r42, 1:2, 1:2), :U), 1:2, 1:2),
+            UpperTriangular(Diagonal(view(sv_r42, 1:2))),
+            view(bd_r42, 1:2, 1:2),
+        )
+        sol_r42 = solve(NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], M_r42), NewtonRaphson())
+        @test ForwardDiff.value(sol_r42.u[1]) ≈ 2.0 atol = 1.0e-10
+        @test ForwardDiff.partials(sol_r42.u[1], 1) ≈ 0.25 atol = 1.0e-10
+    end
+
+    # P1-1: Concrete non-isbits Tuple/NamedTuple DAGs scale without exponential blowup
+    let
+        v_r42 = [d1(3.0)]
+        t3 = (v_r42, 1)
+        for k in 1:10
+            t3 = (t3, t3, k)
+        end
+        FDExt_r42._strip_duals(t3)
+        dt_s_t3 = @elapsed s_t3 = FDExt_r42._strip_duals(t3)
+        @test dt_s_t3 < 0.5
+        @test s_t3[1] === s_t3[2]
+
+        nt3 = (; a = v_r42, b = 1)
+        for k in 1:10
+            nt3 = (; a = nt3, b = nt3, c = k)
+        end
+        FDExt_r42._strip_duals(nt3)
+        dt_s_nt3 = @elapsed s_nt3 = FDExt_r42._strip_duals(nt3)
+        @test dt_s_nt3 < 0.5
+        @test s_nt3.a === s_nt3.b
+
+        function het_dag_r42(d)
+            t = ([d1(3.0)], 0)
+            for _ in 1:d
+                t = ((t, 1), (t, 2))
+            end
+            return t
+        end
+        h15 = het_dag_r42(15)
+        FDExt_r42._strip_duals(h15)
+        dt_s_h15 = @elapsed s_h15 = FDExt_r42._strip_duals(h15)
+        @test dt_s_h15 < 0.5
+        @test s_h15[1][1] === s_h15[2][1]
+
+        h17 = het_dag_r42(17)
+        FDExt_r42._strip_duals(h17)
+        dt_s_h17 = @elapsed s_h17 = FDExt_r42._strip_duals(h17)
+        @test dt_s_h17 < 0.5
+        @test s_h17[1][1] === s_h17[2][1]
+    end
+end
