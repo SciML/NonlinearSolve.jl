@@ -84,3 +84,19 @@ allocations = cache_solve_allocations(cache, observer)
 VERSION ≥ v"1.11" && @test allocations == 0
 
 @test_throws ArgumentError solve_cache!(UnsupportedCache())
+
+function first_rung_step_allocations(prob, alg)
+    cache = init(prob, alg)
+    step!(cache)
+    reinit!(cache, prob.u0)
+    return cache, @allocated step!(cache)
+end
+
+@testset "First polyalgorithm rung steps without allocations" begin
+    alg = NonlinearSolvePolyAlgorithm((NewtonRaphson(; autodiff = AutoFiniteDiff()), Broyden()))
+    cache, allocations = first_rung_step_allocations(prob, alg)
+    @test cache.current == alg.start_index
+    @test get_nsteps(cache.start_cache) == 1
+    @test getfield(cache, :caches)[2] === nothing
+    VERSION ≥ v"1.11" && @test allocations == 0
+end

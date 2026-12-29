@@ -471,7 +471,7 @@ end
 function CommonSolve.solve!(cache::NonlinearSolvePolyAlgorithmCache)
     if cache.current == cache.alg.start_index && cache.retcode != ReturnCode.InitialFailure
         child = cache.start_cache
-        sol = solve_polyalg_subcache!(cache, child)
+        sol = CommonSolve.solve!(child)
         if SciMLBase.successful_retcode(sol) && sol.retcode != ReturnCode.StalledSuccess
             return successful_polyalg_solution!(cache, child, sol)
         end
@@ -548,14 +548,14 @@ end
     # retention wrap-around pass below.
     attempt_block = i -> quote
         $(cache_syms[i]), $(sol_syms[i]) = if $(i) == cache.alg.start_index
-            !cache.stage_seeded && cache.defer_reinit && $(i) != cache.start_current &&
+            !cache.stage_prepared && cache.defer_reinit && $(i) != cache.start_current &&
                 prepare_polyalg_subcache!(cache, $(i))
             child = cache.start_cache
-            child, start_sol === nothing ? solve_polyalg_subcache!(cache, child) : start_sol
+            child, start_sol === nothing ? CommonSolve.solve!(child) : start_sol
         else
-            child = cache.stage_seeded ? polyalg_subcache!(cache, $(i)) :
+            child = cache.stage_prepared ? polyalg_subcache!(cache, $(i)) :
                 prepare_polyalg_subcache!(cache, $(i))
-            child, solve_polyalg_subcache!(cache, child)
+            child, CommonSolve.solve!(child)
         end
         $(attempted_syms[i]) = true
         if SciMLBase.successful_retcode($(sol_syms[i])) &&
@@ -567,7 +567,7 @@ end
             $(u_result_syms[i]) = copy($(sol_syms[i]).u)
         end
         cache.current = $(i + 1)
-        cache.stage_seeded = false
+        cache.stage_prepared = false
     end
 
     for i in 1:N
@@ -596,7 +596,7 @@ end
                     cache.start_current > cache.alg.start_index
                 cache.wrapped = true
                 cache.current = cache.alg.start_index
-                cache.stage_seeded = false
+                cache.stage_prepared = false
             end
         end
     )
@@ -640,7 +640,7 @@ end
         calls,
         quote
             cache.current = idx
-            cache.stage_seeded = true
+            cache.stage_prepared = true
             child = getfield(cache, :caches)[idx]
             retcode = child.retcode::ReturnCode.T
             if cache.alias_u0
@@ -658,11 +658,6 @@ end
     )
 
     return Expr(:block, calls...)
-end
-
-@inline function solve_polyalg_subcache!(cache, child)
-    start_polyalg_stage!(cache, child)
-    return CommonSolve.solve!(child)
 end
 
 function _solve_without_solution!(cache::NonlinearSolvePolyAlgorithmCache)

@@ -101,6 +101,25 @@ end
     @test cache.stats.nsolve == 1
 end
 
+@testset "In-place restart retains the seed for fallback" for copy_seed in (false, true)
+    function residual!(du, u, p)
+        du[1] = u[1]^2 - p
+        return nothing
+    end
+    prob = NonlinearProblem(residual!, [1.0], 2.0)
+    alg = NonlinearSolvePolyAlgorithm((NewtonRaphson(), Broyden()))
+    cache = init(prob, alg; maxiters = 1)
+    seed = NonlinearSolveBase.get_u(cache)
+    reinit!(cache, copy_seed ? copy(seed) : seed)
+    slots = getfield(cache, :caches)
+    @test slots[2] === nothing
+    step!(cache)
+    @test seed ≈ [1.5]
+    @test cache.current == 2
+    @test NonlinearSolveBase.get_u(cache) == [1.0]
+    @test NonlinearSolveBase.get_fu(cache) == [-1.0]
+end
+
 @testset "Failed steps do not select an excluded lazy cache" for materialize in (false, true)
     alg = NonlinearSolvePolyAlgorithm((Broyden(), NewtonRaphson()); start_index = 2)
     prob = NonlinearProblem((u, p) -> u .^ 3 .- p, [0.0], 8.0)
