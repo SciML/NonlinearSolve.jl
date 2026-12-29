@@ -15,3 +15,4 @@
 @safetestset "Broyden: complex conjugation in inverse updates" include("core_tests__item15.jl")
 @safetestset "True Jacobian initialization is not re-evaluated on the first step" include("core_tests__item16.jl")
 @safetestset "Klement: singular retcode propagation" include("core_tests__item17.jl")
+@safetestset "reinit! with reuse_jacobian carries the Jacobian" include("core_tests__item18.jl")

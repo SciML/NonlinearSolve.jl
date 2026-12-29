@@ -1,3 +1,10 @@
+# Whether a reset rule judges the previous step (`du`, change in `fu`), so that it has
+# nothing to say before a restarted solve has taken its own first step.
+depends_on_step_history(::AbstractResetConditionCache) = true
+
+# Starts the residual baseline of a rule that compares successive residuals from `fu`.
+seed_residual!(::AbstractResetConditionCache, fu) = nothing
+
 """
     NoChangeInStateReset(;
         nsteps::Int = 3, reset_tolerance = nothing,
@@ -50,6 +57,11 @@ function InternalAPI.reinit!(cache::NoChangeInStateResetCache; u0 = nothing, kwa
     end
     cache.steps_since_change_dfu = 0
     return cache.steps_since_change_du = 0
+end
+
+function seed_residual!(cache::NoChangeInStateResetCache, fu)
+    cache.condition.check_dfu && @bb copyto!(cache.dfu, fu)
+    return nothing
 end
 
 function InternalAPI.solve!(cache::NoChangeInStateResetCache, J, fu, u, du; kwargs...)
@@ -107,6 +119,8 @@ end
 end
 
 # NOTE: we don't need a reinit! since we establish the threshold based on the eltype
+
+depends_on_step_history(::IllConditionedJacobianResetCache) = false
 
 function InternalAPI.solve!(
         cache::IllConditionedJacobianResetCache, J, fu, u, du; kwargs...

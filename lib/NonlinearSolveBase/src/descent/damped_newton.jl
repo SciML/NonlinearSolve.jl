@@ -232,7 +232,8 @@ end
 
 function InternalAPI.solve!(
         cache::DampedNewtonDescentCache, J, fu, u, idx::Val = Val(1);
-        skip_solve::Bool = false, new_jacobian::Bool = true, kwargs...
+        skip_solve::Bool = false, new_jacobian::Bool = true,
+        reuse_preconditioner::Bool = false, kwargs...
     )
     δu = SciMLBase.get_du(cache, idx)
     skip_solve && return DescentResult(; δu)

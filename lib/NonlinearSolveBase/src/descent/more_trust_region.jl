@@ -1406,7 +1406,7 @@ end
 function InternalAPI.solve!(
         cache::MoreTrustRegionDescentCache, J, fu, u, idx::Val = Val(1);
         skip_solve::Bool = false, new_jacobian::Bool = true,
-        trust_region = nothing, kwargs...
+        reuse_preconditioner::Bool = false, trust_region = nothing, kwargs...
     )
     T = promote_type(eltype(u), eltype(fu))
     δu = SciMLBase.get_du(cache, idx)
