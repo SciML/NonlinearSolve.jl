@@ -219,7 +219,10 @@ end
 struct SeedProbeSolver <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm
     fallback::Bool
     seeds::Vector{Float64}
+    validate_seed::Bool
 end
+
+SeedProbeSolver(fallback, seeds) = SeedProbeSolver(fallback, seeds, false)
 
 mutable struct SeedProbeCache{P, Params} <: NonlinearSolveBase.AbstractNonlinearSolveCache
     prob::P
@@ -243,6 +246,9 @@ NonlinearSolveBase.get_abstol(::SeedProbeCache) = 1.0e-12
 NonlinearSolveBase.get_reltol(::SeedProbeCache) = 1.0e-12
 
 function NonlinearSolveBase.InternalAPI.reinit!(cache::SeedProbeCache; u, u0, p)
+    if cache.alg.validate_seed && only(u0) < 0
+        throw(ArgumentError("restart seed must be nonnegative"))
+    end
     copyto!(u, u0)
     cache.p = p
     cache.fu = cache.prob.f(u, p)
@@ -269,6 +275,28 @@ end
 function NonlinearSolve.solve!(cache::SeedProbeCache)
     cache.force_stop || NonlinearSolveBase.InternalAPI.step!(cache)
     return SciMLBase.build_solution(cache.prob, cache.alg, cache.u, cache.fu; cache.retcode)
+end
+
+@testset "Lazy fallback keeps the last accepted restart" for alias_u0 in (false, true),
+        update_values in (false, true)
+    residual(u, p) = u .- p
+    prob = NonlinearProblem(residual, [0.25], 0.25)
+    first, second = SeedProbeSolver(false, Float64[], true), SeedProbeSolver(true, Float64[])
+    alg = NonlinearSolvePolyAlgorithm((first, second))
+    alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0)
+    cache = init(prob, alg; alias)
+    seed, p = [0.5], 1.0
+    reset!(cache, u0, p) = update_values ?
+        NonlinearSolveBase.update_initial_values!(cache, u0, p) : reinit!(cache, u0; p)
+    reset!(cache, seed, p)
+    @test_throws ArgumentError reset!(cache, [-0.5], -1.0)
+    @test getfield(cache, :caches)[2] === nothing
+    sol = solve!(cache)
+    @test first.seeds == second.seeds == seed
+    @test cache.best == 2
+    @test sol.u == [1.0]
+    @test sol.resid == residual(sol.u, p) == [0.0]
+    @test sol.retcode == ReturnCode.Success
 end
 
 @testset "Fresh fallback uses the OverrideInit seed" for alias_u0 in (true, false), use_steps in (true, false)

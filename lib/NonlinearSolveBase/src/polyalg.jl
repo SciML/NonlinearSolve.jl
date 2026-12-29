@@ -122,6 +122,7 @@ end
     defer_reinit::Bool
     deferred_u0
     deferred_p
+    staged_u0
 
     stats::NLStats
     total_time::Float64
@@ -153,15 +154,15 @@ end
     return child === nothing ? init_polyalg_subcache!(cache, caches, i) : child
 end
 
-@noinline function init_polyalg_subcache!(cache, caches, i)
+@noinline function init_polyalg_subcache!(
+        cache, caches, i, u0 = cache.deferred_u0, p = cache.deferred_p,
+        args = cache.reinit_args, kwargs = cache.reinit_kwargs
+    )
     prob = cache.prob
-    u0 = cache.deferred_u0
-    p = cache.deferred_p
     if cache.alias_u0 || u0 !== prob.u0 || p !== prob.p
         prob = SciMLBase.remake(prob; u0 = Utils.maybe_unaliased(u0, false), p)
     end
     child = SciMLBase.__init(prob, cache.alg.algs[i], cache.init_args...; cache.init_kwargs...)
-    args, kwargs = cache.reinit_args, cache.reinit_kwargs
     if !isempty(args) || !isempty(kwargs)
         stats = cache.stats
         counts = (stats.nf, stats.njacs, stats.nfactors, stats.nsolve, stats.nsteps)
@@ -185,14 +186,14 @@ function get_trace(cache::NonlinearSolvePolyAlgorithmCache)
 end
 
 function update_initial_values!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
-    seed = snapshot_polyalg_u0!(cache, u0)
-    cache.deferred_p = p
+    seed = stage_polyalg_u0!(cache, u0)
     for (i, subcache) in enumerate(getfield(cache, :caches))
         subcache === nothing || update_initial_values!(
             subcache, polyalg_child_seed!(cache, i, get_u(subcache), seed), p
         )
     end
     cache.prob = SciMLBase.remake(cache.prob; u0, p)
+    commit_polyalg_restart!(cache, seed, p)
     cache.stage_prepared = true
     return cache
 end
@@ -207,6 +208,19 @@ end
 
 @inline function snapshot_polyalg_u0!(cache, u0)
     return cache.deferred_u0 = reuse_polyalg_seed(cache.deferred_u0, u0)
+end
+
+@inline function stage_polyalg_u0!(cache, u0)
+    buf = cache.staged_u0
+    # The staging and committed buffers initially share storage until the first reset.
+    return cache.staged_u0 = reuse_polyalg_seed(buf === cache.deferred_u0 ? nothing : buf, u0)
+end
+
+@inline function commit_polyalg_restart!(cache, seed, p)
+    cache.staged_u0 = cache.deferred_u0
+    cache.deferred_u0 = seed
+    cache.deferred_p = p
+    return nothing
 end
 
 """
@@ -301,45 +315,49 @@ function InternalAPI.reinit!(
         cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.prob.p, u0 = cache.u0,
         retain_best::Bool = false, kwargs...
     )
-    seed = snapshot_polyalg_u0!(cache, u0)
-    cache.deferred_p = p
-    cache.retain_best = retain_best
-    cache.retain_count = retain_best ? cache.retain_count + 1 : 0
+    seed = stage_polyalg_u0!(cache, u0)
+    retain_count = retain_best ? cache.retain_count + 1 : 0
     retained = retain_best && 1 ≤ cache.best ≤ Utils.unwrap_val(cache.static_length)
     reprobe = retained && cache.best > cache.alg.start_index &&
-        cache.retain_count % RETAIN_REPROBE_INTERVAL == 0
-    cache.current = (retained && !reprobe) ? cache.best : cache.alg.start_index
-    cache.start_current = cache.current
-    cache.wrapped = false
-    cache.stage_prepared = true
-    isempty(args) || (cache.reinit_args = args)
-    isempty(kwargs) || (cache.reinit_kwargs = merge(cache.reinit_kwargs, (; kwargs...)))
-    cache.defer_reinit = retain_best && isempty(args) && isempty(kwargs)
+        retain_count % RETAIN_REPROBE_INTERVAL == 0
+    start = cache.alg.start_index
+    current = (retained && !reprobe) ? cache.best : start
+    reinit_args = isempty(args) ? cache.reinit_args : args
+    reinit_kwargs = isempty(kwargs) ? cache.reinit_kwargs : merge(cache.reinit_kwargs, (; kwargs...))
+    defer_reinit = retain_best && isempty(args) && isempty(kwargs)
     caches = getfield(cache, :caches)
-    starting_child = cache.current == cache.alg.start_index ? cache.start_cache : caches[cache.current]
-    if cache.defer_reinit
+    starting_child = current == start ? cache.start_cache : caches[current]
+    if defer_reinit
         # Lazy subcache reinitialization: every subcache `reinit!` evaluates the
         # residual at the new `u0` (`Utils.reinit_common!`), so eagerly
         # reinitializing all N subcaches costs N residual calls per warm-started
         # solve even though a retained solve usually runs only the starting
         # subalgorithm. Reinitialize just that one here and defer the rest to the
         # moment escalation actually reaches them.
-        if starting_child === nothing
-            current_polyalg_subcache(cache)
-        else
-            reinit_polyalg_child!(cache, starting_child, cache.current, seed, p)
-        end
+        starting_child === nothing ||
+            reinit_polyalg_child!(cache, starting_child, current, seed, p)
     else
         subcache = cache.start_cache
-        reinit_polyalg_child!(cache, subcache, cache.alg.start_index, seed, p, args...; kwargs...)
+        reinit_polyalg_child!(cache, subcache, start, seed, p, args...; kwargs...)
         for (i, subcache) in enumerate(caches)
-            i == cache.alg.start_index && continue
+            i == start && continue
             subcache === nothing && continue
             reinit_polyalg_child!(cache, subcache, i, seed, p, args...; kwargs...)
         end
-        starting_child === nothing && current_polyalg_subcache(cache)
     end
+    starting_child === nothing &&
+        init_polyalg_subcache!(cache, caches, current, seed, p, reinit_args, reinit_kwargs)
     cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, seed)
+    commit_polyalg_restart!(cache, seed, p)
+    cache.retain_best = retain_best
+    cache.retain_count = retain_count
+    cache.current = current
+    cache.start_current = current
+    cache.wrapped = false
+    cache.stage_prepared = true
+    cache.reinit_args = reinit_args
+    cache.reinit_kwargs = reinit_kwargs
+    cache.defer_reinit = defer_reinit
     InternalAPI.reinit!(cache.stats)
     cache.nsteps = 0
     cache.force_stop = false
@@ -426,7 +444,7 @@ function SciMLBase.__init(
     end
     cache = NonlinearSolvePolyAlgorithmCache(
         alg.static_length, prob, caches, start_cache, alg, args, init_kwargs, (), (;), reinit_seeds,
-        -1, start, 0, false, false, start, false, 0, false, seed, prob.p,
+        -1, start, 0, false, false, start, false, 0, false, seed, prob.p, seed,
         stats, 0.0, maxtime,
         ReturnCode.Default, false, maxiters, internalnorm,
         u0, alias_u0, initializealg, verbose

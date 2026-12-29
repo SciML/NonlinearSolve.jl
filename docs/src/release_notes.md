@@ -3,6 +3,7 @@
 ## Unreleased
 
   - NonlinearSolveBase now provides `shares_polyalg_stats(alg)` for solver developers whose polyalgorithm stages always return the shared `NLStats` supplied at initialization.
+  - NonlinearSolveBase now also provides `copies_polyalg_restart_seed(cache)` for child caches whose reset copies the restart seed without retaining it.
 
 ## Oct '24
 
