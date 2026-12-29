@@ -480,7 +480,16 @@ function CommonSolve.solve!(cache::NonlinearSolvePolyAlgorithmCache)
     return solve_polyalg_fallback!(cache, nothing)
 end
 
-@inline function successful_polyalg_solution!(cache, child, sol)
+"""
+    shares_polyalg_stats(alg) -> Bool
+
+Whether a polyalgorithm rung always returns the same `NLStats` object passed to
+its cache initializer. The default is `false`, so a custom rung's solution supplies
+its own stats, which may be `nothing`.
+"""
+shares_polyalg_stats(::AbstractNonlinearAlgorithm) = false
+
+@inline function successful_polyalg_solution!(cache, child, sol, stats = sol.stats)
     cache.best = cache.current
     u = if cache.alias_u0
         copyto!(cache.u0, sol.u)
@@ -491,7 +500,7 @@ end
     return build_solution_less_specialize(
         cache.prob, cache.alg, u::typeof(cache.u0),
         get_fu(child)::typeof(get_fu(cache.start_cache));
-        retcode = sol.retcode::ReturnCode.T, stats = sol.stats::NLStats,
+        retcode = sol.retcode::ReturnCode.T, stats,
         original = sol, trace = sol.trace::typeof(get_trace(cache.start_cache)),
         cache.alg.store_original
     )
@@ -538,23 +547,26 @@ end
     # retention wrap-around pass below.
     attempt_block = i -> quote
         $(cache_syms[i]), $(sol_syms[i]) = if $(i) == cache.alg.start_index
-            cache.defer_reinit && $(i) != cache.start_current &&
+            !cache.stage_seeded && cache.defer_reinit && $(i) != cache.start_current &&
                 prepare_polyalg_subcache!(cache, $(i))
             child = cache.start_cache
             child, start_sol === nothing ? solve_polyalg_subcache!(cache, child) : start_sol
         else
-            child = prepare_polyalg_subcache!(cache, $(i))
+            child = cache.stage_seeded ? polyalg_subcache!(cache, $(i)) :
+                prepare_polyalg_subcache!(cache, $(i))
             child, solve_polyalg_subcache!(cache, child)
         end
         $(attempted_syms[i]) = true
         if SciMLBase.successful_retcode($(sol_syms[i])) &&
                 $(sol_syms[i]).retcode != ReturnCode.StalledSuccess
-            return successful_polyalg_solution!(cache, $(cache_syms[i]), $(sol_syms[i]))
+            stats = shares_polyalg_stats(cache.alg.algs[$(i)]) ? cache.stats : $(sol_syms[i]).stats
+            return successful_polyalg_solution!(cache, $(cache_syms[i]), $(sol_syms[i]), stats)
         elseif cache.alias_u0
             # For safety we need to maintain a copy of the solution
             $(u_result_syms[i]) = copy($(sol_syms[i]).u)
         end
         cache.current = $(i + 1)
+        cache.stage_seeded = false
     end
 
     for i in 1:N
@@ -583,6 +595,7 @@ end
                     cache.start_current > cache.alg.start_index
                 cache.wrapped = true
                 cache.current = cache.alg.start_index
+                cache.stage_seeded = false
             end
         end
     )
@@ -626,6 +639,7 @@ end
         calls,
         quote
             cache.current = idx
+            cache.stage_seeded = true
             child = getfield(cache, :caches)[idx]
             retcode = child.retcode::ReturnCode.T
             if cache.alias_u0
@@ -645,7 +659,7 @@ end
 end
 
 @inline function solve_polyalg_subcache!(cache, child)
-    cache.alias_u0 && copyto!(get_u(child), cache.u0)
+    start_polyalg_stage!(cache, child)
     return CommonSolve.solve!(child)
 end
 

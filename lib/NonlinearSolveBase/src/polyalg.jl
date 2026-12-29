@@ -65,8 +65,8 @@ residual cost from one evaluation per subalgorithm to one per subalgorithm actua
 attempted (usually just the retained one). A consequence is that the shared `stats`
 of a solution produced after mid-solve escalation only reflect the subalgorithms run
 since the last deferred reinitialization, i.e. effectively the winning subalgorithm's
-own effort. Updating solver options in the same `reinit!` eagerly updates every
-subcache so that later escalation observes the new values.
+own effort. Updating solver options in the same `reinit!` updates constructed
+subcaches immediately and saves the options for fallbacks constructed later.
 """
 @concrete struct NonlinearSolvePolyAlgorithm <: AbstractNonlinearSolveAlgorithm
     static_length <: Val
@@ -106,6 +106,7 @@ end
     best::Int
     current::Int
     nsteps::Int
+    stage_seeded::Bool
 
     # Best-subalgorithm retention (see the algorithm docstring): `retain_best` arms it
     # for the next solve, `start_current` records where that solve's ladder started
@@ -189,6 +190,7 @@ function update_initial_values!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
     end
     cache.prob = SciMLBase.remake(cache.prob; u0, p)
     cache.deferred_u0, cache.deferred_p = u0, p
+    cache.stage_seeded = true
     return cache
 end
 
@@ -255,7 +257,7 @@ function InternalAPI.reinit!(
         cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.prob.p, u0 = cache.u0,
         retain_best::Bool = false, kwargs...
     )
-    # `solve!` seeds every attempt from `cache.u0` when aliasing
+    # Fresh attempts use `cache.u0` when aliasing.
     cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, u0)
     cache.retain_best = retain_best
     cache.retain_count = retain_best ? cache.retain_count + 1 : 0
@@ -265,6 +267,7 @@ function InternalAPI.reinit!(
     cache.current = (retained && !reprobe) ? cache.best : cache.alg.start_index
     cache.start_current = cache.current
     cache.wrapped = false
+    cache.stage_seeded = false
     cache.deferred_u0, cache.deferred_p = u0, p
     isempty(args) || (cache.reinit_args = args)
     isempty(kwargs) || (cache.reinit_kwargs = merge(cache.reinit_kwargs, (; kwargs...)))
@@ -376,7 +379,7 @@ function SciMLBase.__init(
     caches[start] = start_cache
     cache = NonlinearSolvePolyAlgorithmCache(
         alg.static_length, prob, caches, start_cache, alg, args, init_kwargs, (), (;),
-        -1, start, 0, false, start, false, 0, false, u0, prob.p,
+        -1, start, 0, false, false, start, false, 0, false, u0, prob.p,
         stats, 0.0, maxtime,
         ReturnCode.Default, false, maxiters, internalnorm,
         u0, u0_aliased, alias_u0, initializealg, verbose
@@ -399,6 +402,7 @@ end
             quote
                 if $(i) == cache.current
                     child = polyalg_subcache!(cache, $(i))
+                    start_polyalg_stage!(cache, child)
                     InternalAPI.step!(child, args...; kwargs...)
                     child.nsteps += 1
                     if !NonlinearSolveBase.not_terminated(child)
@@ -435,8 +439,18 @@ function advance_polyalg_step!(cache, next, last)
         cache.retcode = caches[idx].retcode
         cache.force_stop = true
     else
-        prepare_polyalg_subcache!(cache, next)
+        child = prepare_polyalg_subcache!(cache, next)
         cache.current = next
+        cache.stage_seeded = false
+        start_polyalg_stage!(cache, child)
+    end
+    return nothing
+end
+
+@inline function start_polyalg_stage!(cache, child)
+    if !cache.stage_seeded
+        cache.alias_u0 && copyto!(get_u(child), cache.u0)
+        cache.stage_seeded = true
     end
     return nothing
 end

@@ -6,6 +6,57 @@ step_drive!(cache) = while NonlinearSolveBase.not_terminated(cache)
     SciMLBase.step!(cache)
 end
 
+@testset "solve! preserves a converged step!" for alias_u0 in (true, false)
+    linear(u, p) = u .- p
+    prob = NonlinearProblem(linear, [1.0], 2.0)
+    alg = NonlinearSolvePolyAlgorithm((NewtonRaphson(), Broyden()))
+    cache = init(
+        prob, alg; alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0),
+        termination_condition = NonlinearSolveBase.AbsNormTerminationMode(Base.Fix1(maximum, abs))
+    )
+    reinit!(cache, [1.0]; p = 2.0)
+    step!(cache)
+    sol = solve!(cache)
+    @test sol.u == [2.0]
+    @test sol.resid == linear(sol.u, 2.0)
+    @test sol.retcode == ReturnCode.Success
+    @test (sol.u === prob.u0) == alias_u0
+end
+
+struct NoStatsPolyalgSolver <: NonlinearSolveBase.AbstractNonlinearSolveAlgorithm end
+
+struct NoStatsPolyalgCache{P, U, F, T} <: NonlinearSolveBase.AbstractNonlinearSolveCache
+    prob::P
+    alg::NoStatsPolyalgSolver
+    u::U
+    fu::F
+    trace::T
+end
+
+function SciMLBase.__init(prob::SciMLBase.AbstractNonlinearProblem, alg::NoStatsPolyalgSolver; kwargs...)
+    u = fill(cbrt(prob.p), size(prob.u0))
+    trace = NonlinearSolveBase.get_trace(init(prob, NewtonRaphson()))
+    return NoStatsPolyalgCache(prob, alg, u, prob.f(u, prob.p), trace)
+end
+
+function NonlinearSolve.solve!(cache::NoStatsPolyalgCache)
+    return SciMLBase.build_solution(
+        cache.prob, cache.alg, cache.u, cache.fu; retcode = ReturnCode.Success, cache.trace
+    )
+end
+
+@testset "polyalgorithm forwards absent child stats" for fallback in (false, true)
+    prob = NonlinearProblem((u, p) -> u .^ 3 .- p, [0.0], 8.0)
+    child = NoStatsPolyalgSolver()
+    algs = fallback ? (NewtonRaphson(), child) : (child, NewtonRaphson())
+    cache = init(prob, NonlinearSolvePolyAlgorithm(algs))
+    sol = solve!(cache)
+    @test sol.retcode == ReturnCode.Success
+    @test sol.stats === nothing
+    @test sol.u == [2.0]
+    @test cache.best == (fallback ? 2 : 1)
+end
+
 @testset "Fallback cache uses the latest initial state and options" for retain_best in (false, true), use_steps in (false, true)
     alg = NonlinearSolvePolyAlgorithm((NewtonRaphson(), Broyden()))
     cubic(u, p) = u .^ 3 .- p

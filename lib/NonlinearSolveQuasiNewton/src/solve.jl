@@ -46,6 +46,8 @@ examples include [`Broyden`](@ref)'s Method.
     inverse_linsolve
 end
 
+NonlinearSolveBase.shares_polyalg_stats(::QuasiNewtonAlgorithm) = true
+
 function QuasiNewtonAlgorithm(
         linesearch, trustregion, descent, update_rule, reinit_rule, initialization,
         max_resets, max_shrink_times, concrete_jac, name

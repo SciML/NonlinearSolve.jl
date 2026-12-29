@@ -40,6 +40,8 @@ order of convergence.
     name::Symbol
 end
 
+NonlinearSolveBase.shares_polyalg_stats(::GeneralizedFirstOrderAlgorithm) = true
+
 function GeneralizedFirstOrderAlgorithm(;
         descent, linesearch = missing, trustregion = missing, autodiff = nothing,
         vjp_autodiff = nothing, jvp_autodiff = nothing, max_shrink_times::Int = typemax(Int),
