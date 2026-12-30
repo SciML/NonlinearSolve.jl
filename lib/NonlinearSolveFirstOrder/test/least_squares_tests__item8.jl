@@ -11,10 +11,42 @@ const IAPI = NB.InternalAPI
 # Gauss-Newton step (the padded `n × n` QR is always rank-deficient and can only
 # approach it through `λ → 0`).
 
-function more_descent_cache(f, u0, J0, fu0; kwargs...)
+function more_descent_cache(f, u0, J0, fu0; abstol = nothing, reltol = nothing, kwargs...)
     prob = NonlinearLeastSquaresProblem(NonlinearFunction{false}(f), u0)
     stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
-    return IAPI.init(prob, NB.MoreTrustRegionDescent(; kwargs...), J0, fu0, u0; stats)
+    return IAPI.init(prob, NB.MoreTrustRegionDescent(; kwargs...), J0, fu0, u0; stats, abstol, reltol)
+end
+
+@testset "More subproblem: Gauss-Newton bracket" begin
+    u0 = zeros(2)
+    Δ = 0.5
+    σ = 2.0^-16
+    A = [1.0 0.0; 0.0 σ]
+    p_ref = [0.14, 0.48]
+    # ‖p_ref‖ = Δ and (AᵀA + σ²I) p_ref = Aᵀb certify the constrained minimum.
+    b = [(1 + σ^2) * p_ref[1], 2σ * p_ref[2]]
+    f_lin(u, p) = A * u - b
+
+    A_rank = [1.0 0.0; 0.0 0.0]
+    b_rank = [0.125, 0.0]
+    f_rank(u, p) = A_rank * u - b_rank
+
+    @testset "$name" for (name, linsolve) in (("dense lmpar", nothing), ("generic LU", LUFactorization()))
+        opts = (; linsolve, abstol = 1.0e-12, reltol = 1.0e-12)
+        cache = more_descent_cache(f_lin, u0, A, -b; opts...)
+        res = IAPI.solve!(cache, A, -b, u0; trust_region = Δ)
+        @test res.success
+        @test res.δu ≈ p_ref atol = cache.θ * Δ
+        @test res.extras.step_norm ≈ Δ atol = cache.θ * Δ
+
+        # The minimum-norm step is interior. The stagnation exit should still fire.
+        cache_rank = more_descent_cache(f_rank, u0, A_rank, -b_rank; opts...)
+        res_rank = IAPI.solve!(cache_rank, A_rank, -b_rank, u0; trust_region = Δ)
+        @test res_rank.success
+        @test isinf(cache_rank.gn_norm)
+        @test res_rank.δu ≈ b_rank atol = cache_rank.θ * Δ
+        @test cache_rank.lincache.stats.nsolve <= 4
+    end
 end
 
 @testset "More subproblem: Gram mode on wide Jacobians" begin
