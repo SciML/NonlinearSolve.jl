@@ -7,7 +7,7 @@ using NonlinearSolveBase: NonlinearSolveBase, nonlinearsolve_forwarddiff_solve,
     nonlinearsolve_dual_solution, is_fw_wrapped, get_raw_f
 using NonlinearSolve: NonlinearSolve, DualNonlinearProblem
 using SciMLBase: SciMLBase
-using Setfield: @set
+using Accessors: @set
 
 function SciMLBase.__solve(prob::DualNonlinearProblem, alg::KINSOL, args...; kwargs...)
     # Unwrap AutoSpecialize — external packages do their own AD

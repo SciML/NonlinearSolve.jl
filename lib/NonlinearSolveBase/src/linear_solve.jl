@@ -19,6 +19,7 @@ end
     A
     b
     stats::NLStats
+    static_qr <: Val
 end
 
 SciMLBase.reinit!(::NativeJLLinearSolveCache; kwargs...) = nothing
@@ -30,8 +31,8 @@ Construct a cache for solving linear systems of the form `A * u = b`. Following 
 handled:
 
  1. `A` is Number, then we solve it with `u = b / A`
- 2. `A` is `SMatrix`, then we solve it with `u = A \\ b` (using the defaults from base
-    Julia) (unless a preconditioner is specified)
+ 2. With no explicit `linsolve`, static matrices use native solvers, including unpivoted
+    QR for tiny, well-conditioned tall systems
  3. If `linsolve` is `\\`, then we solve it with directly using `ldiv!(u, A, b)`
  4. In all other cases, we use `alg` to solve the linear system using
     [LinearSolve.jl](https://github.com/SciML/LinearSolve.jl)
@@ -76,12 +77,12 @@ function construct_linear_solver(
         alg, linsolve, A, b, u, p; stats, alias = nothing, kwargs...
     )
     if (A isa Number && b isa Number) || (A isa Diagonal)
-        return NativeJLLinearSolveCache(A, b, stats)
+        return NativeJLLinearSolveCache(A, b, stats, Val(false))
     elseif linsolve isa typeof(\)
-        return NativeJLLinearSolveCache(A, b, stats)
+        return NativeJLLinearSolveCache(A, b, stats, Val(false))
     elseif linsolve === nothing
         if (A isa SMatrix || A isa WrappedArray{<:Any, <:Any, <:SMatrix, <:SMatrix})
-            return NativeJLLinearSolveCache(A, b, stats)
+            return NativeJLLinearSolveCache(A, b, stats, use_static_qr(A, b))
         end
     end
 
@@ -130,6 +131,39 @@ caller's matrix is never overwritten.
 """
 alias_A_for_refactorization(linsolve, A) = false
 
+use_static_qr(A, b) = Val(false)
+function use_static_qr(
+        ::SMatrix{M, N, T}, ::SVector{M, T}
+    ) where {M, N, T <: Union{Float32, Float64}}
+    return Val(0 < N < M <= 12 && N <= 6)
+end
+
+function try_static_qr(A::SMatrix{M, N, T}, b) where {M, N, T}
+    all(isfinite, A) && all(isfinite, b) || return nothing
+    Q, R = LinearAlgebra.qr(A)
+    all(isfinite, R) || return nothing
+
+    # Bound ||R||∞ ||inv(R)||∞ by bounding each inverse row sum from
+    # the largest bound below it. Small pivots and large off-diagonals
+    # can both make the unpivoted solve unreliable.
+    inverse_bound = zero(T)
+    rnorm = zero(T)
+    @inbounds for i in N:-1:1
+        pivot = abs(R[i, i])
+        pivot >= sqrt(floatmin(T)) || return nothing
+        offdiag = zero(T)
+        for j in (i + 1):N
+            offdiag += abs(R[i, j])
+        end
+        rnorm = max(rnorm, pivot + offdiag)
+        inverse_bound = max(inverse_bound, (one(T) + offdiag * inverse_bound) / pivot)
+    end
+    rnorm * inverse_bound < inv(sqrt(eps(T))) || return nothing
+
+    x = LinearAlgebra.UpperTriangular(R) \ (transpose(Q) * b)
+    return all(isfinite, x) ? x : nothing
+end
+
 function (cache::NativeJLLinearSolveCache)(;
         A = nothing, b = nothing, linu = nothing, kwargs...
     )
@@ -144,7 +178,8 @@ function (cache::NativeJLLinearSolveCache)(;
         ldiv!(linu, cache.A, cache.b)
         res = linu
     else
-        res = cache.A \ cache.b
+        res = cache.static_qr isa Val{true} ? try_static_qr(cache.A, cache.b) : nothing
+        res === nothing && (res = cache.A \ cache.b)
     end
     return LinearSolveResult(; u = res)
 end
