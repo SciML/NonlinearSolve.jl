@@ -372,6 +372,7 @@ run_tests(;
 
             if isdefined(Base, :ispublic)
                 @test Base.ispublic(NonlinearSolveBase, :prepare_autospecialized_problem)
+                @test Base.ispublic(NonlinearSolveBase, :ParameterDespecializationWrapper)
             end
 
             resid!(du, u, p) = (du .= u .^ 2 .- p.k; nothing)
