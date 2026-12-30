@@ -36,3 +36,20 @@ for alg in ALGS
     h(p) = solve(remake(IntervalNonlinearProblem{false}(f, (0.0, 2.0), p); kwargs = (; verbose = None())), alg).u
     @test ForwardDiff.derivative(h, 2.0) ≈ inv(2sqrt(2.0)) atol = 1.0e-6
 end
+
+# NewtonBracket variants with `jac` also accept verbosity presets and Dual parameters.
+fn_jac = IntervalNonlinearFunction{false}(f; jac = (u, p) -> 2u)
+prob_jac = IntervalNonlinearProblem{false}(fn_jac, (0.0, 2.0), 2.0)
+for alg in (NewtonBisection(), NewtonBracket(ModAB()))
+    ref = solve(prob_jac, alg)
+    for v in (NonlinearVerbosity(), NonlinearVerbosity(None()), None(), Minimal(), Standard())
+        sol = solve(prob_jac, alg; verbose = v)
+        @test sol.retcode == ref.retcode
+        @test sol.u === ref.u
+    end
+    sol = solve(remake(prob_jac; kwargs = (; verbose = None())), alg)
+    @test sol.u === ref.u
+    g(p) = solve(IntervalNonlinearProblem{false}(fn_jac, (0.0, 2.0), p), alg; verbose = None()).u
+    @test g(2.0) ≈ sqrt(2.0) atol = 1.0e-8
+    @test ForwardDiff.derivative(g, 2.0) ≈ inv(2sqrt(2.0)) atol = 1.0e-6
+end

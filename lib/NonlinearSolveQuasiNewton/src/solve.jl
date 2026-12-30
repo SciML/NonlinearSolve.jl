@@ -246,7 +246,7 @@ function SciMLBase.__init(
 
         linsolve_workspace,
             J = Utils.unwrap_val(inverted_jac) ?
-            Utils.linsolve_workspace(J, alg.inverse_linsolve) : (nothing, J)
+            inverse_jacobian_workspace(initialization_cache, J, alg.inverse_linsolve) : (nothing, J)
 
         descent_cache = InternalAPI.init(
             prob, alg.descent, J, fu, u;
@@ -318,7 +318,13 @@ function InternalAPI.step!(
     )
     new_jacobian = true
     @static_timeit cache.timer "jacobian init/reinit" begin
-        if cache.nsteps == 0  # First Step is special ignore kwargs
+        if cache.nsteps == 0  # The first step always uses the initialization cache
+            # A polyalgorithm with `alias_u0 = true` shares `u` between its subcaches.
+            force_refresh = recompute_jacobian === true ||
+                !all(isequal.(cache.u, cache.u_cache))
+            validate_initial_jacobian!(
+                cache.initialization_cache, cache.p, force_refresh, recompute_jacobian === nothing
+            )
             J_init = InternalAPI.solve!(
                 cache.initialization_cache, cache.fu, cache.u, Val(false)
             )
@@ -328,7 +334,7 @@ function InternalAPI.step!(
                     )
                     cache.J = J_init
                 else
-                    cache.J = Utils.linsolve_identity!!(cache.linsolve_workspace, J_init)
+                    cache.J = invert_initialized_jacobian!(cache.linsolve_workspace, J_init)
                 end
             else
                 if NonlinearSolveBase.jacobian_initialized_preinverted(
@@ -373,7 +379,7 @@ function InternalAPI.step!(
                     cache.initialization_cache, cache.fu, cache.u, Val(true)
                 )
                 cache.J = Utils.unwrap_val(NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache)) ?
-                    Utils.linsolve_identity!!(cache.linsolve_workspace, J_init) : J_init
+                    invert_initialized_jacobian!(cache.linsolve_workspace, J_init) : J_init
                 J = cache.J
                 cache.steps_since_last_reset = 0
             else
@@ -398,11 +404,16 @@ function InternalAPI.step!(
     end
 
     if !descent_result.linsolve_success
-        if new_jacobian && cache.steps_since_last_reset == 0
-            # Extremely pathological case. Jacobian was just reset and linear solve
-            # failed. Should ideally never happen in practice unless true jacobian init
+        if (new_jacobian && cache.steps_since_last_reset == 0) || cache.nsteps == 0
+            # Extremely pathological case. Jacobian was just initialized/reset and linear
+            # solve failed. Should ideally never happen in practice unless true jacobian init
             # is used.
-            cache.retcode = ReturnCode.InternalLinearSolveFailed
+            cache.retcode = if hasfield(typeof(descent_result), :linsolve_retcode) &&
+                    descent_result.linsolve_retcode === SINGULAR_RETCODE
+                descent_result.linsolve_retcode
+            else
+                ReturnCode.InternalLinearSolveFailed
+            end
             cache.force_stop = true
             return
         else

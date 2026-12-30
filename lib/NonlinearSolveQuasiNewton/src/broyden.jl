@@ -31,8 +31,9 @@ search.
         useful for specific problems, but whether it will work may depend strongly on the
         problem
   - `linsolve`: the linear solver that inverts the Jacobian when the inverse is (re)built,
-    at initialization and at resets. Defaults to `nothing`, which selects LinearSolve's
-    default algorithm (whose rescue also handles a singular Jacobian). Scalars,
+    at initialization and at resets. With `linsolve = nothing`, eligible full
+    scaled-identity seeds are inverted directly. Other matrices that use LinearSolve
+    select its default algorithm (whose rescue also handles a singular Jacobian). Scalars,
     `Diagonal`s, static matrices and arrays without fast scalar indexing are inverted
     natively and don't use it; a sparse Jacobian is inverted on a dense copy.
 """

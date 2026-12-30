@@ -103,12 +103,12 @@ function SciMLBase.__init(
     stats.nf += 1
     eltype(fu) <: Real || throw(ArgumentError("Native bounded methods require real residuals."))
     ad = NonlinearSolveBase.select_jacobian_autodiff(prob, alg.autodiff)
-    @set! alg.autodiff = ad
+    @reset alg.autodiff = ad
     finite_difference = _box_dense_ad(ad) isa ADTypes.AutoFiniteDiff
-    @set! alg.jvp_autodiff = NonlinearSolveBase.select_forward_mode_autodiff(
+    @reset alg.jvp_autodiff = NonlinearSolveBase.select_forward_mode_autodiff(
         prob, alg.jvp_autodiff === nothing && ADTypes.mode(ad) isa Union{ADTypes.ForwardMode, ADTypes.ForwardOrReverseMode} ? ad : alg.jvp_autodiff
     )
-    @set! alg.vjp_autodiff = NonlinearSolveBase.select_reverse_mode_autodiff(
+    @reset alg.vjp_autodiff = NonlinearSolveBase.select_reverse_mode_autodiff(
         prob, alg.vjp_autodiff === nothing && (finite_difference || ADTypes.mode(ad) isa Union{ADTypes.ReverseMode, ADTypes.ForwardOrReverseMode}) ? ad : alg.vjp_autodiff
     )
     concrete = _box_concrete_jacobian(alg, alg.linsolve)
@@ -341,7 +341,12 @@ function _box_linear_solve!(cache, J, b, scale, diagonal, lower_rhs)
     InternalAPI.reinit!(linear.lincache; u = _box_vector(cache.u), p = cache.p)
     result = linear.lincache(; A = linear.system, b = rhs, linu = zero(scale))
     if !result.success || !all(isfinite, result.u)
-        cache.retcode, cache.force_stop = ReturnCode.InternalLinearSolveFailed, true
+        cache.retcode = if hasfield(typeof(result), :retcode) && result.retcode === SINGULAR_RETCODE
+            result.retcode
+        else
+            ReturnCode.InternalLinearSolveFailed
+        end
+        cache.force_stop = true
         return zero(scale)
     end
     return _box_vector(result.u) .* .!iszero.(scale)

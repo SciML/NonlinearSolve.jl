@@ -13,4 +13,6 @@
 @safetestset "No-change reset requires every component to stall" include("core_tests__item13.jl")
 @safetestset "Broyden: linsolve keyword" include("core_tests__item14.jl")
 @safetestset "Broyden: complex conjugation in inverse updates" include("core_tests__item15.jl")
-@safetestset "Secant updates use the step that the line search took" include("core_tests__item16.jl")
+@safetestset "True Jacobian initialization and secant updates" include("core_tests__item16.jl")
+@safetestset "Klement: singular retcode propagation" include("core_tests__item17.jl")
+@safetestset "Broyden: scaled identity inverse" include("core_tests__item18.jl")

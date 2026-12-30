@@ -34,8 +34,18 @@ function configure_autodiff(prob, alg::SimpleNewtonRaphson)
     autodiff = something(alg.autodiff, AutoForwardDiff())
     autodiff = SciMLBase.has_jac(prob.f) ? autodiff :
         NonlinearSolveBase.select_jacobian_autodiff(prob, autodiff)
-    @set! alg.autodiff = autodiff
+    @reset alg.autodiff = autodiff
     return alg
+end
+
+function maybe_autospecialize(prob, alg::SimpleNewtonRaphson)
+    SciMLBase.isinplace(prob) || return prob, alg
+    SciMLBase.specialization(prob.f) === SciMLBase.AutoSpecialize || return prob, alg
+    prob, ad = NonlinearSolveBase.prepare_autospecialized_problem(
+        prob, alg.autodiff, true; jacobian_uses_ad = !SciMLBase.has_jac(prob.f)
+    )
+    @reset alg.autodiff = ad
+    return prob, alg
 end
 
 function SciMLBase.__solve(

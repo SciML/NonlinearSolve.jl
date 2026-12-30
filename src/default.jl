@@ -68,6 +68,16 @@ function SciMLBase.__solve(prob::SciMLBase.AbstractSteadyStateProblem, ::Nothing
     return SciMLBase.__solve(nlprob, nothing, args...; kwargs...)
 end
 
+function _jacobian_first_init_alg(::Type{T}, autodiff) where {T}
+    jac_alg = FastShortcutNonlinearPolyalg(T; autodiff, must_use_jacobian = Val(true))
+    fallback_alg = FastShortcutNonlinearPolyalg(T; autodiff)
+    return NonlinearSolvePolyAlgorithm(
+        (
+            jac_alg.algs..., fallback_alg.algs[1], fallback_alg.algs[2],
+        )
+    )
+end
+
 function NonlinearSolveBase.initialization_alg(prob::AbstractNonlinearProblem, autodiff)
     if prob isa NonlinearProblem && (prob.lb !== nothing || prob.ub !== nothing)
         return SobolMultistart(
@@ -77,7 +87,11 @@ function NonlinearSolveBase.initialization_alg(prob::AbstractNonlinearProblem, a
             )
         )
     end
-    return FastShortcutNonlinearPolyalg(; autodiff)
+    prob isa NonlinearProblem && prob.u0 !== nothing ||
+        return FastShortcutNonlinearPolyalg(; autodiff)
+    T = eltype(prob.u0)
+    SciMLBase.has_jac(prob.f) && return _jacobian_first_init_alg(T, autodiff)
+    return FastShortcutNonlinearPolyalg(T; autodiff)
 end
 
 # A `HomotopyProblem` initialization system (e.g. a Modelica `homotopy` operator) must be

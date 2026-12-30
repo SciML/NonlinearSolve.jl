@@ -26,6 +26,14 @@ quadratic interpolation. At every iteration, Brent's method decides which method
 these three is likely to do best, and proceeds by doing a step according to that method.
 This gives a robust and fast method, which therefore enjoys considerable popularity.
 
+[`NewtonBracket`](@ref) is Newton's method safeguarded by any bracketing method (with
+[`NewtonBisection`](@ref) as the `NewtonBracket(Bisection())` shorthand). It uses `jac`
+when given as `IntervalNonlinearFunction(f; jac)`, and otherwise computes the derivative
+automatically via `autodiff` (defaulting to single-pass `AutoForwardDiff()` when
+`ForwardDiff.jl` is loaded, or bracket-safe `AutoFiniteDiff()` via `FiniteDiff.jl`
+otherwise). With a cheap analytic derivative it usually needs fewer evaluations of `f` than
+the methods above; without one, `ModAB` is usually faster.
+
 ## Full List of Methods
 
 ### BracketingNonlinearSolve.jl
@@ -40,4 +48,7 @@ BracketingNonlinearSolve.jl directly to decrease the dependencies and improve lo
   - [`ITP`](@ref): A non-allocating ITP (Interpolate, Truncate & Project) method
   - [`ModAB`](@ref): A non-allocating Modified Anderson-Bjork's method
   - [`Muller`](@ref): A non-allocating Muller's method
+  - [`NewtonBracket`](@ref): A non-allocating Newton's method safeguarded by any
+    bracketing method, using `jac` or automatic differentiation (`ForwardDiff` / `FiniteDiff`)
+  - [`NewtonBisection`](@ref): Shorthand for `NewtonBracket(Bisection())`
   - [`Ridder`](@ref): A non-allocating Ridder method

@@ -104,6 +104,36 @@ function (cache::InitializedApproximateJacobianCache)(
     return
 end
 
+struct DirectIdentityInverse end
+
+inverse_jacobian_workspace(initialization, J, linsolve) = Utils.linsolve_workspace(J, linsolve)
+
+function inverse_jacobian_workspace(initialization::InitializedApproximateJacobianCache, J, linsolve)
+    if linsolve === nothing && initialization.alg isa IdentityInitialization &&
+            initialization.structure isa FullStructure &&
+            J isa AbstractMatrix{<:Union{AbstractFloat, Complex{<:AbstractFloat}}} &&
+            size(J, 1) == size(J, 2) &&
+            !ArrayInterface.has_sparsestruct(J) &&
+            (J isa SMatrix || ArrayInterface.can_setindex(J))
+        return DirectIdentityInverse(), J
+    end
+    return Utils.linsolve_workspace(J, linsolve)
+end
+
+invert_initialized_jacobian!(workspace, J) = Utils.linsolve_identity!!(workspace, J)
+
+function invert_initialized_jacobian!(::DirectIdentityInverse, J)
+    isempty(J) && return J
+    # IdentityInitialization rewrites the whole seed before a reset.
+    if ArrayInterface.fast_scalar_indexing(J)
+        α = J[firstindex(J, 1), firstindex(J, 2)]
+        isfinite(α) || return Utils.linsolve_identity!!(nothing, J)
+        return Utils.make_identity!!(J, Utils.safe_inv(α))
+    end
+    all(isfinite, J) || return Utils.linsolve_identity!!(nothing, J)
+    return J .= Utils.safe_inv.(J)
+end
+
 """
     TrueJacobianInitialization(structure, autodiff)
 
@@ -126,9 +156,21 @@ function InternalAPI.init(
         prob, solver, prob.f, fu, u, p; stats, autodiff, linsolve
     )
     J = alg.structure(reused_jacobian(jac_cache, u))
+    initialized = jacobian_computed_at_construction(jac_cache)
     return InitializedApproximateJacobianCache(
-        J, alg.structure, alg, jac_cache, false, internalnorm
+        J, alg.structure, alg, jac_cache, initialized, internalnorm
     )
+end
+
+validate_initial_jacobian!(cache, p, force_refresh, check_parameters) = nothing
+function validate_initial_jacobian!(
+        cache::InitializedApproximateJacobianCache, p, force_refresh, check_parameters
+    )
+    if cache.alg isa TrueJacobianInitialization && cache.initialized
+        cache.initialized = !force_refresh &&
+            (!check_parameters || jacobian_computed_at_construction(cache.cache, p))
+    end
+    return nothing
 end
 
 function (cache::InitializedApproximateJacobianCache)(::TrueJacobianInitialization, fu, u)

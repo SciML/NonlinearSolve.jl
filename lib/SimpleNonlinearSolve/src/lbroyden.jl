@@ -214,6 +214,13 @@ function internal_static_solve(
         xo, fo = x, fx
     end
 
+    sol = SciMLBase.__solve(
+        prob, SimpleBroyden(; alg.linesearch, alg.alpha), args...;
+        abstol, maxiters, kwargs...
+    )
+    if SciMLBase.successful_retcode(sol)
+        return Utils.nonlinear_solution_new_alg(sol, alg)
+    end
     return SciMLBase.build_solution(prob, alg, xo, fo; retcode = ReturnCode.MaxIters)
 end
 
@@ -253,7 +260,7 @@ end
                 Vᵀₚ = first_n_getindex(Vᵀ, $(static_idx_p1))
                 δx = -NLBUtils.restructure(fx, matvec!!(Uₚ, Vᵀₚ, vec(fx), init_α))
 
-                x0, fo = x, fx
+                xo, fo = x, fx
             end
         )
     end
