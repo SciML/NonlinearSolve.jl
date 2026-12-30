@@ -72,6 +72,52 @@ end
     end
 end
 
+# An external algorithm whose alias choice reads the right-hand side.
+struct RHSChecked <: LinearSolve.AbstractKrylovSubspaceMethod end
+LinearSolve.default_alias_A(::RHSChecked, A, b) = size(A, 1) == size(b, 1)
+LinearSolve.init_cacheval(::RHSChecked, args...; kwargs...) = nothing
+function SciMLBase.solve!(cache::LinearSolve.LinearCache, alg::RHSChecked; kwargs...)
+    cache.u .= convert(AbstractMatrix, cache.A) \ cache.b
+    return SciMLBase.build_linear_solution(
+        alg, cache.u, nothing, cache; retcode = SciMLBase.ReturnCode.Success
+    )
+end
+
+@testset "the alias choice of an algorithm sees the right-hand side" begin
+    A = [4.0 1.0; 1.0 3.0]
+    b = [1.0, 2.0]
+    f!(F, z, p) = (mul!(F, A, z); F .-= b; nothing)
+    op = MatrixOperator(copy(A))
+    prob = NonlinearProblem(NonlinearFunction(f!; jac_prototype = op), zeros(2))
+    sol = solve(prob, NewtonRaphson(linsolve = RHSChecked()))
+    @test SciMLBase.successful_retcode(sol)
+    @test A * sol.u ≈ b
+    @test op.A == A
+end
+
+@testset "a refreshed operator Jacobian is used after reinit!" begin
+    A = [4.0 1.0; 1.0 3.0]
+    b = [1.0, 2.0]
+    f!(F, z, p) = (mul!(F, A, z, p, false); F .-= b; nothing)
+    jac!(J, z, p) = (J.A .= p .* A; nothing)
+    for ls in (nothing, LUFactorization(), QRFactorization(), KrylovJL_GMRES())
+        op = MatrixOperator(copy(A))
+        prob = NonlinearProblem(
+            NonlinearFunction(f!; jac = jac!, jac_prototype = op), zeros(2), 1.0
+        )
+        cache = init(prob, NewtonRaphson(linsolve = ls))
+        for p in (1.0, 2.0, 0.5)
+            SciMLBase.reinit!(cache, zeros(2); p)
+            sol = solve!(cache)
+            @test SciMLBase.successful_retcode(sol)
+            @test p * A * sol.u ≈ b
+            @test cache.jac_cache.J.A == p * A
+            fresh = solve(remake(prob; p), NewtonRaphson(linsolve = ls))
+            @test sol.u ≈ fresh.u
+        end
+    end
+end
+
 @testset "operator-free problems are unaffected" begin
     f!(F, z, p) = (@. F = z^2 - 2; nothing)
     sol = solve(NonlinearProblem(NonlinearFunction(f!), ones(3)), NewtonRaphson())

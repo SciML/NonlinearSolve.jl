@@ -93,7 +93,7 @@ function construct_linear_solver(
         # caller-forced aliasing: the caller owns A/b outright (e.g. the inverse-Jacobian
         # workspace), so no defensive copy of A is made
         linprob = LinearProblem(A, b, LinearSolveParameters(u_fixed, p); u0 = u_cache)
-    elseif alias_A_for_refactorization(linsolve, A)
+    elseif alias_A_for_refactorization(linsolve, A, b)
         # Hand LinearSolve a NonlinearSolve-owned copy of `A` with `alias_A = true`:
         # one O(n²) copy here at init instead of one per refactorization inside
         # `solve!` (with `alias_A = true` dense LU refactorizes via the in-place
@@ -121,15 +121,18 @@ end
 
 """
     alias_A_for_refactorization(linsolve, A)::Bool
+    alias_A_for_refactorization(linsolve, A, b)::Bool
 
 Whether `construct_linear_solver` should initialize the LinearSolve cache on an owned
 copy of `A` with `alias_A = true` so that refactorizations can destroy `cache.A` in
 place instead of copying it. Opted into by the LinearSolve extension for factorization
 algorithms whose `solve!` has an in-place refactorization path on the given `A` type.
 Also `true` for a `MatrixOperator` with an algorithm that may write into `A`, so that the
-caller's matrix is never overwritten.
+caller's matrix is never overwritten. The method with `b` is for algorithms whose choice
+depends on the right-hand side and falls back to the one without it.
 """
 alias_A_for_refactorization(linsolve, A) = false
+alias_A_for_refactorization(linsolve, A, b) = alias_A_for_refactorization(linsolve, A)
 
 use_static_qr(A, b) = Val(false)
 function use_static_qr(

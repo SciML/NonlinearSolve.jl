@@ -67,9 +67,9 @@ NonlinearSolveBase.alias_A_for_refactorization(::Nothing, ::Matrix) = true
 # rebinds the operator for the others, which only read it.
 NonlinearSolveBase.alias_A_for_refactorization(::Nothing, ::MatrixOperator) = true
 function NonlinearSolveBase.alias_A_for_refactorization(
-        linsolve::SciMLLinearSolveAlgorithm, A::MatrixOperator
+        linsolve::SciMLLinearSolveAlgorithm, A::MatrixOperator, b
     )
-    return !LinearSolve.default_alias_A(linsolve, A, nothing)
+    return !LinearSolve.default_alias_A(linsolve, A, b)
 end
 function NonlinearSolveBase.default_spd_linsolve(::Symmetric{<:Real})
     return LinearSolve.CholeskyFactorization()
