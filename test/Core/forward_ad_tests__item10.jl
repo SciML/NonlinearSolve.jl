@@ -1482,3 +1482,76 @@ end
     )
     @test_throws ArgumentError reinit!(c_nat, Df(1.0, ForwardDiff.Partials((1.0,))))
 end
+
+@testset "R48 regressions" begin
+    # P0-1a: same-tag nested Duals (ForwardDiff.hessian) on IIP resid_prototype & init cache
+    function f_r48!(du, u, p)
+        du[1] = u[1]^2 - p[1] - p[2]
+        du[2] = u[2]^2 - p[2]
+        return nothing
+    end
+    expected_h = fill(-1 / (4 * 5^(3 / 2)), 2, 2)
+    g_nr(x) = solve(
+        NonlinearProblem(NonlinearFunction(f_r48!; resid_prototype = zeros(2)), [1.0, 1.0], x),
+        NewtonRaphson(),
+    ).u[1]
+    @test ForwardDiff.hessian(g_nr, [2.0, 3.0]) ≈ expected_h atol = 1.0e-8
+
+    g_snr(x) = solve(
+        NonlinearProblem(NonlinearFunction(f_r48!; resid_prototype = zeros(2)), [1.0, 1.0], x),
+        SimpleNewtonRaphson(),
+    ).u[1]
+    @test ForwardDiff.hessian(g_snr, [2.0, 3.0]) ≈ expected_h atol = 1.0e-8
+
+    cache_types = DataType[]
+    function g_init(x)
+        prob = NonlinearProblem(
+            NonlinearFunction(f_r48!; resid_prototype = zeros(2)), [1.0, 1.0], x
+        )
+        cache = init(prob, Broyden())
+        push!(cache_types, typeof(cache))
+        return solve!(cache).u[1]
+    end
+    @test ForwardDiff.hessian(g_init, [2.0, 3.0]) ≈ expected_h atol = 1.0e-8
+    @test any(T -> T <: NonlinearSolveBase.NonlinearSolveForwardDiffCache, cache_types)
+
+    # P0-3: 1D PermutedDimsArray over sparse vector does not overflow the stack
+    T_r48 = typeof(ForwardDiff.Tag(identity, Float64))
+    d_r48 = ForwardDiff.Dual{T_r48}(4.0, 1.0)
+    sv_r48 = sparsevec([1], Union{typeof(d_r48), Float64}[d_r48], 2)
+    p_pda1 = view(PermutedDimsArray(sv_r48, (1,)), 1:1)
+    sol_pda1 = solve(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], p_pda1), NewtonRaphson())
+    @test SciMLBase.successful_retcode(sol_pda1)
+    @test ForwardDiff.value(sol_pda1.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_pda1.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    # P0-4: reinit! lifting SparseMatrixCSC/SparseVector/Diagonal into non-concrete Array
+    # and Symmetric(Matrix{Union{...}}) from Symmetric(SparseMatrixCSC)
+    p0_u = Union{typeof(d_r48), Float64}[d_r48 1.0; 0.0 2.0]
+    p0_any = Any[d_r48 1.0; 0.0 2.0]
+    for p0 in (p0_u, p0_any), p_new in (sparse([1], [1], [9.0], 2, 2), Diagonal([9.0, 2.0]))
+        c = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1, 1]], [1.0], p0), Broyden())
+        reinit!(c, [1.0]; p = p_new)
+        s = solve!(c)
+        @test SciMLBase.successful_retcode(s)
+        @test ForwardDiff.value(s.u[1]) ≈ 3.0 atol = 1.0e-10
+    end
+
+    pv0_u = Union{typeof(d_r48), Float64}[d_r48, 2.0]
+    pv0_any = Any[d_r48, 2.0]
+    for pv0 in (pv0_u, pv0_any)
+        c = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], pv0), Broyden())
+        reinit!(c, [1.0]; p = sparsevec([1], [9.0], 2))
+        s = solve!(c)
+        @test SciMLBase.successful_retcode(s)
+        @test ForwardDiff.value(s.u[1]) ≈ 3.0 atol = 1.0e-10
+    end
+
+    cs = init(
+        NonlinearProblem((u, p) -> [u[1]^2 - p[1, 1]], [1.0], Symmetric(p0_u, :U)), Broyden()
+    )
+    reinit!(cs, [1.0]; p = Symmetric(sparse([1], [1], [9.0], 2, 2), :U))
+    ss = solve!(cs)
+    @test SciMLBase.successful_retcode(ss)
+    @test ForwardDiff.value(ss.u[1]) ≈ 3.0 atol = 1.0e-10
+end

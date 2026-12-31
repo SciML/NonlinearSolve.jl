@@ -940,3 +940,44 @@ end
     @test ForwardDiff.value(ForwardDiff.value(s_z0_ord.u)) ≈ sqrt(6.0) atol = 1.0e-10
     @test ForwardDiff.partials(ForwardDiff.value(s_z0_ord.u), 1) ≈ 1.0 / sqrt(6.0) atol = 1.0e-10
 end
+
+@testset "R48: ForwardDiff.hessian on IntervalNonlinearProblem" begin
+    expected_h = fill(-1 / (4 * 3^(3 / 2)), 2, 2)
+    for alg in (Brent(), ModAB())
+        g_p(x) = solve(
+            IntervalNonlinearProblem((u, p) -> u^2 - p[1] - p[2], (0.0, 5.0), x), alg
+        ).u
+        @test ForwardDiff.hessian(g_p, [1.0, 2.0]) ≈ expected_h atol = 1.0e-8
+
+        g_cap(x) = solve(
+            IntervalNonlinearProblem((u, _) -> u^2 - x[1] - x[2], (0.0, 5.0)), alg
+        ).u
+        @test ForwardDiff.hessian(g_cap, [1.0, 2.0]) ≈ expected_h atol = 1.0e-8
+    end
+
+    g_p_nb(x) = solve(
+        IntervalNonlinearProblem(
+            IntervalNonlinearFunction{false}((u, p) -> u^2 - p[1] - p[2]; jac = (u, _) -> 2u),
+            (0.0, 5.0), x,
+        ),
+        NewtonBracket(),
+    ).u
+    @test ForwardDiff.hessian(g_p_nb, [1.0, 2.0]) ≈ expected_h atol = 1.0e-8
+
+    g_cap_nb(x) = solve(
+        IntervalNonlinearProblem(
+            IntervalNonlinearFunction{false}((u, _) -> u^2 - x[1] - x[2]; jac = (u, _) -> 2u),
+            (0.0, 5.0),
+        ),
+        NewtonBracket(),
+    ).u
+    @test ForwardDiff.hessian(g_cap_nb, [1.0, 2.0]) ≈ expected_h atol = 1.0e-8
+
+    g_tspan(x) = solve(
+        IntervalNonlinearProblem(
+            (u, p) -> u^2 - p[1] - p[2], (zero(x[1]), x[1] + x[2] + 2.0), x
+        ),
+        Brent(),
+    ).u
+    @test ForwardDiff.hessian(g_tspan, [1.0, 2.0]) ≈ expected_h atol = 1.0e-8
+end

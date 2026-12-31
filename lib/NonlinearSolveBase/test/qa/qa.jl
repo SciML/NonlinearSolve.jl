@@ -46,11 +46,13 @@ run_qa(
         #     NonConcreteEltypeError, NonNumberEltypeError, OverrideInitData, Void,
         #     get_root_indp, has_colorvec,
         #     isdualtype, set_mooncakeoriginator_if_mooncake, specialization
-        #   ForwardDiff: AbstractConfig, Dual, Partials, Tag, can_dual, derivative, gradient,
+        #   ForwardDiff: AbstractConfig (skip preallocated scratch buffers in `p`),
+        #     Dual, Partials, Tag, can_dual, derivative, gradient,
         #     jacobian, partials, pickchunksize, value
-        #   DiffResults: DiffResult
         #   ForwardDiff.Chunk is documented and computes the configured default batch width.
-        #   Base: ReshapedArray, add_sum;  Core(.Compiler): Compiler, SimpleVector, return_type;  LinearAlgebra: inv!
+        #   Base: ReshapedArray, add_sum
+        #   Core(.Compiler): Compiler, SimpleVector (`Core.svec` Dual containers), return_type
+        #   LinearAlgebra: inv!
         #   FunctionWrappers: FunctionWrapper
         #   NonlinearSolveBase(.Utils/.InternalAPI): additional_incompatible_backend_check,
         #     condition_number, get_raw_f, get_u, linsolve_workspace,
@@ -64,7 +66,7 @@ run_qa(
                 :NonConcreteEltypeError, :NonNumberEltypeError, :OverrideInitData, :Void,
                 :get_root_indp, :has_colorvec, :isdualtype,
                 :set_mooncakeoriginator_if_mooncake, :specialization,
-                :AbstractConfig, :Chunk, :DiffResult, :Dual, :Partials, :Tag, :can_dual,
+                :AbstractConfig, :Chunk, :Dual, :Partials, :Tag, :can_dual,
                 :derivative, :gradient, :jacobian,
                 :partials, :pickchunksize, :value, :ReshapedArray, :add_sum, :Compiler, :SimpleVector, :return_type, :inv!,
                 :FunctionWrapper, :additional_incompatible_backend_check, :condition_number,
