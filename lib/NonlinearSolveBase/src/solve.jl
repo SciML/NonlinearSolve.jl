@@ -640,9 +640,11 @@ end
 """
     __solve_polyalg_primary(primary::Val, prob::NonlinearProblem, alg::NonlinearSolvePolyAlgorithm; kwargs...)
 
-Developer entry point for default polyalgorithms whose stages return the same concrete
-solution type. The index encoded in `primary` must equal `alg.start_index`. Solve the
-primary stage with static dispatch and defer the remaining stages until it fails.
+Developer entry point for default polyalgorithms whose stage results have the same
+concrete type after wrapping in the outer polyalgorithm's solution, even if the stages
+use different algorithm types. The index encoded in `primary` must equal
+`alg.start_index`. Solve the primary stage with static dispatch and defer the remaining
+stages until it fails.
 """
 function __solve_polyalg_primary(
         primary::Val, prob::NonlinearProblem, alg::NonlinearSolvePolyAlgorithm;
@@ -690,6 +692,9 @@ end
 @noinline function _polysolve_fallback(primary, failed, prob, alg, args, options)
     return __generated_polysolve(primary, failed, prob, alg, args...; options...)
 end
+
+# Defer fallback inference without changing the caller's world age.
+const _polysolve_fallback_entry = Ref{Function}(_polysolve_fallback)
 
 _primary_index(::Type{Val{I}}) where {I} = I
 _primary_index(::Type{Nothing}) = 1
@@ -782,9 +787,8 @@ _primary_index(::Type{Nothing}) = 1
                     alias_u0 && copyto!(u0, sol.u)
                     return res
                 end
-                fallback = Base.invokelatest(
-                    _polysolve_fallback, primary, (sol, u0_aliased, alias_u0),
-                    prob, alg, args, (; stats, verbose, kwargs...)
+                fallback = _polysolve_fallback_entry[](
+                    primary, (sol, u0_aliased, alias_u0), prob, alg, args, (; stats, verbose, kwargs...)
                 )
                 return fallback::typeof(res)
             end

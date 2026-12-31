@@ -64,6 +64,30 @@ end
     @test sol.resid ≈ no_root(sol.u, nothing)
 end
 
+world_age_resid(u, p) = atan.(u)
+
+@testset "Default fallback preserves caller world age" begin
+    ready, resume = Channel{Nothing}(1), Channel{Nothing}(1)
+    worker = @async begin
+        prob = NonlinearProblem{false}(
+            NonlinearFunction{false, SciMLBase.FullSpecialize}(world_age_resid),
+            fill(2.0, 2)
+        )
+        put!(ready, nothing)
+        take!(resume)
+
+        sol = solve(prob; maxiters = 30, abstol = 1.0e-8)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ zeros(2) atol = 1.0e-6
+        @test sol.resid ≈ world_age_resid(sol.u, nothing)
+    end
+    bind(ready, worker)
+    take!(ready)
+    @eval world_age_resid(u, p) = u .- 5
+    put!(resume, nothing)
+    fetch(worker)
+end
+
 @testset "Caching Interface" begin
     @testset for alg in polyalgs
         alg = alg === missing ? () : (alg,)
