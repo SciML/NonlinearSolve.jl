@@ -24,7 +24,7 @@ function configure_autodiff(prob, alg::SimpleHalley)
     autodiff = something(alg.autodiff, AutoForwardDiff())
     autodiff = SciMLBase.has_jac(prob.f) ? autodiff :
         NonlinearSolveBase.select_jacobian_autodiff(prob, autodiff)
-    @set! alg.autodiff = autodiff
+    @reset alg.autodiff = autodiff
     return alg
 end
 

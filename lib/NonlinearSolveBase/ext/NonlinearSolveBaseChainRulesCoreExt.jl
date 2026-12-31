@@ -5,7 +5,7 @@ using NonlinearSolveBase: AbstractNonlinearProblem, AutoSpecializeCallable,
     is_fw_wrapped, get_raw_f
 using SciMLBase
 using SciMLBase: AbstractSensitivityAlgorithm
-using Setfield: @set
+using Accessors: @set
 
 import ChainRulesCore
 import ChainRulesCore: AbstractZero, NoTangent, Tangent

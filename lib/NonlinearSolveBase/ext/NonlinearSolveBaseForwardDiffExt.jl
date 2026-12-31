@@ -12,7 +12,7 @@ using SciMLBase: SciMLBase, AbstractNonlinearProblem, IntervalNonlinearFunction,
     IntervalNonlinearProblem, NonlinearProblem, NonlinearLeastSquaresProblem,
     ImmutableNonlinearProblem, remake, extract_alg, has_kwargs
 using SciMLStructures: SciMLStructures
-using Setfield: @set
+using Accessors: @set
 using StaticArraysCore: StaticArray
 
 using LinearAlgebra: LinearAlgebra, dot, norm
