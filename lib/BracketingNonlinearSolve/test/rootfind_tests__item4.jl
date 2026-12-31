@@ -903,4 +903,16 @@ end
     @test ForwardDiff.value(real(s3.u)) ≈ 0.0 atol = 1.0e-8
     @test ForwardDiff.value(imag(s3.u)) ≈ 1.0 atol = 1.0e-8
     @test ForwardDiff.partials(imag(s3.u), 1) ≈ 0.5 atol = 1.0e-8
+
+    # Nested AD stationary root with df/dt = Dual(0.0, nonzero) returns finite zero derivative
+    res_stat = ForwardDiff.derivative(0.0) do x
+        ForwardDiff.derivative(0.0) do y
+            f_stat = IntervalNonlinearFunction{false}(
+                (t, _) -> x * (t - 1) + (t - 1)^3 - y;
+                jac = (t, _) -> x + 3 * (t - 1)^2,
+            )
+            solve(IntervalNonlinearProblem{false}(f_stat, (1.0, 1.0)), NewtonBracket()).u
+        end
+    end
+    @test res_stat === 0.0
 end
