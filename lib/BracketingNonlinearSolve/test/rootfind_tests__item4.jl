@@ -915,4 +915,28 @@ end
         end
     end
     @test res_stat === 0.0
+
+    # Zero-partial outer Dual over inner Dual does not crash StripDual
+    T1_z0 = typeof(ForwardDiff.Tag(exp, Float64))
+    T2_z0 = typeof(ForwardDiff.Tag(log, Float64))
+    D2_z0 = ForwardDiff.Dual{T2_z0, Float64, 1}
+    d2_z0 = D2_z0(3.0, ForwardDiff.Partials((1.0,)))
+    d1_z0 = ForwardDiff.Dual{T1_z0}(d2_z0, ForwardDiff.Partials{0, D2_z0}(()))
+    s_z0 = solve(
+        IntervalNonlinearProblem{false}((u, p) -> u^2 - p.a - p.b, (0.0, 3.0), (; a = d1_z0, b = d2_z0)),
+        Brent(),
+    )
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.value(s_z0.u))) ≈ sqrt(6.0) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.partials(s_z0.u, 1))) ≈
+        0.5 / sqrt(6.0) atol = 1.0e-10
+
+    D2_z0_ord = ForwardDiff.Dual{T1_z0, Float64, 1}
+    d2_z0_ord = D2_z0_ord(3.0, ForwardDiff.Partials((1.0,)))
+    d1_z0_ord = ForwardDiff.Dual{T2_z0}(d2_z0_ord, ForwardDiff.Partials{0, D2_z0_ord}(()))
+    s_z0_ord = solve(
+        IntervalNonlinearProblem{false}((u, p) -> u^2 - p.a - p.b, (0.0, 3.0), (; a = d1_z0_ord, b = d2_z0_ord)),
+        Brent(),
+    )
+    @test ForwardDiff.value(ForwardDiff.value(s_z0_ord.u)) ≈ sqrt(6.0) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(s_z0_ord.u), 1) ≈ 1.0 / sqrt(6.0) atol = 1.0e-10
 end

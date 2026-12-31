@@ -1127,7 +1127,10 @@ struct StripDual{D} end
         x::Dual{T_t, V_t, N_t}
     ) where {Td, Vd, N_d, T_t, V_t, N_t}
     if V_t <: Dual && _has_dual_tag(Td, V_t)
-        return Dual{T_t}(g(ForwardDiff.value(x)), map(g, ForwardDiff.partials(x)))
+        v = g(ForwardDiff.value(x))
+        return Dual{T_t}(
+            v, _make_partials(typeof(v), map(g, Tuple(ForwardDiff.partials(x))))
+        )
     end
     return x
 end
@@ -1142,7 +1145,7 @@ end
 @inline function (::RetagDual{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, N_d, V_x}
-    return Dual{T}(ForwardDiff.value(x), ForwardDiff.Partials(ntuple(_ -> zero(V_x), Val(N_d))))
+    return Dual{T}(ForwardDiff.value(x), _make_partials(V_x, ntuple(_ -> zero(V_x), Val(N_d))))
 end
 function (::RetagDual{T, D})(x::Dual) where {T, D}
     d = convert(D, x)
@@ -1295,6 +1298,19 @@ function _alloc_cyclic_container(g::G, x::AbstractArray) where {G}
     return similar(x, _strip_type(g, eltype(x)))
 end
 
+function _is_closed_tuple_type(@nospecialize(P))
+    P isa Type || return false
+    isconcretetype(P) && return true
+    P isa Union && return _is_closed_tuple_type(P.a) && _is_closed_tuple_type(P.b)
+    if P isa DataType && P <: Tuple
+        return all(_is_closed_tuple_type, P.parameters)
+    elseif P isa DataType && P <: NamedTuple && P.parameters[2] isa DataType &&
+            P.parameters[2] <: Tuple
+        return all(_is_closed_tuple_type, P.parameters[2].parameters)
+    end
+    return false
+end
+
 function _needs_concrete_narrow(::Type{V_in}, ::Type{V_strip}) where {V_in, V_strip}
     _is_open_scalar_type(V_in) && return false
     V_strip === V_in && return false
@@ -1302,6 +1318,10 @@ function _needs_concrete_narrow(::Type{V_in}, ::Type{V_strip}) where {V_in, V_st
     V_strip === Union{} && return true
     if V_strip isa Union
         return _needs_concrete_narrow(V_in, V_strip.a) || _needs_concrete_narrow(V_in, V_strip.b)
+    end
+    if V_strip isa DataType && (V_strip <: Tuple || V_strip <: NamedTuple) &&
+            _is_closed_tuple_type(V_strip)
+        return false
     end
     V_strip <: V_in && return false
     return true
@@ -1430,7 +1450,14 @@ function _map_tri_sym_hess_wrapper(g::G, x::_TriSymHessWrapper, state) where {G}
                 end
                 if imm_key in st.imm_active
                     st.slot[] = nothing
-                    cyc_parent = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
+                    if _is_sparse_csc(p)
+                        cyc_cp = fill(one(eltype(getfield(p, :colptr))), n + 1)
+                        cyc_rv = eltype(getfield(p, :rowval))[]
+                        cyc_nz = Vector{_is_open_scalar_type(E) ? E : Any}()
+                        cyc_parent = typeof(p).name.wrapper(m, n, cyc_cp, cyc_rv, cyc_nz)
+                    else
+                        cyc_parent = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
+                    end
                     cyc_out = _wrap_tri_sym_hess(x, cyc_parent)
                     st.changes += 1
                     st.imm_memo[imm_key] = (cyc_out, true)
@@ -1468,6 +1495,20 @@ function _map_tri_sym_hess_wrapper(g::G, x::_TriSymHessWrapper, state) where {G}
                     new_cp[n + 1] = length(new_rv) + 1
                 finally
                     imm_key !== nothing && delete!(st.imm_active, imm_key)
+                end
+                if imm_key !== nothing
+                    cached_after = get(st.imm_memo, imm_key, nothing)
+                    if cached_after !== nothing
+                        out_c = cached_after[1]
+                        out_c === x && return x
+                        pc = parent(out_c)
+                        copyto!(getfield(pc, :colptr), new_cp)
+                        resize!(getfield(pc, :rowval), length(new_rv))
+                        copyto!(getfield(pc, :rowval), new_rv)
+                        resize!(getfield(pc, :nzval), length(new_nz))
+                        copyto!(getfield(pc, :nzval), new_nz)
+                        return out_c
+                    end
                 end
                 if !changed && !(!_is_open_scalar_type(E) && _strip_type(g, E) !== E)
                     imm_key !== nothing && (st.imm_memo[imm_key] = (x, false))
@@ -1519,7 +1560,7 @@ function _map_tri_sym_hess_wrapper(g::G, x::_TriSymHessWrapper, state) where {G}
                 if cached_after !== nothing
                     out_c = cached_after[1]
                     out_c === x && return x
-                    _fill_array!(parent(out_c), tmp, p)
+                    _fill_array!(parent(out_c), tmp, tmp)
                     return out_c
                 end
             end
@@ -2948,7 +2989,10 @@ NonlinearSolveBase.nodual_value(x) = _strip_duals(x)
 function _is_stripped(x, stripped)
     rest = _dual_zero(stripped)
     rest isa _UnorderableDual && return false
-    return !(rest isa Dual) || rest isa typeof(ForwardDiff.value(_dual_zero(x)))
+    rest isa Dual || return true
+    d_x = _dual_zero(x)
+    d_x isa Dual || return true
+    return !_has_dual_tag(typeof(d_x).parameters[1], typeof(rest))
 end
 
 function _unwrap_f(prob)
@@ -4410,7 +4454,9 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     pt = parent(template)
     if pt isa Array && !(isconcretetype(eltype(pt)) && eltype(pt) <: Number)
         out_parent = Array{eltype(pt)}(undef, parent_dims...)
-        out = view(out_parent, new_inds...)
+        use_arr_inds = any(idx -> any(ax -> first(ax) != 1, axes(idx)), template.indices) ?
+            _match_offset_view_inds(template, out_parent, p) : new_inds
+        out = view(out_parent, use_arr_inds...)
         if ismutable(p)
             st.memo[(typeof(template), p)] = out
         elseif !isbitstype(typeof(p))
@@ -4495,8 +4541,43 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         return view(lifted_arr, new_inds...)
     end
     mat_p = _safe_materialize_array(p)
-    keep_offset = Tuple(parent_dims) == size(p) && any(ax -> first(ax) != 1, axes(mat_p))
-    arr = keep_offset ? mat_p : reshape(mat_p, parent_dims...)
+    pt_has_offset = any(ax -> first(ax) != 1, axes(pt))
+    p_has_offset = any(ax -> first(ax) != 1, axes(mat_p))
+    tind_has_offset = any(idx -> any(ax -> first(ax) != 1, axes(idx)), template.indices)
+    if pt_has_offset && !(pt isa _LAStructuredParent) && ArrayInterface.can_setindex(pt)
+        target_axes = _offset_target_axes(template, pt, mat_p)
+        lifted_parent = similar(pt, eltype(pt), target_axes)
+        matched_inds = _match_offset_view_inds(template, lifted_parent, mat_p)
+        out = view(lifted_parent, matched_inds...)
+        concrete_num = isconcretetype(eltype(pt)) && eltype(pt) <: Number
+        if !concrete_num
+            _register_cyclic_lift_placeholder!(typeof(template), p, out, st)
+        end
+        same_size = size(template) == size(mat_p)
+        t_iters = same_size ? eachindex(template) : Iterators.repeated(firstindex(template))
+        for (ti, di, si) in zip(t_iters, eachindex(lifted_parent), eachindex(mat_p))
+            isassigned(mat_p, si) || continue
+            if concrete_num
+                lifted_parent[di] = _convert_leaf_target(eltype(pt), mat_p[si])
+            else
+                has_pos = same_size && isassigned(template, ti)
+                lifted_parent[di] = _lift_array_elem(
+                    template, ti, has_pos, mat_p[si], eltype(pt), st
+                )
+            end
+        end
+        return out
+    end
+    keep_offset = false
+    if p_has_offset
+        arr = Array{eltype(mat_p)}(undef, parent_dims...)
+        for (di, si) in zip(eachindex(arr), eachindex(mat_p))
+            isassigned(mat_p, si) || continue
+            arr[di] = mat_p[si]
+        end
+    else
+        arr = reshape(mat_p, parent_dims...)
+    end
     if pt isa _LAStructuredParent && !(arr isa typeof(pt).name.wrapper)
         if !keep_offset && _can_wrap_la_parent(pt, arr)
             lifted_arr = _safe_lift_la_array(pt, arr, st)
@@ -4506,14 +4587,14 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         E_t = eltype(pt)
         lifted_arr = (isconcretetype(E_t) && E_t <: Number) ?
             _safe_convert_array(arr, E_t) : arr
-        if keep_offset
-            return view(lifted_arr, _offset_view_inds(template, lifted_arr)...)
+        if any(ax -> first(ax) != 1, axes(lifted_arr)) || tind_has_offset
+            return view(lifted_arr, _match_offset_view_inds(template, lifted_arr, mat_p)...)
         end
         return view(lifted_arr, new_inds...)
     end
     lifted_parent = _lift_to_dual_p(pt, arr, st)
-    if any(ax -> first(ax) != 1, axes(lifted_parent))
-        return view(lifted_parent, _offset_view_inds(template, lifted_parent)...)
+    if any(ax -> first(ax) != 1, axes(lifted_parent)) || tind_has_offset
+        return view(lifted_parent, _match_offset_view_inds(template, lifted_parent, mat_p)...)
     end
     return view(lifted_parent, new_inds...)
 end
@@ -4693,20 +4774,119 @@ end
 @inline _safe_transpose_val(v) = v isa Number ? v : (v isa AbstractArray ? transpose(v) : v)
 @inline _safe_adjoint_val(v) = v isa Number ? adjoint(v) : (v isa AbstractArray ? adjoint(v) : v)
 
-function _offset_view_inds(template::SubArray, lifted_parent::AbstractArray)
-    N = ndims(lifted_parent)
+function _offset_target_axes(
+        template::SubArray, pt::AbstractArray, mat_p::AbstractArray
+    )
     tinds = template.indices
-    if length(tinds) == N && all(
-            idx -> nameof(typeof(idx)) === :Slice || idx isa AbstractUnitRange,
-            tinds,
-        )
-        return ntuple(
-            d -> nameof(typeof(tinds[d])) === :Slice ? Colon() :
-                (first(axes(lifted_parent, d)):last(axes(lifted_parent, d))),
-            N,
-        )
+    N = ndims(pt)
+    target = Vector{UnitRange{Int}}(undef, N)
+    k = 1
+    d = 1
+    for idx in tinds
+        d > N && break
+        if idx isa Int
+            target[d] = idx:idx
+            d += 1
+        elseif idx isa AbstractArray{<:CartesianIndex}
+            idx_ndims = ndims(idx)
+            n_el = prod(ntuple(j -> size(mat_p, k + j - 1), idx_ndims))
+            k += idx_ndims
+            ci_N = length(eltype(idx))
+            if ci_N >= 1
+                f0 = first(axes(pt, d))
+                target[d] = f0:(f0 + n_el - 1)
+                d += 1
+                for _ in 2:ci_N
+                    d > N && break
+                    f_j = first(axes(pt, d))
+                    target[d] = f_j:f_j
+                    d += 1
+                end
+            end
+        else
+            idx_ndims = ndims(idx)
+            sz = prod(ntuple(j -> size(mat_p, k + j - 1), idx_ndims))
+            if idx_ndims == 1
+                p_ax = axes(mat_p, k)
+                if first(p_ax) != 1 && (
+                        nameof(typeof(idx)) === :Slice ||
+                            nameof(typeof(idx)) === :IdOffsetRange
+                    )
+                    target[d] = first(p_ax):last(p_ax)
+                elseif sz == length(axes(pt, d))
+                    target[d] = first(axes(pt, d)):last(axes(pt, d))
+                else
+                    f0 = first(axes(pt, d))
+                    target[d] = f0:(f0 + sz - 1)
+                end
+            else
+                f0 = first(axes(pt, d))
+                target[d] = f0:(f0 + sz - 1)
+            end
+            k += idx_ndims
+            d += 1
+        end
     end
-    return ntuple(_ -> Colon(), N)
+    while d <= N
+        target[d] = first(axes(pt, d)):last(axes(pt, d))
+        d += 1
+    end
+    return Tuple(target)
+end
+
+function _match_offset_view_inds(
+        template::SubArray, lifted_parent::AbstractArray, p::AbstractArray
+    )
+    tinds = template.indices
+    N = length(tinds)
+    matched = Vector{Any}(undef, N)
+    k = 1
+    for d in 1:N
+        idx = tinds[d]
+        ax = axes(lifted_parent, min(d, ndims(lifted_parent)))
+        if idx isa Int
+            matched[d] = first(ax)
+        elseif nameof(typeof(idx)) === :Slice
+            k += 1
+            matched[d] = Colon()
+        elseif idx isa Base.OneTo
+            k += 1
+            matched[d] = convert(typeof(idx), Base.OneTo(length(ax)))
+        elseif idx isa UnitRange
+            k += 1
+            matched[d] = convert(typeof(idx), first(ax):last(ax))
+        elseif idx isa StepRange
+            k += 1
+            matched[d] = convert(typeof(idx), first(ax):1:last(ax))
+        elseif nameof(typeof(idx)) === :IdOffsetRange
+            k += 1
+            if length(idx) == length(ax) && first(idx) == first(ax)
+                matched[d] = idx
+            elseif typeof(idx).parameters[2] <: Base.OneTo
+                matched[d] = typeof(idx)(Base.OneTo(length(ax)), first(ax) - 1)
+            else
+                matched[d] = typeof(idx)(1:length(ax), first(ax) - 1)
+            end
+        elseif idx isa AbstractVector{<:Integer}
+            p_ax = k <= ndims(p) ? axes(p, k) : axes(idx, 1)
+            k += 1
+            if ArrayInterface.can_setindex(idx)
+                out_idx = similar(idx, (p_ax,))
+                for (di, v) in zip(eachindex(out_idx), ax)
+                    out_idx[di] = v
+                end
+                matched[d] = out_idx
+            else
+                cand = collect(ax)
+                matched[d] = (idx isa StaticArray && length(idx) == length(ax)) ?
+                    convert(typeof(idx), cand) : cand
+            end
+        else
+            k += ndims(idx)
+            matched[d] = first(ax):last(ax)
+        end
+    end
+    return Tuple(matched)
 end
 
 function _materialize_zero(::Type{E}) where {E}
@@ -6018,9 +6198,9 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 end
                 return T(vals)
             end
-            if ismutable(p) && ArrayInterface.can_setindex(p)
+            if ArrayInterface.can_setindex(p)
                 out = similar(p, eltype(T))
-                st.memo[(T, p)] = out
+                _register_cyclic_lift_placeholder!(T, p, out, st)
                 same_size = size(template) == size(p)
                 for i in eachindex(p)
                     isassigned(p, i) || continue
@@ -6210,12 +6390,32 @@ function InternalAPI.reinit!(
     a = _primal_tol(abstol)
     r = _primal_tol(reltol)
     if cache.native isa Val{true}
+        u0_d = _dual_zero(u0_state)
+        if u0_d isa Dual && !_same_tag(u0_d, cache.dual) &&
+                _safe_promote_dual(typeof(cache.dual), typeof(u0_d)) !== typeof(cache.dual)
+            throw(
+                ArgumentError(
+                    lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) using u0 of type $(typeof(u0_state))"
+                )
+            )
+        end
         state = convert(typeof(NonlinearSolveBase.get_u(cache.cache)), u0_state)
         _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache, state; p = dual_p, kwargs...)
     elseif u0 === nothing && cache.cache isa NonlinearSolveForwardDiffCache
         _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache; p = values_p, kwargs...)
     else
         has_u0_tag = _has_tag_in_container(cache.dual, u0_state)
+        if !has_u0_tag
+            u0_d = _dual_zero(u0_state)
+            if u0_d isa Dual &&
+                    _safe_promote_dual(typeof(cache.dual), typeof(u0_d)) !== typeof(cache.dual)
+                throw(
+                    ArgumentError(
+                        lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) using u0 of type $(typeof(u0_state))"
+                    )
+                )
+            end
+        end
         u0_stripped = has_u0_tag ? _strip_duals(u0_state) : u0_state
         if has_u0_tag
             _is_stripped(u0_state, u0_stripped) || throw(
