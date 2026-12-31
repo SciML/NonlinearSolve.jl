@@ -2,9 +2,18 @@ function InternalAPI.reinit!(
         cache::NonlinearSolveForwardDiffCache, args...;
         p = cache.p, u0 = nothing, u = nothing, abstol = nothing, reltol = nothing, kwargs...
     )
-    _dual_zero(p) isa _UnorderableDual && throw(
+    p_d = _dual_zero(p)
+    p_d isa _UnorderableDual && throw(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
     )
+    if p_d isa Dual && !_same_tag(p_d, cache.dual) &&
+            !_has_dual_tag(typeof(p_d).parameters[1], typeof(ForwardDiff.value(cache.dual)))
+        throw(
+            ArgumentError(
+                lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) using parameters of type $(typeof(p))"
+            )
+        )
+    end
     has_p_tag = _has_tag_in_container(cache.dual, p)
     raw_values_p = has_p_tag ? _strip_duals(p) : p
     if has_p_tag
@@ -39,6 +48,15 @@ function InternalAPI.reinit!(
     end
     if typeof(values_p) !== typeof(cache.values_p)
         values_p = _lift_to_dual_p(cache.values_p, values_p)
+    end
+    if !(cache.cache isa NonlinearSolveForwardDiffCache) &&
+            !(_dual_zero(cache.values_p) isa Dual) &&
+            _dual_zero(values_p) isa Dual
+        throw(
+            ArgumentError(
+                lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) using parameters of type $(typeof(p))"
+            )
+        )
     end
     u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
     _dual_zero(u0_state) isa _UnorderableDual && throw(

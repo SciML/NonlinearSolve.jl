@@ -945,6 +945,12 @@ function _visit_tri_sym_hess(visit::F, x::_TriSymHessWrapper) where {F}
             _visit_la_stored_ij(visit, p, i, j) && return true
         end
         return false
+    elseif !_is_dense_indexable(p) && fieldcount(typeof(p)) > 0
+        for k in 1:fieldcount(typeof(p))
+            isdefined(p, k) || continue
+            visit(getfield(p, k)) && return true
+        end
+        return false
     end
     m, n = size(p)
     for j in 1:n, i in 1:m

@@ -1663,3 +1663,82 @@ end
     lifted_v = FDExt_r49._lift_to_dual_p(Vv_d, Mv_p)
     @test lifted_v isa typeof(Vv_d)
 end
+
+@testset "R50 regressions" begin
+    FDExt_r50 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    T1 = typeof(ForwardDiff.Tag(identity, Float64))
+    T2 = typeof(ForwardDiff.Tag(exp, Float64))
+    D1 = ForwardDiff.Dual{T1, Float64, 1}
+    d1 = D1(4.0, ForwardDiff.Partials((1.0,)))
+
+    # P0-2a: reinit! on non-concrete LA structured arrays with Matrix{Float64}
+    for (p0, pnew) in (
+            (Diagonal(Union{D1, Float64}[d1, 2.0]), [9.0 0.0; 0.0 4.0]),
+            (Transpose(Diagonal(Union{D1, Float64}[d1, 2.0])), [9.0 0.0; 0.0 4.0]),
+        )
+        c = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1, 1]], [1.0], p0), Broyden())
+        @test SciMLBase.successful_retcode(solve!(c))
+        reinit!(c, [1.0]; p = pnew)
+        s = solve!(c)
+        @test SciMLBase.successful_retcode(s)
+        @test ForwardDiff.value(s.u[1]) ≈ 3.0 atol = 1.0e-10
+    end
+
+    # UpperTriangular{Any} direct lift (SciMLBase.promote_u0 hits diagzero(Any) upstream)
+    ut_any = UpperTriangular(Any[d1 1.0; 0.0 2.0])
+    lifted_ut = FDExt_r50._lift_to_dual_p(ut_any, [9.0 1.0; 0.0 4.0])
+    @test lifted_ut isa typeof(ut_any)
+    @test ForwardDiff.value(lifted_ut[1, 1]) ≈ 9.0
+
+    # P0-2b: reinit! on Dict{Symbol, Union{Matrix{D1}, Diagonal{Any}}} with valid Diagonal{Any}
+    pd0 = Dict{Symbol, Union{Matrix{D1}, Diagonal{Any}}}(:m => D1[d1 d1; d1 d1])
+    cd = init(NonlinearProblem((u, p) -> [u[1]^2 - p[:m][1, 1]], [1.0], pd0), Broyden())
+    @test SciMLBase.successful_retcode(solve!(cd))
+    reinit!(cd, [1.0]; p = Dict{Symbol, Diagonal{Any}}(:m => Diagonal(Any[9.0, 4.0])))
+    sd = solve!(cd)
+    @test SciMLBase.successful_retcode(sd)
+    @test ForwardDiff.value(sd.u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P1-1: cyclic view over SparseMatrixCSC and Diagonal
+    sp = SparseMatrixCSC{Union{D1, SubArray}, Int}(
+        2, 2, [1, 3, 5], [1, 2, 1, 2], Union{D1, SubArray}[d1, d1, d1, d1]
+    )
+    v_sp = view(sp, 1:2, 1:2)
+    sp.nzval[3] = v_sp
+    M_cyc = Matrix{Union{Float64, AbstractMatrix}}(undef, 2, 2)
+    M_cyc[1, 1] = 9.0
+    M_cyc[2, 1] = 4.0
+    M_cyc[2, 2] = 4.0
+    M_cyc[1, 2] = M_cyc
+    lifted_sp = FDExt_r50._lift_to_dual_p(v_sp, M_cyc)
+    @test lifted_sp isa typeof(v_sp)
+    @test ForwardDiff.value(lifted_sp[1, 1]) ≈ 9.0
+    @test lifted_sp[1, 2] === lifted_sp
+
+    dg_d = Diagonal(Union{D1, SubArray}[d1, d1])
+    v_dg = view(dg_d, 1:2, 1:2)
+    dg_d.diag[1] = v_dg
+    dg_p = Diagonal(Union{Float64, AbstractMatrix}[9.0, 4.0])
+    dg_p.diag[1] = dg_p
+    lifted_dg = FDExt_r50._lift_to_dual_p(v_dg, dg_p)
+    @test lifted_dg isa typeof(v_dg)
+    @test lifted_dg[1, 1] === lifted_dg
+
+    # P1-2a: N=0 same-tag Dual p into N=1 cache
+    c1 = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.0], (a = d1,)), Broyden())
+    @test SciMLBase.successful_retcode(solve!(c1))
+    d0 = ForwardDiff.Dual{T1, Float64, 0}(9.0, ForwardDiff.Partials{0, Float64}(()))
+    reinit!(c1, [1.0]; p = (a = d0,))
+    s0 = solve!(c1)
+    @test SciMLBase.successful_retcode(s0)
+    @test ForwardDiff.value(s0.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s0.u[1], 1) == 0.0
+
+    # P1-2b: foreign-tag Dual p in NamedTuple, Vector{Any}, and mixed Vector{Any}
+    d2 = ForwardDiff.Dual{T2, Float64, 1}(9.0, ForwardDiff.Partials((1.0,)))
+    @test_throws ArgumentError reinit!(c1, [1.0]; p = (a = d2,))
+    c2 = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], Any[d1]), Broyden())
+    @test SciMLBase.successful_retcode(solve!(c2))
+    @test_throws ArgumentError reinit!(c2, [1.0]; p = Any[d2])
+    @test_throws ArgumentError reinit!(c2, [1.0]; p = Any[d1, d2])
+end

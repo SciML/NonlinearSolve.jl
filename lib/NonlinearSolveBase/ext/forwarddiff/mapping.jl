@@ -471,6 +471,10 @@ function _map_tri_sym_hess_wrapper(g::G, x::_TriSymHessWrapper, state) where {G}
                         tmp[i, j] = v
                     end
                 end
+            catch err
+                err isa InterruptException && rethrow()
+                imm_key !== nothing && (st.imm_memo[imm_key] = (x, false))
+                return x
             finally
                 imm_key !== nothing && delete!(st.imm_active, imm_key)
             end
@@ -726,6 +730,10 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                         changed |= nv !== v
                     end
                 end
+            catch err
+                err isa InterruptException && rethrow()
+                imm_key !== nothing && (st.imm_memo[imm_key] = (x, false))
+                return x
             finally
                 imm_key !== nothing && delete!(st.imm_active, imm_key)
             end
@@ -2094,7 +2102,7 @@ function _collect_dual_types!(
         end
     elseif x isa AbstractArray && (
             _is_dense_indexable(x) ||
-                x isa SubArray ||
+                (x isa SubArray && _is_dense_subarray_parent(parent(x))) ||
                 fieldcount(typeof(x)) == 0
         )
         for i in eachindex(x)
