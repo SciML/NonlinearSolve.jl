@@ -22,7 +22,7 @@ module SimpleNonlinearSolve
 using ConcreteStructs: @concrete
 using PrecompileTools: @compile_workload, @setup_workload
 using Reexport: @reexport
-using Setfield: @set!
+using Accessors: @reset
 
 using BracketingNonlinearSolve: BracketingNonlinearSolve
 using CommonSolve: CommonSolve, solve, init, solve!
