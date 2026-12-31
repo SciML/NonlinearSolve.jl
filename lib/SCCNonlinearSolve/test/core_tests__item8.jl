@@ -194,7 +194,7 @@ end
     @test solve!(cache2).u == stepped_sol.u == sol_direct.u
 end
 
-# `solve_single_scc`/`solve` pass each block's `explicitfuns!` the solutions of every
+# `_solve_single_scc`/`solve` pass each block's `explicitfuns!` the solutions of every
 # prior block in a specific representation: a `Tuple` for tuple-form blocks, or a typed
 # `view` into a concrete `Vector` (so `FunctionWrappers`-typed `explicitfuns!` can
 # dispatch) for vector-form blocks. `step!` must pass the identical representation, not
