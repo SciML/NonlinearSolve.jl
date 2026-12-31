@@ -4,8 +4,8 @@ using SparseConnectivityTracer, BandedMatrices, LinearAlgebra, SparseArrays,
     SparseMatrixColorings
 
 N = 16
-p = rand(N)
-u0 = rand(N)
+p = collect(range(0.2, 0.8; length = N))
+u0 = collect(range(0.9, 0.1; length = N))
 
 function f!(du, u, p)
     for i in 2:(length(u) - 1)

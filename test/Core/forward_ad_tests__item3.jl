@@ -5,7 +5,7 @@ using ForwardDiff
 function multiple_solves(ps::Vector)
     res = similar(ps, 4, length(ps))
     for (i, p) in enumerate(ps)
-        prob = NonlinearProblem{false}((u, p) -> u .* u .- p, rand(4), ps[i])
+        prob = NonlinearProblem{false}((u, p) -> u .* u .- p, [0.2, 0.4, 0.6, 0.8], ps[i])
         sol = solve(prob)
         res[:, i] .= sol.u
     end
@@ -14,7 +14,7 @@ end
 
 function multiple_solves_cached(ps::Vector)
     res = similar(ps, 4, length(ps))
-    prob = NonlinearProblem{false}((u, p) -> u .* u .- p, rand(4), ps[1])
+    prob = NonlinearProblem{false}((u, p) -> u .* u .- p, [0.2, 0.4, 0.6, 0.8], ps[1])
     cache = init(prob, NewtonRaphson())
     for (i, p) in enumerate(ps)
         reinit!(cache; p)

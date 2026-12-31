@@ -1,12 +1,13 @@
 using NonlinearSolve
 
-using CUDA, NonlinearSolveBase, Test, LinearAlgebra
+using CUDA, NonlinearSolveBase, Test, LinearAlgebra, StableRNGs
 
 if CUDA.functional()
     CUDA.allowscalar(false)
-    du = cu(rand(4))
-    u = cu(rand(4))
-    uprev = cu(rand(4))
+    rng = StableRNG(0)
+    du = cu(rand(rng, 4))
+    u = cu(rand(rng, 4))
+    uprev = cu(rand(rng, 4))
     TERMINATION_CONDITIONS = [
         RelTerminationMode, AbsTerminationMode,
     ]

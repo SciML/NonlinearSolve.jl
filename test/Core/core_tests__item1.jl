@@ -2,7 +2,8 @@ using NonlinearSolve
 
 dataIn = 1:10
 f(x, p) = x[1] * dataIn .^ 2 .+ x[2] * dataIn .+ x[3]
-dataOut = f([1, 2, 3], nothing) + 0.1 * randn(10, 1)
+noise = reshape([0.1, -0.05, 0.02, 0.08, -0.1, 0.03, -0.07, 0.05, 0.01, -0.04], 10, 1)
+dataOut = f([1, 2, 3], nothing) + noise
 
 resid(x, p) = f(x, p) - dataOut
 jac(x, p) = [dataIn .^ 2 dataIn ones(10, 1)]

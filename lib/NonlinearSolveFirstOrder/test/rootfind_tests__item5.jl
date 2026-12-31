@@ -1,7 +1,7 @@
 using NonlinearSolveFirstOrder
 include("setup_corerootfindtesting.jl")
 
-using ADTypes, Random, LinearSolve, LinearAlgebra
+using ADTypes, Random, LinearSolve, LinearAlgebra, StableRNGs
 using StaticArrays: @SVector
 using Zygote, ForwardDiff, FiniteDiff
 
@@ -12,7 +12,7 @@ end
 
 preconditioners = [
     (u0) -> nothing,
-    u0 -> ((args...) -> (Diagonal(rand!(similar(u0))), nothing)),
+    u0 -> ((args...) -> (Diagonal(rand!(StableRNG(0), similar(u0))), nothing)),
 ]
 
 # Filter autodiff backends based on Julia version
@@ -50,7 +50,7 @@ end
                             A,
                             p = nothing,
                         ) -> (
-                            Diagonal(randn!(similar(A, size(A, 1)))), LinearAlgebra.I,
+                            Diagonal(randn!(StableRNG(0), similar(A, size(A, 1)))), LinearAlgebra.I,
                         )
                     ),
                 ),

@@ -1,7 +1,7 @@
 using NonlinearSolveFirstOrder
 include("setup_corerootfindtesting.jl")
 
-using LinearAlgebra, LinearSolve, ADTypes
+using LinearAlgebra, LinearSolve, ADTypes, StableRNGs
 
 function F(u::Vector{Float64}, p::Vector{Float64})
     Δ = Tridiagonal(-ones(99), 2 * ones(100), -ones(99))
@@ -27,7 +27,7 @@ function JVP!(
     return nothing
 end
 
-u0 = rand(100)
+u0 = rand(StableRNG(0), 100)
 
 prob = NonlinearProblem(NonlinearFunction{false}(F; jvp = JVP), u0, u0)
 sol = solve(prob, NewtonRaphson(; linsolve = KrylovJL_GMRES()); abstol = 1.0e-13)

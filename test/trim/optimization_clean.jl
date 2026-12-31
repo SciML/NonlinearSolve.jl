@@ -26,8 +26,8 @@ end
 function minimize(x)
     autodiff = AutoForwardDiff(; chunksize = 1)
     alg = TrustRegion(; autodiff, linsolve = LS.CholeskyFactorization())
-    ps = MyParams(rand(), hermitianpart(rand(2, 2) + 2I))
-    prob = NonlinearLeastSquaresProblem{false}(f, rand(2), ps)
+    ps = MyParams(0.5, hermitianpart([2.5 0.25; 0.25 2.75]))
+    prob = NonlinearLeastSquaresProblem{false}(f, [0.25, 0.75], ps)
     sol = solve(prob, alg)
     return sol
 end

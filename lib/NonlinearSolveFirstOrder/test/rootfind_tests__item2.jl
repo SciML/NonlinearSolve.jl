@@ -1,7 +1,7 @@
 using NonlinearSolveFirstOrder
 include("setup_corerootfindtesting.jl")
 
-using ADTypes, LineSearch, LinearAlgebra, Random, LinearSolve
+using ADTypes, LineSearch, LinearAlgebra, Random, LinearSolve, StableRNGs
 using LineSearches: LineSearches
 using StaticArrays: @SVector
 using SciMLOperators: MatrixOperator
@@ -70,7 +70,7 @@ end
                                 A,
                                 p = nothing,
                             ) -> (
-                                Diagonal(randn!(similar(A, size(A, 1)))), LinearAlgebra.I,
+                                Diagonal(randn!(StableRNG(0), similar(A, size(A, 1)))), LinearAlgebra.I,
                             )
                         ),
                     ),

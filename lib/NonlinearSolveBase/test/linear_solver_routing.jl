@@ -7,10 +7,11 @@ using ForwardDiff: ForwardDiff
 # factorization is cached and `reuse_A_if_factorization` works.
 
 stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
-b = rand(4)
-u = rand(4)
+b = [0.2, 0.4, 0.6, 0.8]
+u = zeros(4)
 
-A_dense_sym = Symmetric(rand(4, 4) + 5I)
+A_dense = [5.0 0.2 0.3 0.4; 0.4 5.1 0.2 0.3; 0.3 0.4 5.2 0.2; 0.2 0.3 0.4 5.3]
+A_dense_sym = Symmetric(A_dense)
 lc = NonlinearSolveBase.construct_linear_solver(
     nothing, nothing, A_dense_sym, b, u, nothing; stats
 )
@@ -81,7 +82,7 @@ end
 
 # Plain dense matrices go to LinearSolve (unchanged behavior)
 lc_dense = NonlinearSolveBase.construct_linear_solver(
-    nothing, nothing, rand(4, 4) + 5I, b, u, nothing; stats
+    nothing, nothing, A_dense, b, u, nothing; stats
 )
 @test lc_dense isa NonlinearSolveBase.LinearSolveJLCache
 
@@ -90,7 +91,7 @@ lc_dense = NonlinearSolveBase.construct_linear_solver(
 # call re-set `A` — factorization algorithms refactorized on every solve even when the
 # caller requested reuse via `reuse_A_if_factorization`, and `nfactors` never moved.
 stats_reuse = SciMLBase.NLStats(0, 0, 0, 0, 0)
-A_fact = rand(4, 4) + 5I
+A_fact = A_dense
 lc_fact = NonlinearSolveBase.construct_linear_solver(
     nothing, LUFactorization(), copy(A_fact), copy(b), copy(u), nothing;
     stats = stats_reuse

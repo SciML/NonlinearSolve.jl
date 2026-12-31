@@ -1,20 +1,21 @@
-using NonlinearSolveBase, LinearSolve, LinearAlgebra, SciMLBase
+using NonlinearSolveBase, LinearSolve, LinearAlgebra, SciMLBase, StableRNGs
 
 # Dense `LUFactorization` refactorization through `construct_linear_solver` must not
 # copy `A`: the cache is inited on a NonlinearSolve-owned copy with `alias_A = true`,
 # so LinearSolve refactorizes in place (`lu!`) and `set_lincache_A!` refreshes the
 # aliased buffer via `copyto!` before every refactorization.
 
-@test NonlinearSolveBase.alias_A_for_refactorization(LUFactorization(), rand(4, 4))
-@test NonlinearSolveBase.alias_A_for_refactorization(nothing, rand(4, 4))
-@test !NonlinearSolveBase.alias_A_for_refactorization(QRFactorization(), rand(4, 4))
-@test !NonlinearSolveBase.alias_A_for_refactorization(nothing, Diagonal(rand(4)))
+@test NonlinearSolveBase.alias_A_for_refactorization(LUFactorization(), ones(4, 4))
+@test NonlinearSolveBase.alias_A_for_refactorization(nothing, ones(4, 4))
+@test !NonlinearSolveBase.alias_A_for_refactorization(QRFactorization(), ones(4, 4))
+@test !NonlinearSolveBase.alias_A_for_refactorization(nothing, Diagonal(ones(4)))
 
 refactorize_and_solve!(lc, A, b, u) = lc(; A, b, linu = u)
 
 n = 50
-A = rand(n, n) + 5I
-b = rand(n)
+rng = StableRNG(0)
+A = rand(rng, n, n) + 5I
+b = collect(range(0.1, 0.9; length = n))
 u = zeros(n)
 stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
 
@@ -32,7 +33,7 @@ res = refactorize_and_solve!(lc, A, b, u)
 
 # Refactorization with an updated `A` stays correct (the aliased buffer was destroyed
 # by `lu!`, so this exercises the full `copyto!` refresh).
-A2 = rand(n, n) + 5I
+A2 = rand(rng, n, n) + 5I
 res = refactorize_and_solve!(lc, A2, b, u)
 @test A2 != A_snapshot && res.u ≈ A2 \ b
 @test stats.nfactors == 2

@@ -3,17 +3,19 @@ using NonlinearSolveBase: Utils
 using ArrayInterface
 using SparseArrays
 using Test
+using StableRNGs
 
 @testset "dense buffers are zeroed" begin
-    @test all(iszero, Utils.safe_similar(rand(4)))
-    @test all(iszero, Utils.safe_similar(rand(4), 2, 3))
+    @test all(iszero, Utils.safe_similar(ones(4)))
+    @test all(iszero, Utils.safe_similar(ones(4), 2, 3))
     # BigFloat is the original motivation: unfilled, these entries are undef *references* and
     # `iszero` on them throws rather than returning garbage.
     @test all(iszero, Utils.safe_similar(BigFloat[1, 2, 3]))
 end
 
 @testset "sparse buffers are zeroed through their stored values" begin
-    A = sprand(20, 20, 0.2)
+    rng = StableRNG(0)
+    A = sprand(rng, 20, 20, 0.2)
     B = Utils.safe_similar(A)
     @test all(iszero, nonzeros(B))
     # The structural pattern must survive: it is what the prototype exists to carry, and sparse
@@ -21,7 +23,7 @@ end
     @test nnz(B) == nnz(A)
     @test rowvals(B) == rowvals(A)
     @test SparseArrays.getcolptr(B) == SparseArrays.getcolptr(A)
-    @test all(iszero, nonzeros(Utils.safe_similar(sprand(20, 0.2))))
+    @test all(iszero, nonzeros(Utils.safe_similar(sprand(rng, 20, 0.2))))
 end
 
 # GPU sparse matrices (`CuSparseMatrixCSC`, ...) implement no `setindex!` at all, so the generic
