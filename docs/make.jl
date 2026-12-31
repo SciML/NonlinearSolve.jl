@@ -52,6 +52,8 @@ makedocs(;
         "https://github.com/SciML/ColPrac/blob/master/README.md",
         "https://net-informations.com/faq/net/stack-heap.htm",  # Unreliable external site
         "https://iopscience.iop.org/article/10.1088/1757-899X/1276/1/012010/",  # IOP redirects to PerimeterX bot validator from CI
+        "https://docs.scipy.org/doc/scipy/reference/optimize.html",
+        "https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.broyden2.html#scipy-optimize-broyden2",
     ],
     checkdocs = :exports,
     plugins = [bib, interlinks],

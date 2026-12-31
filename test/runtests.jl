@@ -132,7 +132,8 @@ else
                 @time @safetestset "Default Algorithm Singular Handling" include("PolyAlgorithms/core_tests__item19.jl")
                 @time @safetestset "Default polyalgs are forward-mode only: Issue #837" include("PolyAlgorithms/core_tests__item20.jl")
                 @time @safetestset "Generated polyalg solve infers with alias_u0" include("PolyAlgorithms/alias_u0_inference_tests.jl")
-                return @time @safetestset "23 Test Problems: PolyAlgorithms" include("PolyAlgorithms/23_test_problems_tests__item1.jl")
+                @time @safetestset "23 Test Problems: PolyAlgorithms" include("PolyAlgorithms/23_test_problems_tests__item1.jl")
+                return @time @safetestset "Nonlinear Verbosity" include("Verbosity/verbosity_tests__item1.jl")
             end,
             "Verbosity" => function ()
                 return @time @safetestset "Nonlinear Verbosity" include("Verbosity/verbosity_tests__item1.jl")
@@ -157,7 +158,8 @@ else
                     @time @safetestset "Adjoint Tests" include("Adjoint/adjoint_tests__item1.jl")
                     @time @safetestset "maybe_wrap_nonlinear_f skips wrapping inside Enzyme.autodiff (#939)" include("Adjoint/adjoint_tests__item2.jl")
                     @time @safetestset "Enzyme reverse-mode over IIP NonlinearProblem (#939)" include("Adjoint/adjoint_tests__item3.jl")
-                    return @time @safetestset "Structural solution cotangent forwarded to backpass" include("Adjoint/adjoint_tests__item4.jl")
+                    @time @safetestset "Structural solution cotangent forwarded to backpass" include("Adjoint/adjoint_tests__item4.jl")
+                    return @time @safetestset "Bounds: nonlinear model" include("Bounds/bounds_tests__item3.jl")
                 end,
             ),
             "Wrappers" => (;
@@ -195,7 +197,7 @@ else
         ),
         # "All" runs the base-env groups only (Core + PolyAlgorithms + Verbosity); the
         # dep-adding groups and QA run only when selected by name.
-        all = ["Core", "PolyAlgorithms", "Verbosity"],
+        all = ["Core", "PolyAlgorithms"],
         sublib_env = "NONLINEARSOLVE_TEST_GROUP",
         lib_dir = LIB_DIR,
     )

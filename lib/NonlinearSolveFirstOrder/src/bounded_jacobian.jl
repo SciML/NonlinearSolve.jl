@@ -113,9 +113,9 @@ function _box_product_problem(prob, alg, fu, lb, ub, stats)
             (v, u, p) -> _box_difference_product(prob, fu, u, p, lb, ub, stats, v, transposed)
         end
         if name === :jvp
-            @set! f.jvp = product
+            @reset f.jvp = product
         else
-            @set! f.vjp = product
+            @reset f.vjp = product
         end
     end
     return SciMLBase.remake(prob; f)
@@ -162,17 +162,17 @@ function _box_construct_jacobian_cache(prob, alg, fu, u, ad, stats)
     end
     input, output = _box_as_array(scalar_input, u), _box_as_array(scalar_output, fu)
     wrapped_f = original
-    @set! wrapped_f.f = f
-    @set! wrapped_f.jac = jac
-    @set! wrapped_f.resid_prototype = output
+    @reset wrapped_f.f = f
+    @reset wrapped_f.jac = jac
+    @reset wrapped_f.resid_prototype = output
     if !SciMLBase.isinplace(prob)
         if SciMLBase.has_jvp(original)
-            @set! wrapped_f.jvp = (v, x, p) -> _box_as_array(
+            @reset wrapped_f.jvp = (v, x, p) -> _box_as_array(
                 scalar_output, original.jvp(_box_from_array(scalar_input, v), _box_from_array(scalar_input, x), p)
             )
         end
         if SciMLBase.has_vjp(original)
-            @set! wrapped_f.vjp = (v, x, p) -> _box_as_array(
+            @reset wrapped_f.vjp = (v, x, p) -> _box_as_array(
                 scalar_input, original.vjp(_box_from_array(scalar_output, v), _box_from_array(scalar_input, x), p)
             )
         end

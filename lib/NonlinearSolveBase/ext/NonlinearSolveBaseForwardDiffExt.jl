@@ -10,7 +10,7 @@ using FunctionWrappers: FunctionWrappers
 import FunctionWrappersWrappers
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, IntervalNonlinearProblem,
     NonlinearProblem, NonlinearLeastSquaresProblem, ImmutableNonlinearProblem, remake
-using Setfield: @set
+using Accessors: @set
 
 using LinearAlgebra: LinearAlgebra, dot, norm
 using NonlinearSolveBase: NonlinearSolveBase, Utils, InternalAPI,
