@@ -1555,3 +1555,111 @@ end
     @test SciMLBase.successful_retcode(ss)
     @test ForwardDiff.value(ss.u[1]) ≈ 3.0 atol = 1.0e-10
 end
+
+@testset "R49 regressions" begin
+    FDExt_r49 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+
+    # P0-1: mixed-depth same-tag Symbol Duals in _SanitizeAndRetag
+    D1_sm = ForwardDiff.Dual{:sym_mix, Float64, 1}
+    D2_sm = ForwardDiff.Dual{:sym_mix, D1_sm, 1}
+    a2_sm = D2_sm(
+        D1_sm(4.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((D1_sm(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    b1_sm = D1_sm(3.0, ForwardDiff.Partials((1.0,)))
+    ref_sm = sqrt(a2_sm + b1_sm)
+
+    sol_sm = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - (p.a + p.b)], [1.0], (a = a2_sm, b = b1_sm)),
+        NewtonRaphson(),
+    )
+    u_sm = sol_sm.u[1]
+    @test ForwardDiff.value(ForwardDiff.value(u_sm)) ≈
+        ForwardDiff.value(ForwardDiff.value(ref_sm)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(u_sm), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ref_sm), 1) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(u_sm, 1)) ≈
+        ForwardDiff.value(ForwardDiff.partials(ref_sm, 1)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_sm, 1), 1) ≈
+        ForwardDiff.partials(ForwardDiff.partials(ref_sm, 1), 1) atol = 1.0e-10
+
+    b0_sm = ForwardDiff.Dual{:sym_mix, Float64, 0}(3.0, ForwardDiff.Partials{0, Float64}(()))
+    san_sm = FDExt_r49._build_sanitizer(a2_sm)
+    sr_sm = FDExt_r49._SanitizeAndRetag{ForwardDiff.Tag{:r49_out, Float64}, D2_sm}(san_sm)
+    r_b0 = sr_sm(b0_sm)
+    @test ForwardDiff.value(r_b0) === 3.0
+    @test ForwardDiff.partials(r_b0, 1) === 0.0
+
+    sol_smv = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - (p.a + p.b[1])], [1.0], (a = a2_sm, b = D1_sm[b1_sm])),
+        NewtonRaphson(),
+    )
+    u_smv = sol_smv.u[1]
+    @test ForwardDiff.value(ForwardDiff.partials(u_smv, 1)) ≈
+        ForwardDiff.value(ForwardDiff.partials(ref_sm, 1)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(u_smv, 1), 1) ≈
+        ForwardDiff.partials(ForwardDiff.partials(ref_sm, 1), 1) atol = 1.0e-10
+
+    # P0-3: cyclic wrapper lifting / reinit! on Transpose, Adjoint, and SubArray(Transpose)
+    D_r49 = ForwardDiff.Dual{ForwardDiff.Tag{:r49_cyc, Float64}, Float64, 1}
+    d_r49 = D_r49(3.0, ForwardDiff.Partials((1.0,)))
+
+    for wrapper_fn in (Transpose, Adjoint)
+        M_d = Matrix{Union{D_r49, AbstractMatrix}}(undef, 2, 2)
+        W_d = wrapper_fn(M_d)
+        M_d[1, 1] = d_r49
+        M_d[2, 2] = d_r49
+        M_d[2, 1] = d_r49
+        M_d[1, 2] = W_d
+
+        c = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1, 1]], [1.0], W_d), Broyden())
+        s1 = solve!(c)
+        @test SciMLBase.successful_retcode(s1)
+        @test ForwardDiff.value(s1.u[1]) ≈ sqrt(3.0) atol = 1.0e-10
+
+        M_p = Matrix{Union{Float64, AbstractMatrix}}(undef, 2, 2)
+        M_p[1, 1] = 9.0
+        M_p[2, 2] = 4.0
+        M_p[1, 2] = 4.0
+        M_p[2, 1] = wrapper_fn(M_p)
+
+        reinit!(c; p = M_p)
+        s2 = solve!(c)
+        @test SciMLBase.successful_retcode(s2)
+        @test ForwardDiff.value(s2.u[1]) ≈ 3.0 atol = 1.0e-10
+
+        lifted_w = FDExt_r49._lift_to_dual_p(W_d, wrapper_fn(M_p))
+        @test lifted_w isa typeof(W_d)
+        @test ForwardDiff.value(parent(lifted_w)[1, 1]) ≈ 9.0 atol = 1.0e-10
+        M_p2 = Matrix{Union{Float64, AbstractMatrix}}(undef, 2, 2)
+        W_p2 = wrapper_fn(M_p2)
+        M_p2[1, 1] = 9.0
+        M_p2[2, 2] = 4.0
+        M_p2[2, 1] = 4.0
+        M_p2[1, 2] = W_p2
+        lifted_w2 = FDExt_r49._lift_to_dual_p(W_d, W_p2)
+        @test lifted_w2 isa typeof(W_d)
+        @test parent(lifted_w2)[1, 2] === lifted_w2
+    end
+
+    Mv_d = Matrix{Union{D_r49, AbstractMatrix}}(undef, 2, 2)
+    Vv_d = view(Transpose(Mv_d), 1:2, 1:2)
+    Mv_d[1, 1] = d_r49
+    Mv_d[2, 2] = d_r49
+    Mv_d[2, 1] = d_r49
+    Mv_d[1, 2] = Vv_d
+    cv = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1, 1]], [1.0], Vv_d), Broyden())
+    @test SciMLBase.successful_retcode(solve!(cv))
+    Mv_p = Matrix{Union{Float64, AbstractMatrix}}(undef, 2, 2)
+    Mv_p[1, 1] = 9.0
+    Mv_p[2, 2] = 4.0
+    Mv_p[1, 2] = 4.0
+    Mv_p[2, 1] = Transpose(Mv_p)
+    reinit!(cv; p = Mv_p)
+    sv2 = solve!(cv)
+    @test SciMLBase.successful_retcode(sv2)
+    @test ForwardDiff.value(sv2.u[1]) ≈ 3.0 atol = 1.0e-10
+
+    lifted_v = FDExt_r49._lift_to_dual_p(Vv_d, Mv_p)
+    @test lifted_v isa typeof(Vv_d)
+end

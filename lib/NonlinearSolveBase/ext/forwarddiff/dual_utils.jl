@@ -955,6 +955,14 @@ function _visit_tri_sym_hess(visit::F, x::_TriSymHessWrapper) where {F}
     return false
 end
 
+function _is_dense_subarray_parent(x)
+    p = x
+    while p isa Union{SubArray, Base.ReshapedArray, PermutedDimsArray}
+        p = parent(p)
+    end
+    return _is_dense_indexable(p)
+end
+
 function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
     D = _static_dual_type(x)
     D === Nothing && return false
@@ -1017,7 +1025,7 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
         acc isa _UnorderableDual && return acc
     elseif x isa AbstractArray && (
             _is_dense_indexable(x) ||
-                x isa SubArray ||
+                (x isa SubArray && _is_dense_subarray_parent(parent(x))) ||
                 fieldcount(typeof(x)) == 0
         )
         for i in eachindex(x)

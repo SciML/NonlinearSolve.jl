@@ -981,3 +981,32 @@ end
     ).u
     @test ForwardDiff.hessian(g_tspan, [1.0, 2.0]) ≈ expected_h atol = 1.0e-8
 end
+
+@testset "R49: mixed-depth same-tag Symbol Duals" begin
+    D1_sm = Dual{:sym_mix_iv, Float64, 1}
+    D2_sm = Dual{:sym_mix_iv, D1_sm, 1}
+    a2_sm = D2_sm(
+        D1_sm(4.0, Partials((1.0,))),
+        Partials((D1_sm(1.0, Partials((0.0,))),)),
+    )
+    b1_sm = D1_sm(3.0, Partials((1.0,)))
+    ref_sm = sqrt(a2_sm + b1_sm)
+
+    for alg in (Brent(), ModAB())
+        sol_iv = solve(
+            IntervalNonlinearProblem(
+                (u, p) -> u^2 - (p.a + p.b), (0.5, 5.0), (a = a2_sm, b = b1_sm)
+            ),
+            alg,
+        )
+        u_iv = sol_iv.u
+        @test ForwardDiff.value(ForwardDiff.value(u_iv)) ≈
+            ForwardDiff.value(ForwardDiff.value(ref_sm)) atol = 1.0e-10
+        @test partials(ForwardDiff.value(u_iv), 1) ≈
+            partials(ForwardDiff.value(ref_sm), 1) atol = 1.0e-10
+        @test ForwardDiff.value(partials(u_iv, 1)) ≈
+            ForwardDiff.value(partials(ref_sm, 1)) atol = 1.0e-10
+        @test partials(partials(u_iv, 1), 1) ≈
+            partials(partials(ref_sm, 1), 1) atol = 1.0e-10
+    end
+end

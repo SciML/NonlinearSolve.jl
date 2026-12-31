@@ -284,6 +284,33 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         end
         return view(lifted_arr, new_inds...)
     end
+    if (ismutable(p) || !isbitstype(typeof(p))) &&
+            !(isconcretetype(eltype(pt)) && eltype(pt) <: Number)
+        empty_pt = _alloc_empty_container_like(pt, size(arr))
+        if empty_pt !== nothing
+            ph_inds = (any(ax -> first(ax) != 1, axes(empty_pt)) || tind_has_offset) ?
+                _match_offset_view_inds(template, empty_pt, mat_p) : new_inds
+            placeholder = view(empty_pt, ph_inds...)
+            if placeholder isa typeof(template)
+                _register_cyclic_lift_placeholder!(typeof(template), p, placeholder, st)
+                lifted_parent = _lift_to_dual_p(pt, arr, st)
+                _fill_rewrapped_parent!(empty_pt, lifted_parent)
+                return placeholder
+            end
+        end
+        wkey = (:_wrap_lift, typeof(template), p)
+        wkey in st.active && return p
+        push!(st.active, wkey)
+        lifted_parent = try
+            _lift_to_dual_p(pt, arr, st)
+        finally
+            delete!(st.active, wkey)
+        end
+        if any(ax -> first(ax) != 1, axes(lifted_parent)) || tind_has_offset
+            return view(lifted_parent, _match_offset_view_inds(template, lifted_parent, mat_p)...)
+        end
+        return view(lifted_parent, new_inds...)
+    end
     lifted_parent = _lift_to_dual_p(pt, arr, st)
     if any(ax -> first(ax) != 1, axes(lifted_parent)) || tind_has_offset
         return view(lifted_parent, _match_offset_view_inds(template, lifted_parent, mat_p)...)
@@ -741,59 +768,88 @@ function _alloc_empty_container_like(pt, dims::Tuple)
     E_t = eltype(pt)
     if pt isa Array
         return Array{E_t, length(dims)}(undef, dims...)
-    elseif pt isa SubArray && parent(pt) isa Array
+    elseif pt isa SubArray
         parent_dims, new_inds = _subarray_shape(pt, dims)
-        arr_p = Array{E_t}(undef, parent_dims...)
-        out = view(arr_p, new_inds...)
+        arr_p = _alloc_empty_container_like(parent(pt), Tuple(parent_dims))
+        arr_p === nothing && return nothing
+        out = if any(ax -> first(ax) != 1, axes(arr_p)) ||
+                any(idx -> any(ax -> first(ax) != 1, axes(idx)), pt.indices)
+            try
+                view(arr_p, _match_offset_view_inds(pt, arr_p, Array{Int}(undef, dims...))...)
+            catch
+                return nothing
+            end
+        else
+            view(arr_p, new_inds...)
+        end
         return out isa typeof(pt) ? out : nothing
-    elseif pt isa PermutedDimsArray && parent(pt) isa Array
+    elseif pt isa PermutedDimsArray
         perm = _permuted_dims_perm(pt)
         N = length(perm)
         length(dims) == N || return nothing
         iperm = ntuple(i -> findfirst(==(i), perm)::Int, Val(N))
-        p_inv = Array{E_t, N}(undef, ntuple(d -> dims[iperm[d]], Val(N))...)
+        p_inv = _alloc_empty_container_like(parent(pt), ntuple(d -> dims[iperm[d]], Val(N)))
+        p_inv === nothing && return nothing
         out = PermutedDimsArray(p_inv, perm)
         return out isa typeof(pt) ? out : nothing
-    elseif pt isa Base.ReshapedArray && parent(pt) isa Array
+    elseif pt isa Base.ReshapedArray
         pt0 = parent(pt)
         len = prod(dims)
-        p_out = if ndims(pt0) == 1
-            Vector{E_t}(undef, len)
+        p_dims = if ndims(pt0) == 1
+            (len,)
         elseif len == length(pt0)
-            Array{E_t}(undef, size(pt0)...)
+            size(pt0)
         else
             return nothing
         end
+        p_out = _alloc_empty_container_like(pt0, p_dims)
+        p_out === nothing && return nothing
         out = reshape(p_out, dims)
         return out isa typeof(pt) ? out : nothing
-    elseif pt isa LinearAlgebra.Transpose && parent(pt) isa Array && length(dims) == 2
+    elseif pt isa LinearAlgebra.Transpose && length(dims) == 2
         m, n = dims
-        E_p = eltype(parent(pt))
-        tp = if parent(pt) isa AbstractVector && m == 1
-            Vector{E_p}(undef, n)
+        tp_dims = if parent(pt) isa AbstractVector && m == 1
+            (n,)
         elseif !(parent(pt) isa AbstractVector)
-            Matrix{E_p}(undef, n, m)
+            (n, m)
         else
             return nothing
         end
+        tp = _alloc_empty_container_like(parent(pt), tp_dims)
+        tp === nothing && return nothing
         out = LinearAlgebra.Transpose(tp)
         return out isa typeof(pt) ? out : nothing
-    elseif pt isa LinearAlgebra.Adjoint && parent(pt) isa Array && length(dims) == 2
+    elseif pt isa LinearAlgebra.Adjoint && length(dims) == 2
         m, n = dims
-        E_p = eltype(parent(pt))
-        ap = if parent(pt) isa AbstractVector && m == 1
-            Vector{E_p}(undef, n)
+        ap_dims = if parent(pt) isa AbstractVector && m == 1
+            (n,)
         elseif !(parent(pt) isa AbstractVector)
-            Matrix{E_p}(undef, n, m)
+            (n, m)
         else
             return nothing
         end
+        ap = _alloc_empty_container_like(parent(pt), ap_dims)
+        ap === nothing && return nothing
         out = LinearAlgebra.Adjoint(ap)
         return out isa typeof(pt) ? out : nothing
     elseif pt isa _TriSymHessWrapper && length(dims) == 2
         inner = _alloc_empty_container_like(parent(pt), dims)
         inner === nothing && return nothing
         out = _wrap_tri_sym_hess(pt, inner)
+        return out isa typeof(pt) ? out : nothing
+    elseif pt isa AbstractArray && ArrayInterface.can_setindex(pt) &&
+            !(
+            _is_sparse_csc(pt) || _is_sparse_vec(pt) ||
+                pt isa _LAStructuredParent ||
+                pt isa Union{
+                SubArray, Base.ReshapedArray, PermutedDimsArray,
+                LinearAlgebra.Transpose, LinearAlgebra.Adjoint,
+            }
+        ) && length(dims) == ndims(pt)
+        target_axes = ntuple(
+            d -> first(axes(pt, d)):(first(axes(pt, d)) + dims[d] - 1), ndims(pt)
+        )
+        out = similar(pt, E_t, target_axes)
         return out isa typeof(pt) ? out : nothing
     end
     return nothing
@@ -804,7 +860,21 @@ function _fill_rewrapped_parent!(dst, out)
     if dst isa _TriSymHessWrapper
         _fill_rewrapped_parent!(parent(dst), out)
         return dst
-    elseif dst isa SubArray && parent(dst) isa Array
+    elseif dst isa LinearAlgebra.Transpose && out isa LinearAlgebra.Transpose
+        _fill_rewrapped_parent!(parent(dst), parent(out))
+        return dst
+    elseif dst isa LinearAlgebra.Adjoint && out isa LinearAlgebra.Adjoint
+        _fill_rewrapped_parent!(parent(dst), parent(out))
+        return dst
+    elseif dst isa PermutedDimsArray && out isa PermutedDimsArray &&
+            _permuted_dims_perm(dst) == _permuted_dims_perm(out)
+        _fill_rewrapped_parent!(parent(dst), parent(out))
+        return dst
+    elseif dst isa Base.ReshapedArray && out isa Base.ReshapedArray &&
+            size(parent(dst)) == size(parent(out))
+        _fill_rewrapped_parent!(parent(dst), parent(out))
+        return dst
+    elseif dst isa SubArray && ArrayInterface.can_setindex(parent(dst))
         ok_z, zv = _inactive_zero(eltype(parent(dst)))
         for (di, si) in zip(eachindex(dst), eachindex(out))
             if isassigned(out, si)
@@ -814,7 +884,7 @@ function _fill_rewrapped_parent!(dst, out)
             end
         end
         return dst
-    elseif dst isa PermutedDimsArray && parent(dst) isa Array
+    elseif dst isa PermutedDimsArray && ArrayInterface.can_setindex(parent(dst))
         perm = _permuted_dims_perm(dst)
         N = length(perm)
         iperm = ntuple(i -> findfirst(==(i), perm)::Int, Val(N))
@@ -885,7 +955,7 @@ function _fill_rewrapped_parent!(dst, out)
             end
         end
         return dst
-    elseif dst isa Array
+    elseif dst isa AbstractArray && ArrayInterface.can_setindex(dst)
         ok_z, zv = _inactive_zero(eltype(dst))
         for (di, si) in zip(eachindex(dst), eachindex(out))
             if isassigned(out, si)
@@ -958,6 +1028,14 @@ function _lift_permuted_dims(template::PermutedDimsArray, p::AbstractArray, st::
                 return placeholder
             end
         end
+        wkey = (:_wrap_lift, typeof(template), p)
+        wkey in st.active && return p
+        push!(st.active, wkey)
+        try
+            return PermutedDimsArray(_lift_to_dual_p(pt, p_inv, st), perm)
+        finally
+            delete!(st.active, wkey)
+        end
     end
     return PermutedDimsArray(_lift_to_dual_p(pt, p_inv, st), perm)
 end
@@ -990,6 +1068,14 @@ function _lift_reshaped_array(template::Base.ReshapedArray, p::AbstractArray, st
                 _fill_rewrapped_parent!(empty_pt, lifted_pt)
                 return placeholder
             end
+        end
+        wkey = (:_wrap_lift, typeof(template), p)
+        wkey in st.active && return p
+        push!(st.active, wkey)
+        try
+            return reshape(_lift_to_dual_p(pt, p_parent, st), size(p))
+        finally
+            delete!(st.active, wkey)
         end
     end
     return reshape(_lift_to_dual_p(pt, p_parent, st), size(p))
@@ -1709,6 +1795,27 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         else
             _untranspose_for_lift(p, true, pt_p isa AbstractVector)
         end
+        if (ismutable(p) || !isbitstype(typeof(p))) &&
+                !(isconcretetype(eltype(pt_p)) && eltype(pt_p) <: Number)
+            empty_pt = _alloc_empty_container_like(pt_p, size(p_parent))
+            if empty_pt !== nothing
+                placeholder = LinearAlgebra.Adjoint(empty_pt)
+                if placeholder isa typeof(template)
+                    _register_cyclic_lift_placeholder!(typeof(template), p, placeholder, st)
+                    lifted_pt = _lift_to_dual_p(pt_p, p_parent, st)
+                    _fill_rewrapped_parent!(empty_pt, lifted_pt)
+                    return placeholder
+                end
+            end
+            wkey = (:_wrap_lift, typeof(template), p)
+            wkey in st.active && return p
+            push!(st.active, wkey)
+            try
+                return LinearAlgebra.Adjoint(_lift_to_dual_p(pt_p, p_parent, st))
+            finally
+                delete!(st.active, wkey)
+            end
+        end
         return LinearAlgebra.Adjoint(_lift_to_dual_p(pt_p, p_parent, st))
     elseif template isa LinearAlgebra.Transpose && p isa AbstractArray
         pt_p = parent(template)
@@ -1726,6 +1833,27 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 vec(transpose(p)) : transpose(p)
         else
             _untranspose_for_lift(p, false, pt_p isa AbstractVector)
+        end
+        if (ismutable(p) || !isbitstype(typeof(p))) &&
+                !(isconcretetype(eltype(pt_p)) && eltype(pt_p) <: Number)
+            empty_pt = _alloc_empty_container_like(pt_p, size(p_parent))
+            if empty_pt !== nothing
+                placeholder = LinearAlgebra.Transpose(empty_pt)
+                if placeholder isa typeof(template)
+                    _register_cyclic_lift_placeholder!(typeof(template), p, placeholder, st)
+                    lifted_pt = _lift_to_dual_p(pt_p, p_parent, st)
+                    _fill_rewrapped_parent!(empty_pt, lifted_pt)
+                    return placeholder
+                end
+            end
+            wkey = (:_wrap_lift, typeof(template), p)
+            wkey in st.active && return p
+            push!(st.active, wkey)
+            try
+                return LinearAlgebra.Transpose(_lift_to_dual_p(pt_p, p_parent, st))
+            finally
+                delete!(st.active, wkey)
+            end
         end
         return LinearAlgebra.Transpose(_lift_to_dual_p(pt_p, p_parent, st))
     elseif template isa LinearAlgebra.UpperHessenberg && p isa LinearAlgebra.UpperHessenberg

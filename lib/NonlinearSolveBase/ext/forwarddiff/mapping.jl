@@ -1232,6 +1232,10 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             push!(st.imm_active, imm_key)
             out_ro, ro_changed = try
                 _map_readonly_array(g, x, st)
+            catch err
+                (_is_builtin_array(x) || err isa InterruptException) && rethrow()
+                st.imm_memo[imm_key] = (x, false)
+                return x
             finally
                 delete!(st.imm_active, imm_key)
             end
@@ -1248,7 +1252,13 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             st.imm_memo[imm_key] = (out_ro, ro_changed)
             return out_ro
         end
-        out, ro_changed = _map_readonly_array(g, x, st)
+        out, ro_changed = try
+            _map_readonly_array(g, x, st)
+        catch err
+            (_is_builtin_array(x) || err isa InterruptException) && rethrow()
+            ismutable(x) && (st.memo[x] = x)
+            return x
+        end
         if !_is_builtin_array(x) && ro_changed && !_accept_custom_mapped(g, x, out)
             ismutable(x) && (st.memo[x] = x)
             return x
@@ -1286,21 +1296,52 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             push!(st.imm_active, imm_key)
         end
     end
-    tmp = similar(x, _is_open_scalar_type(eltype(x)) ? eltype(x) : Any)
+    local tmp
     changed = false
-    try
-        for i in eachindex(x)
-            isassigned(x, i) || continue
-            v = x[i]
-            nv = _map_duals(g, v, st)
-            tmp[i] = nv
-            changed |= nv !== v
+    if _is_builtin_array(x)
+        tmp = similar(x, _is_open_scalar_type(eltype(x)) ? eltype(x) : Any)
+        try
+            for i in eachindex(x)
+                isassigned(x, i) || continue
+                v = x[i]
+                nv = _map_duals(g, v, st)
+                tmp[i] = nv
+                changed |= nv !== v
+            end
+        finally
+            if is_mut
+                delete!(st.active, x)
+            elseif imm_key !== nothing
+                delete!(st.imm_active, imm_key)
+            end
         end
-    finally
-        if is_mut
-            delete!(st.active, x)
-        elseif imm_key !== nothing
-            delete!(st.imm_active, imm_key)
+    else
+        try
+            local_tmp = similar(x, _is_open_scalar_type(eltype(x)) ? eltype(x) : Any)
+            local_changed = false
+            for i in eachindex(x)
+                isassigned(x, i) || continue
+                v = x[i]
+                nv = _map_duals(g, v, st)
+                local_tmp[i] = nv
+                local_changed |= nv !== v
+            end
+            tmp = local_tmp
+            changed = local_changed
+        catch err
+            err isa InterruptException && rethrow()
+            if is_mut
+                st.memo[x] = x
+            elseif imm_key !== nothing
+                st.imm_memo[imm_key] = (x, false)
+            end
+            return x
+        finally
+            if is_mut
+                delete!(st.active, x)
+            elseif imm_key !== nothing
+                delete!(st.imm_active, imm_key)
+            end
         end
     end
     if is_mut
@@ -2169,6 +2210,26 @@ end
 _leaf_target_dual(::_SanitizeAndRetag{T, D}) where {T, D} = D
 _SanitizeAndRetag{T, D}(san::S) where {T, D, S <: _SanitizeSymbolTags} =
     _SanitizeAndRetag{T, D, S}(san)
+@inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
+        x::Dual{Td, V_x, N_d}
+    ) where {T, Td, Vd, N_d, V_x}
+    v = r.san(ForwardDiff.value(x))
+    ps = _make_partials(typeof(v), map(r.san, Tuple(ForwardDiff.partials(x))))
+    return Dual{T}(v, ps)
+end
+@inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
+        x::Dual{Td, V_x, 0}
+    ) where {T, Td, Vd, N_d, V_x}
+    v = r.san(ForwardDiff.value(x))
+    ps = _make_partials(typeof(v), ntuple(_ -> zero(v), Val(N_d)))
+    return Dual{T}(v, ps)
+end
+@inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, 0}})(
+        x::Dual{Td, V_x, 0}
+    ) where {T, Td, Vd, V_x}
+    v = r.san(ForwardDiff.value(x))
+    return Dual{T}(v, _make_partials(typeof(v), ()))
+end
 function (r::_SanitizeAndRetag{T, D})(x::Dual) where {T, D}
     d = r.san(convert(D, x))
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
