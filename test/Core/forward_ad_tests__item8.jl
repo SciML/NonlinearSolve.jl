@@ -1146,9 +1146,19 @@ end
     end
     @test d_oop_int ≈ fill(0.25, 2, 2) atol = 1.0e-8
 
+    nf_act = NonlinearFunction{false}((u, p) -> u .^ 2 .- p)
+    primal_act = solve(
+        NonlinearLeastSquaresProblem(
+            nf_act, [1.5 1.5; 1.5 1.5], 4.0;
+            lb = [0.0 0.0; 0.0 0.0], ub = [1.0 5.0; 5.0 5.0],
+        ),
+        TrustRegion(),
+    )
+    @test SciMLBase.successful_retcode(primal_act)
+    @test primal_act.u ≈ [1.0 2.0; 2.0 2.0] atol = 1.0e-8
     d_oop_act = ForwardDiff.derivative(4.0) do a
-        prob = NonlinearProblem{false}(
-            (u, p) -> u .^ 2 .- p, [1.5 1.5; 1.5 1.5], a;
+        prob = NonlinearLeastSquaresProblem(
+            nf_act, [1.5 1.5; 1.5 1.5], a;
             lb = [0.0 0.0; 0.0 0.0], ub = [1.0 5.0; 5.0 5.0],
         )
         return solve(prob, TrustRegion()).u

@@ -6,7 +6,17 @@ function InternalAPI.reinit!(
     p_d isa _UnorderableDual && throw(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
     )
-    if p_d isa Dual && !_same_tag(p_d, cache.dual) &&
+    if p_d isa Dual && _same_tag(p_d, cache.dual)
+        np = _dual_npartials(p_d)
+        nc = _dual_npartials(cache.dual)
+        if np != 0 && np != nc
+            throw(
+                ArgumentError(
+                    lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) ($nc partials) using parameters of type $(typeof(p)) ($np partials)"
+                )
+            )
+        end
+    elseif p_d isa Dual &&
             !_has_dual_tag(typeof(p_d).parameters[1], typeof(ForwardDiff.value(cache.dual)))
         throw(
             ArgumentError(
@@ -59,13 +69,24 @@ function InternalAPI.reinit!(
         )
     end
     u0_state = u0 === nothing ? NonlinearSolveBase.get_u(cache.cache) : u0
-    _dual_zero(u0_state) isa _UnorderableDual && throw(
+    u0_d = _dual_zero(u0_state)
+    u0_d isa _UnorderableDual && throw(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from u0 of type $(typeof(u0_state))")
     )
+    if u0_d isa Dual && _same_tag(u0_d, cache.dual)
+        nu = _dual_npartials(u0_d)
+        nc = _dual_npartials(cache.dual)
+        if nu != 0 && nu != nc
+            throw(
+                ArgumentError(
+                    lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) ($nc partials) using u0 of type $(typeof(u0_state)) ($nu partials)"
+                )
+            )
+        end
+    end
     a = _primal_tol(abstol)
     r = _primal_tol(reltol)
     if cache.native isa Val{true}
-        u0_d = _dual_zero(u0_state)
         if u0_d isa Dual && !_same_tag(u0_d, cache.dual) &&
                 _safe_promote_dual(typeof(cache.dual), typeof(u0_d)) !== typeof(cache.dual)
             throw(
@@ -74,7 +95,7 @@ function InternalAPI.reinit!(
                 )
             )
         end
-        state = convert(typeof(NonlinearSolveBase.get_u(cache.cache)), u0_state)
+        state = _coerce_prob_u0(NonlinearSolveBase.get_u(cache.cache), u0_state)
         _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache, state; p = dual_p, kwargs...)
     elseif u0 === nothing && cache.cache isa NonlinearSolveForwardDiffCache
         _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache; p = values_p, kwargs...)

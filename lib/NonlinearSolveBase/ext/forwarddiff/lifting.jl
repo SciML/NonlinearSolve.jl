@@ -236,6 +236,52 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     pt_has_offset = any(ax -> first(ax) != 1, axes(pt))
     p_has_offset = any(ax -> first(ax) != 1, axes(mat_p))
     tind_has_offset = any(idx -> any(ax -> first(ax) != 1, axes(idx)), template.indices)
+    if isempty(parent_dims) && length(mat_p) != 1
+        if isempty(mat_p)
+            mat_p = Array{eltype(mat_p), 0}(undef)
+        else
+            has_first = false
+            local first_v
+            for i in eachindex(mat_p)
+                isassigned(mat_p, i) || continue
+                vi = mat_p[i]
+                if !has_first
+                    first_v = vi
+                    has_first = true
+                elseif !isequal(vi, first_v)
+                    throw(
+                        ArgumentError(
+                            "cannot lift distinct values into a 0-dimensional SubArray parent"
+                        )
+                    )
+                end
+            end
+            mat_p = has_first ? fill(first_v) : Array{eltype(mat_p), 0}(undef)
+        end
+    elseif !isempty(parent_dims) && prod(parent_dims) != length(mat_p) &&
+            any(idx -> idx isa AbstractArray{<:CartesianIndex} && length(eltype(idx)) == 0, template.indices)
+        slice_inds = ntuple(ndims(mat_p)) do d
+            d <= length(template.indices) &&
+                template.indices[d] isa AbstractArray{<:CartesianIndex} &&
+                length(eltype(template.indices[d])) == 0 ?
+                first(axes(mat_p, d)) : axes(mat_p, d)
+        end
+        sliced = mat_p[slice_inds...]
+        for I in CartesianIndices(axes(mat_p))
+            isassigned(mat_p, I) || continue
+            ref_I = ntuple(ndims(mat_p)) do d
+                slice_inds[d] isa Integer ? slice_inds[d] : I[d]
+            end
+            if !isassigned(mat_p, ref_I...) || !isequal(mat_p[I], mat_p[ref_I...])
+                throw(
+                    ArgumentError(
+                        "cannot lift distinct values into a repeated CartesianIndex{0} SubArray parent"
+                    )
+                )
+            end
+        end
+        mat_p = sliced
+    end
     if pt_has_offset && !(pt isa _LAStructuredParent) && ArrayInterface.can_setindex(pt)
         target_axes = _offset_target_axes(template, pt, mat_p)
         lifted_parent = similar(pt, eltype(pt), target_axes)
@@ -630,31 +676,49 @@ function _match_offset_view_inds(
                 idx_ndims,
             )
             k += idx_ndims
-            tail_coords = ntuple(
-                j -> first(axes(lifted_parent, min(pd + j, ndims(lifted_parent)))),
-                max(ci_N - 1, 0),
-            )
-            if ArrayInterface.can_setindex(idx)
-                target_idx_axes = ntuple(idx_ndims) do j
-                    i_ax = axes(idx, j)
-                    p_ax = p_axes_slice[j]
-                    (first(i_ax) != 1 && first(p_ax) == 1) ?
-                        (first(i_ax):(first(i_ax) + length(p_ax) - 1)) : p_ax
+            if ci_N == 0
+                if ArrayInterface.can_setindex(idx)
+                    target_idx_axes = ntuple(idx_ndims) do j
+                        i_ax = axes(idx, j)
+                        p_ax = p_axes_slice[j]
+                        (first(i_ax) != 1 && first(p_ax) == 1) ?
+                            (first(i_ax):(first(i_ax) + length(p_ax) - 1)) : p_ax
+                    end
+                    out_idx = similar(idx, target_idx_axes)
+                    fill!(out_idx, CartesianIndex())
+                    matched[d] = out_idx
+                else
+                    cand = fill(CartesianIndex(), map(length, p_axes_slice))
+                    matched[d] = (idx isa StaticArray && size(idx) == size(cand)) ?
+                        convert(typeof(idx), cand) : cand
                 end
-                out_idx = similar(idx, target_idx_axes)
-                for (di, v) in zip(eachindex(out_idx), ax)
-                    out_idx[di] = CartesianIndex(v, tail_coords...)
-                end
-                matched[d] = out_idx
             else
-                cand = reshape(
-                    [CartesianIndex(v, tail_coords...) for v in ax],
-                    map(length, p_axes_slice),
+                tail_coords = ntuple(
+                    j -> first(axes(lifted_parent, min(pd + j, ndims(lifted_parent)))),
+                    max(ci_N - 1, 0),
                 )
-                matched[d] = (idx isa StaticArray && size(idx) == size(cand)) ?
-                    convert(typeof(idx), cand) : cand
+                if ArrayInterface.can_setindex(idx)
+                    target_idx_axes = ntuple(idx_ndims) do j
+                        i_ax = axes(idx, j)
+                        p_ax = p_axes_slice[j]
+                        (first(i_ax) != 1 && first(p_ax) == 1) ?
+                            (first(i_ax):(first(i_ax) + length(p_ax) - 1)) : p_ax
+                    end
+                    out_idx = similar(idx, target_idx_axes)
+                    for (di, v) in zip(eachindex(out_idx), ax)
+                        out_idx[di] = CartesianIndex(v, tail_coords...)
+                    end
+                    matched[d] = out_idx
+                else
+                    cand = reshape(
+                        [CartesianIndex(v, tail_coords...) for v in ax],
+                        map(length, p_axes_slice),
+                    )
+                    matched[d] = (idx isa StaticArray && size(idx) == size(cand)) ?
+                        convert(typeof(idx), cand) : cand
+                end
             end
-            pd += max(ci_N, 1)
+            pd += ci_N
         else
             k += ndims(idx)
             matched[d] = first(ax):last(ax)
@@ -944,7 +1008,7 @@ function _fill_rewrapped_parent!(dst, out)
                     if safe_out
                         st_o, v = _safe_stored_entry(out, i, j)
                         (st_o == Int8(-1) || st_o == Int8(0)) && continue
-                        v = st_o == Int8(1) ? 1 : v
+                        v = st_o == Int8(1) ? _convert_leaf_target(eltype(dnz), 1) : v
                     else
                         isassigned(out, i, j) || continue
                         v = out[i, j]
@@ -980,7 +1044,7 @@ function _fill_rewrapped_parent!(dst, out)
                 if safe_out
                     st_o, v = _safe_stored_1d(out, i)
                     (st_o == Int8(-1) || st_o == Int8(0)) && continue
-                    v = st_o == Int8(1) ? 1 : v
+                    v = st_o == Int8(1) ? _convert_leaf_target(eltype(dnz), 1) : v
                 else
                     isassigned(out, i) || continue
                     v = out[i]
@@ -1198,7 +1262,7 @@ function _fill_rewrapped_parent!(dst, out)
                     dst[di] = vo
                 elseif st_o == Int8(1)
                     dst[di] = (isconcretetype(eltype(dst)) && eltype(dst) <: Number) ?
-                        one(eltype(dst)) : (ok_z ? oftype(zv, 1) : 1)
+                        one(eltype(dst)) : _convert_leaf_target(eltype(dst), 1)
                 elseif ok_z
                     dst[di] = zv
                 end
@@ -1507,6 +1571,28 @@ function _has_union_target(@nospecialize(T))
     return false
 end
 
+function _convert_dual_leaf(::Type{E}, x) where {E}
+    if E <: Dual && x isa Dual && _same_tag(zero(E), x)
+        np = _dual_npartials(x)
+        nt = _dual_npartials(zero(E))
+        if np == 0 && nt > 0
+            Vt = E.parameters[2]
+            v_conv = _convert_dual_leaf(Vt, ForwardDiff.value(x))
+            return Dual{E.parameters[1]}(v_conv, _zero_partials_val(zero(Vt), Val(nt)))
+        elseif np != nt
+            throw(
+                ArgumentError(
+                    lazy"cannot lift Dual of type $(typeof(x)) with $np partials into type $(E) with $nt partials"
+                )
+            )
+        end
+    elseif E <: Complex{<:Dual} && x isa Complex && (real(x) isa Dual || imag(x) isa Dual)
+        RE = real(E)
+        return Complex(_convert_dual_leaf(RE, real(x)), _convert_dual_leaf(RE, imag(x)))
+    end
+    return convert(E, x)
+end
+
 function _convert_leaf_target(::Type{V}, v) where {V}
     if V isa Union
         D = _find_union_dual_target(V, v)
@@ -1540,7 +1626,7 @@ function _convert_leaf_target(::Type{V}, v) where {V}
             return V(ntuple(i -> _convert_leaf_target(fts[i], getfield(v, i)), length(fts)))
         end
     end
-    return convert(V, v)
+    return _convert_dual_leaf(V, v)
 end
 
 function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
@@ -2220,7 +2306,10 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             _lift_to_dual_p(template.dv, p.dv, st),
             _lift_to_dual_p(template.ev, p.ev, st),
         )
-    elseif template isa _LAStructuredParent && p isa AbstractMatrix
+    elseif template isa _LAStructuredParent && p isa AbstractMatrix && !(
+            (template isa LinearAlgebra.Symmetric && p isa LinearAlgebra.Hermitian) ||
+                (template isa LinearAlgebra.Hermitian && p isa LinearAlgebra.Symmetric)
+        )
         arr = (_is_sparse_csc(p) || _has_union_sparse_or_la_parent(p)) ?
             _safe_materialize_array(p) : p
         _can_wrap_la_parent(template, arr) || throw(
@@ -2243,6 +2332,42 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         return _rewrap_lifted_parent(
             template, _safe_lift_la_array(template, arr, st), st
         )
+    elseif _is_banded_matrix(template) && _is_banded_matrix(p)
+        E_t = eltype(T)
+        out = similar(p, E_t)
+        _register_cyclic_lift_placeholder!(T, p, out, st)
+        tdata = getfield(template, :data)
+        pdata = getfield(p, :data)
+        odata = getfield(out, :data)
+        if isconcretetype(E_t) && E_t <: Number
+            fill!(odata, zero(E_t))
+        end
+        l_t = getfield(template, :l)
+        u_t = getfield(template, :u)
+        l_p = getfield(p, :l)
+        u_p = getfield(p, :u)
+        m_t, _ = size(template)
+        m_p, n_p = size(p)
+        same_sz = size(template) == size(p)
+        for j in 1:n_p
+            for i in max(1, j - u_p):min(m_p, j + l_p)
+                dr_p = u_p + i - j + 1
+                isassigned(pdata, dr_p, j) || continue
+                pv = pdata[dr_p, j]
+                if same_sz && max(1, j - u_t) <= i <= min(m_t, j + l_t)
+                    dr_t = u_t + i - j + 1
+                    if isassigned(tdata, dr_t, j)
+                        tv = tdata[dr_t, j]
+                        odata[dr_p, j] = (pv isa typeof(tv) || _lift_compatible(tv, pv)) ?
+                            _lift_to_dual_p(tv, pv, st) :
+                            _convert_leaf_target(E_t, pv)
+                        continue
+                    end
+                end
+                odata[dr_p, j] = _convert_leaf_target(E_t, pv)
+            end
+        end
+        return out
     elseif _is_sparse_csc(template) && _is_sparse_csc(p)
         colptr = convert(typeof(getfield(template, :colptr)), getfield(p, :colptr))
         rowval = convert(typeof(getfield(template, :rowval)), getfield(p, :rowval))
@@ -2318,8 +2443,8 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             ArgumentError("cannot convert range with step $(step(p)) to $(T)")
         )
         E = eltype(T)
-        s_v = convert(E, first(p))
-        e_v = convert(E, last(p))
+        s_v = _convert_dual_leaf(E, first(p))
+        e_v = _convert_dual_leaf(E, last(p))
         e_pad = (
                 !isempty(p) && (
                     _strip_all_duals(s_v) isa AbstractFloat ||
@@ -2330,7 +2455,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
     elseif template isa LinRange && p isa AbstractRange
         E = eltype(T)
         return LinRange{E, typeof(template.len)}(
-            convert(E, first(p)), convert(E, last(p)), length(p)
+            _convert_dual_leaf(E, first(p)), _convert_dual_leaf(E, last(p)), length(p)
         )
     elseif template isa StepRangeLen && p isa AbstractRange
         E = eltype(T)
@@ -2340,34 +2465,41 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         ref_v = if _is_twice_precision_type(R)
             hi_T = typeof(getfield(template.ref, :hi))
             p_tp_ref ?
-                R(convert(hi_T, getfield(p.ref, :hi)), convert(hi_T, getfield(p.ref, :lo))) :
-                R(convert(hi_T, first(p)))
+                R(
+                    _convert_dual_leaf(hi_T, getfield(p.ref, :hi)),
+                    _convert_dual_leaf(hi_T, getfield(p.ref, :lo)),
+                ) :
+                R(_convert_dual_leaf(hi_T, first(p)))
         else
-            (p isa StepRangeLen && !p_tp_ref) ? convert(R, p.ref) : convert(R, first(p))
+            (p isa StepRangeLen && !p_tp_ref) ?
+                _convert_dual_leaf(R, p.ref) : _convert_dual_leaf(R, first(p))
         end
         p_tp_step = p isa StepRangeLen && _is_twice_precision_type(typeof(p.step))
         step_v = if _is_twice_precision_type(S)
             hi_T = typeof(getfield(template.step, :hi))
             p_tp_step ?
-                S(convert(hi_T, getfield(p.step, :hi)), convert(hi_T, getfield(p.step, :lo))) :
-                S(convert(hi_T, step(p)))
+                S(
+                    _convert_dual_leaf(hi_T, getfield(p.step, :hi)),
+                    _convert_dual_leaf(hi_T, getfield(p.step, :lo)),
+                ) :
+                S(_convert_dual_leaf(hi_T, step(p)))
         else
-            convert(S, step(p))
+            _convert_dual_leaf(S, step(p))
         end
         off = (p isa StepRangeLen && (_is_twice_precision_type(R) == p_tp_ref)) ? p.offset : 1
         return StepRangeLen{E, R, S, typeof(template.len)}(ref_v, step_v, length(p), off)
     elseif template isa StepRange && p isa AbstractRange
         E = eltype(T)
         S = typeof(template.step)
-        s_v = convert(E, first(p))
+        s_v = _convert_dual_leaf(E, first(p))
         if length(p) == 1 && iszero(step(p))
             return StepRange{E, S}(s_v, one(S), s_v)
         end
         if isempty(p) && iszero(step(p))
             return StepRange{E, S}(s_v, one(S), s_v - oneunit(s_v))
         end
-        st_v = convert(S, step(p))
-        e_v = convert(E, last(p))
+        st_v = _convert_dual_leaf(S, step(p))
+        e_v = _convert_dual_leaf(E, last(p))
         e_pad = (
                 !isempty(p) && (
                     _strip_all_duals(s_v) isa AbstractFloat ||
@@ -2400,10 +2532,15 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                     bc isa T ? bc : convert(T, p)
                 end
             elseif T <: Array && p isa AbstractArray && (
-                    _is_sparse_csc(p) || _is_sparse_vec(p) ||
+                    _is_sparse_csc(p) || _is_sparse_vec(p) || _is_banded_matrix(p) ||
                         _has_union_sparse_or_la_parent(p)
                 )
                 _safe_convert_array(_safe_materialize_array(p), eltype(T))
+            elseif p isa AbstractArray && eltype(T) <: Union{Dual, Complex{<:Dual}} &&
+                    eltype(p) !== eltype(T) &&
+                    (eltype(p) <: Union{Dual, Complex{<:Dual}} || !isconcretetype(eltype(p)))
+                mapped = map(_ConvertEltype{eltype(T)}(), p)
+                mapped isa T ? mapped : convert(T, mapped)
             else
                 convert(T, p)
             end
@@ -2451,7 +2588,8 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 return out
             end
             if ArrayInterface.can_setindex(p) && !(
-                    _is_sparse_csc(p) || _is_sparse_vec(p) ||
+                    _is_sparse_csc(p) || _is_sparse_vec(p) || _is_banded_matrix(p) ||
+                        _is_banded_matrix(template) ||
                         p isa _LAStructuredParent || _has_union_sparse_or_la_parent(p)
                 )
                 out = similar(p, eltype(T))
@@ -2562,7 +2700,7 @@ function _lift_portion(template, p, portion::S, st::_LiftState) where {S}
 end
 
 struct _ConvertEltype{T} end
-@inline (::_ConvertEltype{T})(x) where {T} = convert(T, x)
+@inline (::_ConvertEltype{T})(x) where {T} = _convert_dual_leaf(T, x)
 
 _convert_u0_eltype(::Type{D}, u0::Number) where {D} = convert(D, u0)
 _convert_u0_eltype(::Type{D}, u0::AbstractArray{D}) where {D} = u0
@@ -2597,6 +2735,19 @@ function _coerce_prob_u0(target::T, u0) where {T}
             u0_next = _strip_duals(u0_clean)
             u0_next === u0_clean && break
             u0_clean = u0_next
+        end
+        if u0_clean isa Number
+            return _convert_dual_leaf(T, u0_clean)
+        elseif u0_clean isa AbstractArray && T <: AbstractArray &&
+                isconcretetype(eltype(T)) &&
+                eltype(T) <: Union{Dual, Complex{<:Dual}} &&
+                eltype(u0_clean) !== eltype(T) &&
+                (
+                eltype(u0_clean) <: Union{Dual, Complex{<:Dual}} ||
+                    !isconcretetype(eltype(u0_clean))
+            )
+            mapped = map(_ConvertEltype{eltype(T)}(), u0_clean)
+            return mapped isa T ? mapped : convert(T, mapped)
         end
         return convert(T, u0_clean)
     end

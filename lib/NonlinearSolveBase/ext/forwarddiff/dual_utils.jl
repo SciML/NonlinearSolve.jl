@@ -194,6 +194,25 @@ function _strip_tag_type(v::Val{T}, x::Dual{S}) where {T, S}
 end
 _strip_tag_type(::Val{T}, x) where {T} = x
 
+function _safe_promote_dual(
+        ::Type{D1}, ::Type{D2}
+    ) where {T1, V1, N1, T2, V2, N2, D1 <: Dual{T1, V1, N1}, D2 <: Dual{T2, V2, N2}}
+    D1 === D2 && return D1
+    if T1 === T2
+        if N1 == 0 || N2 == 0 || N1 == N2
+            Vp = (V1 <: Dual && V2 <: Dual) ? _safe_promote_dual(V1, V2) :
+                promote_type(V1, V2)
+            Vp === _UnorderableDual && return _UnorderableDual
+            return Dual{T1, Vp, N1 == 0 ? N2 : N1}
+        end
+        return _UnorderableDual
+    end
+    try
+        return promote_type(D1, D2)
+    catch
+        return _UnorderableDual
+    end
+end
 function _safe_promote_dual(::Type{D1}, ::Type{D2}) where {D1 <: Dual, D2 <: Dual}
     D1 === D2 && return D1
     try
@@ -286,7 +305,7 @@ function _combine_dual(a::Dual, b::Dual)
     typeof(a) === typeof(b) && return a + b
     D = _safe_promote_dual(typeof(a), typeof(b))
     D === _UnorderableDual && return _UnorderableDual()
-    return convert(D, a) + convert(D, b)
+    return zero(D)
 end
 _combine_dual(a::Dual, _) = a
 _combine_dual(_, b) = b
@@ -486,9 +505,16 @@ end
     )
 end
 
+function _is_dense_offset_array(x)
+    T = typeof(x)
+    return nameof(T) === :OffsetArray && hasfield(T, :parent) &&
+        _is_dense_indexable(getfield(x, :parent))
+end
+
 _is_dense_indexable(::Array) = true
 _is_dense_indexable(::StaticArray) = true
 _is_dense_indexable(x::SubArray) = _is_dense_indexable(parent(x))
+_is_dense_indexable(x::AbstractArray) = _is_dense_offset_array(x)
 _is_dense_indexable(::Any) = false
 
 @static if isdefined(Base, :GenericMemory)
@@ -512,6 +538,12 @@ function _is_sparse_vec(x)
         nameof(T) === :SparseVector
 end
 
+function _is_banded_matrix(x)
+    T = typeof(x)
+    return x isa AbstractMatrix && nameof(T) === :BandedMatrix &&
+        hasfield(T, :data) && hasfield(T, :l) && hasfield(T, :u)
+end
+
 @inline _is_structured_array(x) =
     x isa LinearAlgebra.Diagonal ||
     x isa Union{
@@ -526,7 +558,8 @@ end
 } ||
     x isa SubArray ||
     _is_sparse_csc(x) ||
-    _is_sparse_vec(x)
+    _is_sparse_vec(x) ||
+    _is_banded_matrix(x)
 
 
 const _TriSymHessWrapper = Union{
@@ -604,7 +637,10 @@ const _AnyWrappedArray = Union{
     isconcretetype(eltype(p)) && return false
     cur = p
     while true
-        (_is_sparse_csc(cur) || _is_sparse_vec(cur) || cur isa _LAStructuredParent) && return true
+        (
+            _is_sparse_csc(cur) || _is_sparse_vec(cur) || _is_banded_matrix(cur) ||
+                cur isa _LAStructuredParent
+        ) && return true
         if cur isa _AnyWrappedArray
             cur = parent(cur)
         else
@@ -721,6 +757,15 @@ function _safe_stored_entry(p, ri::Int, ci::Int)
     elseif _is_sparse_vec(p)
         ci == 1 || return (Int8(-1), nothing)
         return _safe_stored_1d(p, ri)
+    elseif _is_banded_matrix(p)
+        m, n = size(p)
+        (1 <= ri <= m && 1 <= ci <= n) || return (Int8(-1), nothing)
+        l = getfield(p, :l)
+        u = getfield(p, :u)
+        (ci - u <= ri <= ci + l) || return (Int8(0), nothing)
+        data = getfield(p, :data)
+        dr = u + ri - ci + 1
+        return isassigned(data, dr, ci) ? (Int8(2), data[dr, ci]) : (Int8(-1), nothing)
     elseif p isa LinearAlgebra.Diagonal
         return ri == ci ? _safe_stored_1d(p.diag, ri) : (Int8(0), nothing)
     elseif p isa LinearAlgebra.UnitUpperTriangular
@@ -938,6 +983,20 @@ function _visit_tri_sym_hess(visit::F, x::_TriSymHessWrapper) where {F}
             end
         end
         return false
+    elseif _is_banded_matrix(p)
+        m, n = size(p)
+        l = getfield(p, :l)
+        u = getfield(p, :u)
+        data = getfield(p, :data)
+        for j in 1:n
+            for i in max(1, j - u):min(m, j + l)
+                _is_active_entry(x, i, j) || continue
+                dr = u + i - j + 1
+                isassigned(data, dr, j) || continue
+                visit(data[dr, j]) && return true
+            end
+        end
+        return false
     elseif p isa _AnyWrappedArray
         m, n = size(p)
         for j in 1:n, i in 1:m
@@ -1023,7 +1082,23 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
             return acc isa _UnorderableDual
         end
         acc isa _UnorderableDual && return acc
-    elseif x isa SubArray && (parent(x) isa _LAStructuredParent || _has_union_sparse_or_la_parent(parent(x)))
+    elseif _is_banded_matrix(x)
+        m, n = size(x)
+        l = getfield(x, :l)
+        u = getfield(x, :u)
+        data = getfield(x, :data)
+        for j in 1:n
+            for i in max(1, j - u):min(m, j + l)
+                dr = u + i - j + 1
+                isassigned(data, dr, j) || continue
+                acc = _combine_dual(acc, _dual_zero_runtime(data[dr, j], seen, imm_seen, slot, intern))
+                acc isa _UnorderableDual && return acc
+            end
+        end
+    elseif x isa SubArray && (
+            parent(x) isa _LAStructuredParent || _is_banded_matrix(parent(x)) ||
+                _has_union_sparse_or_la_parent(parent(x))
+        )
         _visit_la_subarray(x) do v
             acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
             return acc isa _UnorderableDual

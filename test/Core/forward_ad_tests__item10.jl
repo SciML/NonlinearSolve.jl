@@ -1742,3 +1742,108 @@ end
     @test_throws ArgumentError reinit!(c2, [1.0]; p = Any[d2])
     @test_throws ArgumentError reinit!(c2, [1.0]; p = Any[d1, d2])
 end
+
+
+@testset "R51 regressions" begin
+    FDExt_r51 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    T1 = typeof(ForwardDiff.Tag(identity, Float64))
+    D1 = ForwardDiff.Dual{T1, Float64, 1}
+    D1_0 = ForwardDiff.Dual{T1, Float64, 0}
+    D1_2 = ForwardDiff.Dual{T1, Float64, 2}
+    d1 = D1(4.0, ForwardDiff.Partials((1.0,)))
+    d1_0 = D1_0(9.0, ForwardDiff.Partials{0, Float64}(()))
+    d1_2 = D1_2(9.0, ForwardDiff.Partials((1.0, 2.0)))
+
+    # P0-2: N=0 same-tag Dual u0 in solve, scalar iszero(Ju), and reinit!
+    s_u0_0 = solve(NonlinearProblem((u, p) -> u .^ 2 .- p, [d1_0], [d1]), Broyden())
+    @test SciMLBase.successful_retcode(s_u0_0)
+    @test ForwardDiff.value(s_u0_0.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_u0_0.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    Ds = ForwardDiff.Dual{:r51_bm_sym, Float64, 1}
+    Ds0 = ForwardDiff.Dual{:r51_bm_sym, Float64, 0}
+    s_sc_0 = solve(
+        NonlinearProblem(
+            (u, p) -> 0.0 * u + 0.0 * p,
+            Ds0(1.0, ForwardDiff.Partials{0, Float64}(())),
+            Ds(4.0, ForwardDiff.Partials((1.0,))),
+        ),
+        Broyden(),
+    )
+    @test ForwardDiff.value(s_sc_0.u) == 1.0
+    @test ForwardDiff.partials(s_sc_0.u, 1) == 0.0
+
+    c_u0_br = init(NonlinearProblem((u, p) -> u .^ 2 .- p, [1.0], [d1]), Broyden())
+    reinit!(c_u0_br, [d1_0]; p = [d1])
+    s_u0_br = solve!(c_u0_br)
+    @test SciMLBase.successful_retcode(s_u0_br)
+    @test ForwardDiff.value(s_u0_br.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_u0_br.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    c_u0_nat = init(NonlinearProblem((u, p) -> u .^ 2 .- p.a, [1.0], (; a = d1)), NewtonRaphson())
+    reinit!(c_u0_nat, [d1_0]; p = (; a = d1))
+    s_u0_nat = solve!(c_u0_nat)
+    @test SciMLBase.successful_retcode(s_u0_nat)
+    @test ForwardDiff.value(s_u0_nat.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_u0_nat.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    # P0-3: mismatched-N same-tag Duals in reinit! on Vector{Any} / Dict{Symbol, Any}
+    c0_any = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], Any[d1_0]), Broyden())
+    @test SciMLBase.successful_retcode(solve!(c0_any))
+    @test_throws ArgumentError reinit!(c0_any, [1.0]; p = Any[d1])
+
+    c1_any = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], Any[d1]), Broyden())
+    @test SciMLBase.successful_retcode(solve!(c1_any))
+    @test_throws ArgumentError reinit!(c1_any, [1.0]; p = Any[d1_2])
+    reinit!(c1_any, [1.0]; p = Any[d1_0])
+    s1_0 = solve!(c1_any)
+    @test SciMLBase.successful_retcode(s1_0)
+    @test ForwardDiff.value(s1_0.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s1_0.u[1], 1) == 0.0
+
+    c0_dict = init(
+        NonlinearProblem((u, p) -> [u[1]^2 - p[:a]], [1.0], Dict{Symbol, Any}(:a => d1_0)),
+        Broyden(),
+    )
+    @test_throws ArgumentError reinit!(c0_dict, [1.0]; p = Dict{Symbol, Any}(:a => d1))
+
+    # P1-1: N=0 -> N same-tag Dual p widening for concrete arrays and ranges
+    for (p0, pnew) in (
+            ([d1], [d1_0]),
+            (SA[d1], SA[d1_0]),
+            (Diagonal([d1]), Diagonal([d1_0])),
+            (sparse([1], [1], [d1], 2, 2), sparse([1], [1], [d1_0], 2, 2)),
+            (LinRange(d1, d1 + 1, 3), LinRange(d1_0, d1_0 + 1, 3)),
+            (UnitRange(d1, d1 + 2), UnitRange(d1_0, d1_0 + 2)),
+            (StepRangeLen(d1, one(d1), 3), StepRangeLen(d1_0, one(d1_0), 3)),
+            (StepRange(d1, one(d1), d1 + 2), StepRange(d1_0, one(d1_0), d1_0 + 2)),
+        )
+        c_w = init(NonlinearProblem((u, p) -> [u[1]^2 - first(p)], [1.0], p0), Broyden())
+        reinit!(c_w, [1.0]; p = pnew)
+        s_w = solve!(c_w)
+        @test SciMLBase.successful_retcode(s_w)
+        @test ForwardDiff.value(s_w.u[1]) ≈ 3.0 atol = 1.0e-10
+        @test ForwardDiff.partials(s_w.u[1], 1) == 0.0
+    end
+
+    # P1-3: SubArray with repeated CartesianIndex{0} over 0-D Array
+    v_ci0 = view(fill(d1), [CartesianIndex(), CartesianIndex()])
+    c_ci0 = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1]], [1.0], v_ci0), Broyden())
+    @test SciMLBase.successful_retcode(solve!(c_ci0))
+    reinit!(c_ci0, [1.0]; p = [9.0, 9.0])
+    s_ci0 = solve!(c_ci0)
+    @test SciMLBase.successful_retcode(s_ci0)
+    @test ForwardDiff.value(s_ci0.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_ci0.u[1], 1) == 0.0
+    @test_throws ArgumentError reinit!(c_ci0, [1.0]; p = [9.0, 10.0])
+
+    # P2-1: _fill_rewrapped_parent! structural unit into Union{Float32, D1} sparse matrix
+    dst_sp = SparseMatrixCSC{Union{Float32, D1}, Int}(2, 2, [1, 1, 1], Int[], Union{Float32, D1}[])
+    src_ut = UnitUpperTriangular(Float32[9.0 2.0; 0.0 9.0])
+    FDExt_r51._fill_rewrapped_parent!(dst_sp, src_ut)
+    @test dst_sp[1, 1] isa Union{Float32, D1}
+    @test ForwardDiff.value(dst_sp[1, 1]) == 1.0
+    @test dst_sp[2, 2] isa Union{Float32, D1}
+    @test ForwardDiff.value(dst_sp[2, 2]) == 1.0
+    @test dst_sp[1, 2] === Float32(2)
+end

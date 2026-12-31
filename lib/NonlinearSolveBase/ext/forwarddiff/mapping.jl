@@ -521,6 +521,94 @@ function _map_sparse_csc(g::G, x, state) where {G}
     )
 end
 
+function _map_banded_matrix(g::G, x, state) where {G}
+    E = eltype(x)
+    data = getfield(x, :data)
+    l = getfield(x, :l)
+    u = getfield(x, :u)
+    m, n = size(x)
+    st = state === nothing ? _MapState() : state
+    if haskey(st.memo, x)
+        cached = st.memo[x]
+        cached !== x && (st.changes += 1)
+        return cached
+    end
+    if x in st.active
+        if !_has_duals(x)
+            st.memo[x] = x
+            return x
+        end
+        out_cyc = similar(x, _is_open_scalar_type(E) ? E : Any)
+        st.changes += 1
+        st.memo[x] = out_cyc
+        return out_cyc
+    end
+    push!(st.active, x)
+    E_tmp = _is_open_scalar_type(E) ? E : Any
+    tmp_data = similar(data, E_tmp)
+    changed = false
+    try
+        for j in 1:n
+            for i in max(1, j - u):min(m, j + l)
+                dr = u + i - j + 1
+                isassigned(data, dr, j) || continue
+                v = data[dr, j]
+                nv = _map_duals(g, v, st)
+                tmp_data[dr, j] = nv
+                changed |= nv !== v
+            end
+        end
+    finally
+        delete!(st.active, x)
+    end
+    if haskey(st.memo, x)
+        out_c = st.memo[x]
+        out_c === x && return x
+        out_cdata = getfield(out_c, :data)
+        for j in 1:n
+            for i in max(1, j - u):min(m, j + l)
+                dr = u + i - j + 1
+                isassigned(tmp_data, dr, j) || continue
+                out_cdata[dr, j] = tmp_data[dr, j]
+            end
+        end
+        return out_c
+    end
+    E_strip = _is_open_scalar_type(E) ? E : _strip_type(g, E)
+    if !changed && E_strip === E
+        st.memo[x] = x
+        return x
+    end
+    E_out = if _is_open_scalar_type(E)
+        E
+    else
+        vals_t = Type[]
+        for j in 1:n
+            for i in max(1, j - u):min(m, j + l)
+                dr = u + i - j + 1
+                isassigned(tmp_data, dr, j) || continue
+                push!(vals_t, typeof(tmp_data[dr, j]))
+            end
+        end
+        isempty(vals_t) ? E_strip : reduce(typejoin, vals_t)
+    end
+    out = similar(x, E_out)
+    out_data = getfield(out, :data)
+    if isconcretetype(E_out) && E_out <: Number
+        fill!(out_data, zero(E_out))
+    end
+    for j in 1:n
+        for i in max(1, j - u):min(m, j + l)
+            dr = u + i - j + 1
+            isassigned(tmp_data, dr, j) || continue
+            out_data[dr, j] = tmp_data[dr, j]
+        end
+    end
+    st.changes += 1
+    st.memo[x] = out
+    return out
+end
+
 function _map_sym_herm(
         g::G, x::Union{LinearAlgebra.Symmetric, LinearAlgebra.Hermitian}, state,
     ) where {G}
@@ -861,6 +949,7 @@ function _map_structured_array(g::G, x, state) where {G}
     x isa SubArray && return _map_subarray(g, x, state)
     x isa Union{LinRange, UnitRange, StepRangeLen, StepRange} && return _map_range(g, x, state)
     _is_sparse_csc(x) && return _map_sparse_csc(g, x, state)
+    _is_banded_matrix(x) && return _map_banded_matrix(g, x, state)
     return _map_sparse_vec(g, x, state)
 end
 
@@ -2095,7 +2184,22 @@ function _collect_dual_types!(
             _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
             return false
         end
-    elseif x isa SubArray && (parent(x) isa _LAStructuredParent || _has_union_sparse_or_la_parent(parent(x)))
+    elseif _is_banded_matrix(x)
+        m, n = size(x)
+        l = getfield(x, :l)
+        u = getfield(x, :u)
+        data = getfield(x, :data)
+        for j in 1:n
+            for i in max(1, j - u):min(m, j + l)
+                dr = u + i - j + 1
+                isassigned(data, dr, j) || continue
+                _collect_dual_types!(data[dr, j], out, seen, imm_seen, imm_roots, slot, intern)
+            end
+        end
+    elseif x isa SubArray && (
+            parent(x) isa _LAStructuredParent || _is_banded_matrix(parent(x)) ||
+                _has_union_sparse_or_la_parent(parent(x))
+        )
         _visit_la_subarray(x) do v
             _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
             return false
@@ -2443,7 +2547,8 @@ _dual_tag_depth(tag, ::Type{Dual{T, V, N}}) where {T, V, N} =
     (tag === T ? 1 : 0) + _dual_tag_depth(tag, V)
 _dual_tag_depth(_, ::Type) = 0
 
-_extract_tag_partial(::Type{T}, x::Dual{T}, j::Int) where {T} = ForwardDiff.partials(x, j)
+_extract_tag_partial(::Type{T}, x::Dual{T, V, N}, j::Int) where {T, V, N} =
+    N == 0 ? zero(V) : ForwardDiff.partials(x, j)
 function _extract_tag_partial(::Type{T}, x::Dual{S, W, M}, j::Int) where {T, S, W, M}
     v_out = _extract_tag_partial(T, ForwardDiff.value(x), j)
     return Dual{S}(
@@ -2456,7 +2561,8 @@ function _extract_tag_partial(::Type{T}, x::Dual{S, W, M}, j::Int) where {T, S, 
 end
 _extract_tag_partial(::Type, x::Real, j::Int) = zero(x)
 
-_partial_for_tag(::Dual{T}, x::Dual{T}, j::Int) where {T} = ForwardDiff.partials(x, j)
+_partial_for_tag(::Dual{T}, x::Dual{T, V, N}, j::Int) where {T, V, N} =
+    N == 0 ? zero(V) : ForwardDiff.partials(x, j)
 function _partial_for_tag(::Dual{T, V}, x::Dual{S}, j::Int) where {T, V, S}
     _has_dual_tag(T, typeof(x)) || return zero(V)
     return _extract_tag_partial(T, x, j)
