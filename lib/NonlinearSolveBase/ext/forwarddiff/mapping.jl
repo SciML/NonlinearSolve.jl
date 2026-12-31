@@ -582,15 +582,20 @@ function _map_banded_matrix(g::G, x, state) where {G}
     E_out = if _is_open_scalar_type(E)
         E
     else
-        vals_t = Type[]
+        R = Union{}
+        nu = 0
         for j in 1:n
             for i in max(1, j - u):min(m, j + l)
                 dr = u + i - j + 1
                 isassigned(tmp_data, dr, j) || continue
-                push!(vals_t, typeof(tmp_data[dr, j]))
+                Ti = typeof(tmp_data[dr, j])
+                if !(Ti <: R)
+                    R = nu < 4 ? Union{R, Ti} : typejoin(R, Ti)
+                    nu += 1
+                end
             end
         end
-        isempty(vals_t) ? E_strip : reduce(typejoin, vals_t)
+        R === Union{} ? E_strip : R
     end
     out = similar(x, E_out)
     out_data = getfield(out, :data)
@@ -671,6 +676,68 @@ end
 _leaf_target_dual(::StripDual{D}) where {D} = D
 _leaf_target_dual(::RetagDual{T, D}) where {T, D} = D
 _leaf_target_dual(::Any) = nothing
+
+function _collapse_ci0_output(template::SubArray, mat_p, parent_dims)
+    if isempty(parent_dims) && length(mat_p) != 1
+        isempty(mat_p) && return Array{eltype(mat_p), 0}(undef)
+        has_first = false
+        local first_v
+        for i in eachindex(mat_p)
+            isassigned(mat_p, i) || continue
+            vi = mat_p[i]
+            if !has_first
+                first_v = vi
+                has_first = true
+            elseif !isequal(vi, first_v)
+                throw(
+                    ArgumentError(
+                        "cannot lift distinct values into a 0-dimensional SubArray parent"
+                    )
+                )
+            end
+        end
+        return has_first ? fill(first_v) : Array{eltype(mat_p), 0}(undef)
+    elseif !isempty(parent_dims) && prod(parent_dims) != length(mat_p) &&
+            any(
+            idx -> idx isa AbstractArray{<:CartesianIndex} && length(eltype(idx)) == 0,
+            template.indices,
+        )
+        collapse_dim = falses(ndims(mat_p))
+        k = 1
+        for idx in template.indices
+            idx isa Integer && continue
+            d_end = k + ndims(idx) - 1
+            if idx isa AbstractArray{<:CartesianIndex} && length(eltype(idx)) == 0
+                for d in k:min(d_end, ndims(mat_p))
+                    collapse_dim[d] = true
+                end
+            end
+            k = d_end + 1
+        end
+        if any(d -> collapse_dim[d] && isempty(axes(mat_p, d)), 1:ndims(mat_p))
+            return Array{eltype(mat_p)}(undef, parent_dims...)
+        end
+        slice_inds = ntuple(ndims(mat_p)) do d
+            collapse_dim[d] ? first(axes(mat_p, d)) : axes(mat_p, d)
+        end
+        sliced = mat_p[slice_inds...]
+        for I in CartesianIndices(axes(mat_p))
+            isassigned(mat_p, I) || continue
+            ref_I = ntuple(ndims(mat_p)) do d
+                collapse_dim[d] ? slice_inds[d] : I[d]
+            end
+            if !isassigned(mat_p, ref_I...) || !isequal(mat_p[I], mat_p[ref_I...])
+                throw(
+                    ArgumentError(
+                        "cannot lift distinct values into a repeated CartesianIndex{0} SubArray parent"
+                    )
+                )
+            end
+        end
+        return sliced
+    end
+    return mat_p
+end
 
 function _subarray_shape(template::SubArray, p_size::Tuple)
     t_inds = template.indices
@@ -856,6 +923,7 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 return out_s
             end
             parent_dims, new_inds = _subarray_shape(x, size(out_arr))
+            out_arr = _collapse_ci0_output(x, out_arr, parent_dims)
             out_parent = Tuple(parent_dims) == size(out_arr) ? out_arr :
                 reshape(out_arr, parent_dims...)
             out = view(out_parent, new_inds...)

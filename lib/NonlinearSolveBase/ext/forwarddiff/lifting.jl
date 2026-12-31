@@ -216,7 +216,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
                             _lift_compatible(tv, pv) &&
                             (
                                 _dual_type(typeof(tv)) === Nothing ||
-                                (d_t isa Dual && _same_tag(tv, d_t))
+                                (d_t isa Dual && _has_tag_in_container(d_t, tv))
                             )
                         ) ? _lift_to_dual_p(tv, pv, st) : _convert_leaf_target(E_pt, pv)
                 else
@@ -236,56 +236,12 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     pt_has_offset = any(ax -> first(ax) != 1, axes(pt))
     p_has_offset = any(ax -> first(ax) != 1, axes(mat_p))
     tind_has_offset = any(idx -> any(ax -> first(ax) != 1, axes(idx)), template.indices)
-    if isempty(parent_dims) && length(mat_p) != 1
-        if isempty(mat_p)
-            mat_p = Array{eltype(mat_p), 0}(undef)
-        else
-            has_first = false
-            local first_v
-            for i in eachindex(mat_p)
-                isassigned(mat_p, i) || continue
-                vi = mat_p[i]
-                if !has_first
-                    first_v = vi
-                    has_first = true
-                elseif !isequal(vi, first_v)
-                    throw(
-                        ArgumentError(
-                            "cannot lift distinct values into a 0-dimensional SubArray parent"
-                        )
-                    )
-                end
-            end
-            mat_p = has_first ? fill(first_v) : Array{eltype(mat_p), 0}(undef)
-        end
-    elseif !isempty(parent_dims) && prod(parent_dims) != length(mat_p) &&
-            any(idx -> idx isa AbstractArray{<:CartesianIndex} && length(eltype(idx)) == 0, template.indices)
-        slice_inds = ntuple(ndims(mat_p)) do d
-            d <= length(template.indices) &&
-                template.indices[d] isa AbstractArray{<:CartesianIndex} &&
-                length(eltype(template.indices[d])) == 0 ?
-                first(axes(mat_p, d)) : axes(mat_p, d)
-        end
-        sliced = mat_p[slice_inds...]
-        for I in CartesianIndices(axes(mat_p))
-            isassigned(mat_p, I) || continue
-            ref_I = ntuple(ndims(mat_p)) do d
-                slice_inds[d] isa Integer ? slice_inds[d] : I[d]
-            end
-            if !isassigned(mat_p, ref_I...) || !isequal(mat_p[I], mat_p[ref_I...])
-                throw(
-                    ArgumentError(
-                        "cannot lift distinct values into a repeated CartesianIndex{0} SubArray parent"
-                    )
-                )
-            end
-        end
-        mat_p = sliced
-    end
+    orig_mat_p = mat_p
+    mat_p = _collapse_ci0_output(template, mat_p, parent_dims)
     if pt_has_offset && !(pt isa _LAStructuredParent) && ArrayInterface.can_setindex(pt)
-        target_axes = _offset_target_axes(template, pt, mat_p)
+        target_axes = _offset_target_axes(template, pt, orig_mat_p)
         lifted_parent = similar(pt, eltype(pt), target_axes)
-        matched_inds = _match_offset_view_inds(template, lifted_parent, mat_p)
+        matched_inds = _match_offset_view_inds(template, lifted_parent, orig_mat_p)
         out = view(lifted_parent, matched_inds...)
         concrete_num = isconcretetype(eltype(pt)) && eltype(pt) <: Number
         if !concrete_num
@@ -654,10 +610,12 @@ function _match_offset_view_inds(
             end
             pd += 1
         elseif idx isa AbstractVector{<:Integer}
-            p_ax = k <= ndims(p) ? axes(p, k) : axes(idx, 1)
+            i_ax = axes(idx, 1)
+            p_ax = k <= ndims(p) ? axes(p, k) : i_ax
             k += 1
             if ArrayInterface.can_setindex(idx)
-                out_idx = similar(idx, (p_ax,))
+                t_ax = i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax
+                out_idx = similar(idx, (t_ax,))
                 for (di, v) in zip(eachindex(out_idx), ax)
                     out_idx[di] = v
                 end
@@ -682,7 +640,8 @@ function _match_offset_view_inds(
                         i_ax = axes(idx, j)
                         p_ax = p_axes_slice[j]
                         (first(i_ax) != 1 && first(p_ax) == 1) ?
-                            (first(i_ax):(first(i_ax) + length(p_ax) - 1)) : p_ax
+                            (first(i_ax):(first(i_ax) + length(p_ax) - 1)) :
+                            (i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax)
                     end
                     out_idx = similar(idx, target_idx_axes)
                     fill!(out_idx, CartesianIndex())
@@ -702,7 +661,8 @@ function _match_offset_view_inds(
                         i_ax = axes(idx, j)
                         p_ax = p_axes_slice[j]
                         (first(i_ax) != 1 && first(p_ax) == 1) ?
-                            (first(i_ax):(first(i_ax) + length(p_ax) - 1)) : p_ax
+                            (first(i_ax):(first(i_ax) + length(p_ax) - 1)) :
+                            (i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax)
                     end
                     out_idx = similar(idx, target_idx_axes)
                     for (di, v) in zip(eachindex(out_idx), ax)
@@ -2365,6 +2325,54 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                     end
                 end
                 odata[dr_p, j] = _convert_leaf_target(E_t, pv)
+            end
+        end
+        return out
+    elseif _is_banded_matrix(template) && p isa AbstractMatrix
+        E_t = eltype(T)
+        tdata = getfield(template, :data)
+        l_t = getfield(template, :l)
+        u_t = getfield(template, :u)
+        m_t, _ = size(template)
+        m_p, n_p = size(p)
+        same_sz = size(template) == size(p)
+        l_out, u_out = l_t, u_t
+        for j in 1:n_p, i in 1:m_p
+            st_p, pv = _safe_stored_entry(p, i, j)
+            if st_p == Int8(1) || (st_p == Int8(2) && !(pv isa Number && iszero(pv)))
+                l_out = max(l_out, i - j)
+                u_out = max(u_out, j - i)
+            end
+        end
+        out = if same_sz && l_out == l_t && u_out == u_t
+            similar(template, E_t)
+        else
+            data_new = similar(tdata, E_t, (l_out + u_out + 1, n_p))
+            parentmodule(T)._BandedMatrix(data_new, m_p, l_out, u_out)
+        end
+        _register_cyclic_lift_placeholder!(T, p, out, st)
+        odata = getfield(out, :data)
+        if isconcretetype(E_t) && E_t <: Number
+            fill!(odata, zero(E_t))
+        end
+        for j in 1:n_p
+            for i in max(1, j - u_out):min(m_p, j + l_out)
+                st_p, pv = _safe_stored_entry(p, i, j)
+                st_p == Int8(-1) && continue
+                pv_val = st_p == Int8(0) ? zero(Float64) : (st_p == Int8(1) ? 1 : pv)
+                dr_o = u_out + i - j + 1
+                if same_sz && max(1, j - u_t) <= i <= min(m_t, j + l_t)
+                    dr_t = u_t + i - j + 1
+                    if isassigned(tdata, dr_t, j)
+                        tv = tdata[dr_t, j]
+                        odata[dr_o, j] = (
+                                pv_val isa typeof(tv) || _lift_compatible(tv, pv_val)
+                            ) ? _lift_to_dual_p(tv, pv_val, st) :
+                            _convert_leaf_target(E_t, pv_val)
+                        continue
+                    end
+                end
+                odata[dr_o, j] = _convert_leaf_target(E_t, pv_val)
             end
         end
         return out

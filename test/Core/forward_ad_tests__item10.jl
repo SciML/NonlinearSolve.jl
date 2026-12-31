@@ -1847,3 +1847,82 @@ end
     @test ForwardDiff.value(dst_sp[2, 2]) == 1.0
     @test dst_sp[1, 2] === Float32(2)
 end
+
+
+@testset "R52 regressions" begin
+    FDExt_r52 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    d52(v) = ForwardDiff.Dual{:r52_t}(v, 1.0)
+
+    # P0-1: repeated CartesianIndex{0} with Int-before-CI{0}, Colon-before-CI{0}, 2D CI{0}
+    A52 = [d52(1.0) d52(2.0); d52(3.0) d52(4.0)]
+    v52a = view(A52, 1, fill(CartesianIndex(), 2), :)
+    c52a = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - (p[1, 1] + 10p[1, 2] + 100p[2, 1] + 1000p[2, 2])], [0.0], v52a
+        ),
+        NewtonRaphson(),
+    )
+    @test_throws ArgumentError reinit!(c52a; p = [1.0 1.0; 2.0 2.0])
+
+    A52_23 = [d52(1.0) d52(2.0) d52(3.0); d52(4.0) d52(5.0) d52(6.0)]
+    c52b = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - sum(p)], [0.0], view(A52_23, 1, fill(CartesianIndex(), 2), :)
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c52b; p = [10.0 20.0 30.0; 10.0 20.0 30.0])
+    s52b = solve!(c52b)
+    @test SciMLBase.successful_retcode(s52b)
+    @test ForwardDiff.value(s52b.u[1]) ≈ 120.0 atol = 1.0e-10
+
+    c52c = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - sum(p)], [0.0], view(A52_23, 1, :, fill(CartesianIndex(), 2))
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c52c; p = repeat([10.0, 20.0, 30.0], 1, 2))
+    s52c = solve!(c52c)
+    @test SciMLBase.successful_retcode(s52c)
+    @test ForwardDiff.value(s52c.u[1]) ≈ 120.0 atol = 1.0e-10
+
+    c52d = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - sum(p)], [0.0],
+            view([d52(1.0), d52(2.0), d52(3.0)], :, fill(CartesianIndex(), 2, 2)),
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c52d; p = repeat([10.0, 20.0, 30.0], 1, 2, 2))
+    s52d = solve!(c52d)
+    @test SciMLBase.successful_retcode(s52d)
+    @test ForwardDiff.value(s52d.u[1]) ≈ 240.0 atol = 1.0e-10
+
+    # P1-1: _map_subarray conflict path with repeated CartesianIndex{0}
+    A52_conf = Any[
+        ForwardDiff.Dual{:r52_a}(2.0, 1.0) ForwardDiff.Dual{:r52_b}(99.0, 1.0);
+        ForwardDiff.Dual{:r52_a}(3.0, 1.0) ForwardDiff.Dual{:r52_b}(88.0, 1.0)
+    ]
+    v52_conf = view(A52_conf, :, 1, fill(CartesianIndex(), 2))
+    s52_conf = solve(
+        NonlinearProblem{false}((u, p) -> [u[1] - sum(p)], [1.0], v52_conf),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(s52_conf)
+    @test ForwardDiff.value(s52_conf.u[1]) ≈ 10.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s52_conf.u[1], 1) ≈ 4.0 atol = 1.0e-10
+
+    # P2-1(2): non-concrete StaticArray SubArray nested Complex{Dual} lift
+    D52 = ForwardDiff.Dual{:r52_t, Float64, 1}
+    sv_t = view(SVector{2, Union{Float64, Complex{D52}}}(Complex(d52(2.0), d52(1.0)), 3.0), 1:2)
+    sv_l = FDExt_r52._lift_to_dual_p(sv_t, [Complex(5.0, 6.0), 7.0])
+    @test sv_l isa typeof(sv_t)
+    @test ForwardDiff.value(real(sv_l[1])) == 5.0
+    @test ForwardDiff.value(imag(sv_l[1])) == 6.0
+
+    # Empty repeated CartesianIndex{0} dim does not throw BoundsError
+    v_empty_ci0 = view(A52, 1, fill(CartesianIndex(), 0), :)
+    e_res = FDExt_r52._collapse_ci0_output(v_empty_ci0, Matrix{Float64}(undef, 0, 2), [1, 2])
+    @test size(e_res) == (1, 2)
+end
