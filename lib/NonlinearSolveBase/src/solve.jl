@@ -691,6 +691,9 @@ end
     return __generated_polysolve(primary, failed, prob, alg, args...; options...)
 end
 
+_primary_index(::Type{Val{I}}) where {I} = I
+_primary_index(::Type{Nothing}) = 1
+
 @generated function __generated_polysolve(
         primary::Union{Nothing, Val}, failed::Union{Nothing, Tuple},
         prob::AbstractNonlinearProblem, alg::NonlinearSolvePolyAlgorithm{Val{N}}, args...;
@@ -711,7 +714,7 @@ end
     sol_syms = [gensym("sol") for _ in 1:N]
     prob_syms = [gensym("prob") for _ in 1:N]
     u_result_syms = [gensym("u_result") for _ in 1:N]
-    first_stage = primary === Nothing ? 1 : primary.parameters[1]
+    first_stage = _primary_index(primary)
     calls = Expr[]
     if failed === Nothing
         push!(
@@ -779,8 +782,9 @@ end
                     alias_u0 && copyto!(u0, sol.u)
                     return res
                 end
-                fallback = Base.inferencebarrier(_polysolve_fallback)(
-                    primary, (sol, u0_aliased, alias_u0), prob, alg, args, (; stats, verbose, kwargs...)
+                fallback = Base.invokelatest(
+                    _polysolve_fallback, primary, (sol, u0_aliased, alias_u0),
+                    prob, alg, args, (; stats, verbose, kwargs...)
                 )
                 return fallback::typeof(res)
             end

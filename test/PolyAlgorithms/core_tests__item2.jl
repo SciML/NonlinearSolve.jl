@@ -43,6 +43,27 @@ end
     end
 end
 
+@testset "Aliased all-stage failure selects the minimum residual" begin
+    no_root(u, p) = u .* u .+ 1
+    u0 = fill(2.0, 2)
+    alg = FastShortcutNonlinearPolyalg(Float64; u0_len = length(u0))
+    alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = true)
+    maxiters = 2
+    stage_residuals = map(alg.algs[alg.start_index:end]) do stage
+        stage_prob = NonlinearProblem(no_root, copy(u0))
+        stage_sol = solve(stage_prob, stage; maxiters, alias)
+        @test !SciMLBase.successful_retcode(stage_sol)
+        return maximum(abs, no_root(stage_sol.u, nothing))
+    end
+
+    prob = NonlinearProblem(no_root, u0)
+    sol = @inferred solve(prob; maxiters, alias)
+    @test !SciMLBase.successful_retcode(sol)
+    @test sol.u === prob.u0
+    @test maximum(abs, no_root(sol.u, nothing)) ≈ minimum(stage_residuals)
+    @test sol.resid ≈ no_root(sol.u, nothing)
+end
+
 @testset "Caching Interface" begin
     @testset for alg in polyalgs
         alg = alg === missing ? () : (alg,)
