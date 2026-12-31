@@ -661,7 +661,8 @@ function _safe_stored_1d(p, k::Int)
         end
         if p isa Base.ReshapedArray
             pp = parent(p)
-            return ndims(pp) == 1 ? _safe_stored_1d(pp, k) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[k]))
+            return ndims(pp) == 0 ? _safe_stored_coords(pp, ()) :
+                (ndims(pp) == 1 ? _safe_stored_1d(pp, k) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[k])))
         end
         if ndims(p) == 2
             ci = CartesianIndices(p)[k]
@@ -677,31 +678,54 @@ function _safe_stored_coords(p, coords::Vector{Int})
 end
 
 function _safe_stored_coords(p, coords::Tuple)
-    isempty(coords) && return (Int8(0), nothing)
-    if length(coords) == 1
-        return _safe_stored_1d(p, coords[1])
-    elseif p isa SubArray
-        if ndims(p) == 1 && length(coords) == 2
+    if p isa SubArray
+        if length(coords) == 1
+            return _safe_stored_1d(p, coords[1])
+        elseif ndims(p) == 1 && length(coords) == 2
             coords[2] == 1 || return (Int8(-1), nothing)
             return _safe_stored_1d(p, coords[1])
+        elseif ndims(p) == 0
+            all(==(1), coords) || return (Int8(-1), nothing)
+            return _safe_stored_coords(parent(p), _subarray_parent_coords(p.indices, ()))
+        elseif length(coords) > ndims(p)
+            all(c -> coords[c] == 1, (ndims(p) + 1):length(coords)) || return (Int8(-1), nothing)
+            coords = coords[1:ndims(p)]
         end
         checkbounds(Bool, p, coords...) || return (Int8(-1), nothing)
         return _safe_stored_coords(parent(p), _subarray_parent_coords(p.indices, coords))
     elseif p isa Base.ReshapedArray
         pp = parent(p)
-        lin = LinearIndices(size(p))[coords...]
-        return ndims(pp) == 1 ? _safe_stored_1d(pp, lin) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[lin]))
+        if isempty(coords)
+            length(p) == 1 || return (Int8(-1), nothing)
+            lin = 1
+        elseif length(coords) == 1
+            return _safe_stored_1d(p, coords[1])
+        else
+            checkbounds(Bool, p, coords...) || return (Int8(-1), nothing)
+            lin = LinearIndices(axes(p))[coords...]
+        end
+        return ndims(pp) == 0 ? _safe_stored_coords(pp, ()) :
+            (ndims(pp) == 1 ? _safe_stored_1d(pp, lin) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[lin])))
     elseif p isa PermutedDimsArray
+        length(coords) == 1 && return _safe_stored_1d(p, coords[1])
         perm = _permuted_dims_perm(p)
         N = length(perm)
-        length(coords) == N || return _safe_stored_1d(p, LinearIndices(size(p))[coords...])
+        length(coords) == N || return _safe_stored_1d(p, LinearIndices(axes(p))[coords...])
+        checkbounds(Bool, p, coords...) || return (Int8(-1), nothing)
         pcoords = ntuple(j -> coords[findfirst(==(j), perm)::Int], N)
         return _safe_stored_coords(parent(p), pcoords)
+    elseif isempty(coords)
+        return (checkbounds(Bool, p) && isassigned(p)) ? (Int8(2), p[]) : (Int8(-1), nothing)
+    elseif length(coords) == 1
+        return _safe_stored_1d(p, coords[1])
     elseif length(coords) == 2
         return _safe_stored_entry(p, coords[1], coords[2])
-    else
+    elseif p isa _AnyWrappedArray || _is_sparse_csc(p) || _is_sparse_vec(p)
         all(c -> coords[c] == 1, 3:length(coords)) && return _safe_stored_entry(p, coords[1], coords[2])
-        return (Int8(0), nothing)
+        return (Int8(-1), nothing)
+    else
+        return (checkbounds(Bool, p, coords...) && isassigned(p, coords...)) ?
+            (Int8(2), p[coords...]) : (Int8(-1), nothing)
     end
 end
 
@@ -778,7 +802,8 @@ function _safe_stored_entry(p, ri::Int, ci::Int)
     elseif p isa Base.ReshapedArray
         pp = parent(p)
         lin = LinearIndices(size(p))[ri, ci]
-        return ndims(pp) == 1 ? _safe_stored_1d(pp, lin) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[lin]))
+        return ndims(pp) == 0 ? _safe_stored_coords(pp, ()) :
+            (ndims(pp) == 1 ? _safe_stored_1d(pp, lin) : _safe_stored_coords(pp, Tuple(CartesianIndices(pp)[lin])))
     elseif p isa PermutedDimsArray
         perm = _permuted_dims_perm(p)
         pcoords = ntuple(j -> (ri, ci)[findfirst(==(j), perm)::Int], length(perm))
@@ -1254,6 +1279,7 @@ function _needs_concrete_narrow(::Type{V_in}, ::Type{V_strip}) where {V_in, V_st
     if V_strip isa Union
         return _needs_concrete_narrow(V_in, V_strip.a) || _needs_concrete_narrow(V_in, V_strip.b)
     end
+    V_strip <: V_in && return false
     return true
 end
 
@@ -4667,6 +4693,19 @@ function _rewrap_lifted_parent(pt, out, st::_LiftState)
         dp = d_vec isa typeof(parent(pt)) ? d_vec : _lift_to_dual_p(parent(pt), d_vec, st)
         return LinearAlgebra.Diagonal(dp)
     elseif pt isa LinearAlgebra.Transpose
+        if parent(pt) isa AbstractVector && m == 1
+            t_vec = Vector{E_t}(undef, n)
+            for j in 1:n
+                if isassigned(out, 1, j)
+                    v = out[1, j]
+                    t_vec[j] = v isa Number ? v : transpose(v)
+                elseif ok_z
+                    t_vec[j] = zv
+                end
+            end
+            tp = t_vec isa typeof(parent(pt)) ? t_vec : _lift_to_dual_p(parent(pt), t_vec, st)
+            return LinearAlgebra.Transpose(tp)
+        end
         t_out = Matrix{E_t}(undef, n, m)
         for j in 1:n, i in 1:m
             if isassigned(out, i, j)
@@ -4679,6 +4718,18 @@ function _rewrap_lifted_parent(pt, out, st::_LiftState)
         tp = t_out isa typeof(parent(pt)) ? t_out : _lift_to_dual_p(parent(pt), t_out, st)
         return LinearAlgebra.Transpose(tp)
     elseif pt isa LinearAlgebra.Adjoint
+        if parent(pt) isa AbstractVector && m == 1
+            a_vec = Vector{E_t}(undef, n)
+            for j in 1:n
+                if isassigned(out, 1, j)
+                    a_vec[j] = adjoint(out[1, j])
+                elseif ok_z
+                    a_vec[j] = zv
+                end
+            end
+            ap = a_vec isa typeof(parent(pt)) ? a_vec : _lift_to_dual_p(parent(pt), a_vec, st)
+            return LinearAlgebra.Adjoint(ap)
+        end
         a_out = Matrix{E_t}(undef, n, m)
         for j in 1:n, i in 1:m
             if isassigned(out, i, j)
@@ -4978,6 +5029,57 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         nzind = convert(typeof(getfield(template, :nzind)), getfield(p, :nzind))
         nz_new = _lift_to_dual_p(getfield(template, :nzval), getfield(p, :nzval), st)
         return typeof(template).name.wrapper(length(p), nzind, nz_new)
+    elseif _is_sparse_csc(template) && p isa AbstractMatrix
+        m, n = size(p)
+        Ti = eltype(getfield(template, :colptr))
+        E_t = eltype(T)
+        new_cp = Vector{Ti}(undef, n + 1)
+        new_rv = Ti[]
+        new_nz = E_t[]
+        same_sz = size(template) == size(p)
+        for col in 1:n
+            new_cp[col] = Ti(length(new_rv) + 1)
+            for row in 1:m
+                st_p, pv = _safe_stored_entry(p, row, col)
+                (st_p == Int8(-1) || st_p == Int8(0)) && continue
+                pv_val = st_p == Int8(1) ? 1 : pv
+                pv_val isa Number && iszero(pv_val) && continue
+                lv = if same_sz
+                    st_t, tv = _safe_stored_entry(template, row, col)
+                    st_t == Int8(2) ? _lift_to_dual_p(tv, pv_val, st) :
+                        _convert_leaf_target(E_t, pv_val)
+                else
+                    _convert_leaf_target(E_t, pv_val)
+                end
+                push!(new_rv, Ti(row))
+                push!(new_nz, lv)
+            end
+        end
+        new_cp[n + 1] = Ti(length(new_rv) + 1)
+        return T.name.wrapper(m, n, new_cp, new_rv, new_nz)
+    elseif _is_sparse_vec(template) && p isa AbstractVector
+        n = length(p)
+        Ti = eltype(getfield(template, :nzind))
+        E_t = eltype(T)
+        new_ind = Ti[]
+        new_nz = E_t[]
+        same_sz = length(template) == n
+        for i in 1:n
+            st_p, pv = _safe_stored_1d(p, i)
+            (st_p == Int8(-1) || st_p == Int8(0)) && continue
+            pv_val = st_p == Int8(1) ? 1 : pv
+            pv_val isa Number && iszero(pv_val) && continue
+            lv = if same_sz
+                st_t, tv = _safe_stored_1d(template, i)
+                st_t == Int8(2) ? _lift_to_dual_p(tv, pv_val, st) :
+                    _convert_leaf_target(E_t, pv_val)
+            else
+                _convert_leaf_target(E_t, pv_val)
+            end
+            push!(new_ind, Ti(i))
+            push!(new_nz, lv)
+        end
+        return T.name.wrapper(n, new_ind, new_nz)
     elseif template isa UnitRange && p isa AbstractRange
         (p isa AbstractUnitRange || isone(step(p))) || throw(
             ArgumentError("cannot convert range with step $(step(p)) to $(T)")

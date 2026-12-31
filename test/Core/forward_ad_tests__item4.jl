@@ -7350,3 +7350,112 @@ SciMLStructures.replace(::SciMLStructures.Tunable, ::_R42SciML, vals) = _R42SciM
         @test s_h17[1][1] === s_h17[2][1]
     end
 end
+
+@testset "R43 regressions" begin
+    using LinearAlgebra, SparseArrays
+    D1 = ForwardDiff.Dual{ForwardDiff.Tag{:r43_1, Float64}, Float64, 1}
+    D2 = ForwardDiff.Dual{ForwardDiff.Tag{:r43_2, Float64}, Float64, 1}
+    d1(x, dx = 1.0) = D1(x, ForwardDiff.Partials((dx,)))
+    d2(x, dx = 1.0) = D2(x, ForwardDiff.Partials((dx,)))
+    f_sq(u, p) = [u[1]^2 - p[1, 1]]
+
+    # P0-1: _needs_concrete_narrow preserves abstract/UnionAll branches already in V_in
+    let d_chain = Dict{Symbol, Union{D1, Float64, Dict}}(:val => d1(4.0))
+        for _ in 1:10
+            d_chain = Dict{Symbol, Union{D1, Float64, Dict}}(:next => d_chain)
+        end
+        @test typeof(NonlinearSolveBase.nodual_value(d_chain)) ===
+            Dict{Symbol, Union{Float64, Dict}}
+    end
+    let imm_chain = Base.ImmutableDict{Symbol, Union{D1, Float64, Base.ImmutableDict}}(:val, d1(4.0))
+        for _ in 1:10
+            imm_chain = Base.ImmutableDict{Symbol, Union{D1, Float64, Base.ImmutableDict}}(:next, imm_chain)
+        end
+        @test typeof(NonlinearSolveBase.nodual_value(imm_chain)) ===
+            Base.ImmutableDict{Symbol, Union{Float64, Base.ImmutableDict}}
+    end
+    let v_chain = Vector{Union{D1, Float64, Vector}}([d1(4.0)])
+        for _ in 1:10
+            v_chain = Vector{Union{D1, Float64, Vector}}([v_chain])
+        end
+        @test typeof(NonlinearSolveBase.nodual_value(v_chain)) ===
+            Vector{Union{Float64, Vector}}
+    end
+    f_typed_r43(u, p::Dict{Symbol, Union{Float64, Dict}}) = [u[1]^2 - p[:val]]
+    f_typed_r43(u, p::Dict{Symbol, Union{Float64, D, Dict}}) where {D <: ForwardDiff.Dual} = [u[1]^2 - p[:val]]
+    sol_t = solve(
+        NonlinearProblem{false}(
+            f_typed_r43, [1.5], Dict{Symbol, Union{D1, Float64, Dict}}(:val => d1(4.0)),
+        ),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_t.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_t.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    # P0-2: _safe_stored_coords handles N-D (ndims >= 3) and 0-D backing arrays
+    A3_r43 = Array{Union{Float64, D1, D2}}(undef, 2, 1, 2)
+    fill!(A3_r43, 0.0)
+    A3_r43[1, 1, 2] = d1(9.0)
+    A3_r43[2, 1, 2] = d2(99.0)
+    V_r43 = view(Diagonal(view(A3_r43, 1:2, 1, 2)), 1:1, 1:1)
+    sol_3d = solve(
+        NonlinearProblem{false}((u, p) -> [u[1] - p.a - p.m[1, 1]], [1.0], (a = d1(1.0), m = V_r43)),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.value(sol_3d.u[1]) ≈ 10.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_3d.u[1], 1) ≈ 2.0 atol = 1.0e-10
+
+    A3_sym = Array{Union{Float64, D1}}(undef, 2, 2, 2)
+    fill!(A3_sym, 0.0)
+    A3_sym[1, 1, 2] = d1(9.0)
+    S2_r43 = Symmetric(view(A3_sym, :, :, 2), :U)
+    sol_iv = solve(
+        IntervalNonlinearProblem{false}((u, p) -> u^2 - p[1, 1], (0.0, 5.0), S2_r43),
+        Brent(),
+    )
+    @test ForwardDiff.value(sol_iv.u) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_iv.u, 1) ≈ 1.0 / 6.0 atol = 1.0e-8
+
+    M0_r43 = Matrix{Union{Float64, D1, D2}}(undef, 2, 2)
+    M0_r43[1, 1] = d1(4.0)
+    M0_r43[2, 1] = d2(99.0)
+    M0_r43[1, 2] = 1.0
+    M0_r43[2, 2] = 2.0
+    U0_r43 = UpperTriangular(reshape(view(M0_r43, 1, 1), 1, 1))
+    sol_0d = solve(NonlinearProblem{false}(f_sq, [1.5], U0_r43), NewtonRaphson())
+    @test ForwardDiff.value(sol_0d.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_0d.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    # P0-3: _rewrap_lifted_parent handles 1D Transpose/Adjoint(::AbstractVector)
+    for (p_init, p_re) in (
+            (Symmetric(Transpose(D1[d1(4.0)]), :U), Symmetric(Transpose([9.0]), :L)),
+            (Symmetric(Adjoint(D1[d1(4.0)]), :U), Symmetric(Adjoint([9.0]), :L)),
+            (Hermitian(Adjoint(D1[d1(4.0)]), :U), Hermitian(Adjoint([9.0]), :L)),
+        )
+        c_1d = init(NonlinearProblem{false}(f_sq, [1.5], p_init), NewtonRaphson())
+        solve!(c_1d)
+        reinit!(c_1d; p = p_re)
+        @test ForwardDiff.value(solve!(c_1d).u[1]) ≈ 3.0 atol = 1.0e-10
+    end
+
+    # P1-1: reinit! with dense arrays on Union-eltype SparseMatrixCSC / SparseVector caches
+    sp_u = SparseMatrixCSC{Union{Float64, D1}, Int}(2, 2, [1, 2, 2], [1], Union{Float64, D1}[d1(4.0)])
+    c_sp = init(NonlinearProblem{false}(f_sq, [1.5], sp_u), NewtonRaphson())
+    solve!(c_sp)
+    reinit!(c_sp; p = [9.0 0.0; 0.0 0.0])
+    @test c_sp.p isa SparseMatrixCSC{Union{Float64, D1}, Int}
+    @test ForwardDiff.value(solve!(c_sp).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    c_ssp = init(NonlinearProblem{false}(f_sq, [1.5], Symmetric(sp_u, :U)), NewtonRaphson())
+    solve!(c_ssp)
+    reinit!(c_ssp; p = Symmetric([9.0 0.0; 0.0 0.0], :L))
+    @test parent(c_ssp.p) isa SparseMatrixCSC{Union{Float64, D1}, Int}
+    @test ForwardDiff.value(solve!(c_ssp).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    sv_u = SparseVector{Union{Float64, D1}, Int}(2, [1], Union{Float64, D1}[d1(4.0)])
+    c_sv = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1]], [1.5], sv_u), NewtonRaphson())
+    solve!(c_sv)
+    reinit!(c_sv; p = [9.0, 0.0])
+    @test c_sv.p isa SparseVector{Union{Float64, D1}, Int}
+    @test ForwardDiff.value(solve!(c_sv).u[1]) ≈ 3.0 atol = 1.0e-10
+end
