@@ -2,7 +2,7 @@ using Test
 using TOML
 import Pkg
 
-@testset "sibling compatibility requires NonlinearSolveBase 2.60" begin
+@testset "sibling compatibility requires NonlinearSolveBase 2.61" begin
     repo_lib = normpath(@__DIR__, "..", "..")
     base_version = VersionNumber(
         TOML.parsefile(joinpath(repo_lib, "NonlinearSolveBase", "Project.toml"))["version"],
@@ -22,5 +22,6 @@ import Pkg
         @test !(v"2.58.0" in spec)
         @test !(v"2.58.3" in spec)
         @test !(v"2.59.0" in spec)
+        @test !(v"2.60.0" in spec)
     end
 end
