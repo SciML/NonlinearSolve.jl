@@ -7579,3 +7579,142 @@ end
     reinit!(c_pd; p = (; M = B_pd))
     @test ForwardDiff.value(solve!(c_pd).u[1]) ≈ 9.0 atol = 1.0e-10
 end
+
+@testset "R45 regressions" begin
+    using LinearAlgebra, SparseArrays, StaticArrays
+    FDExt_r45 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    D1 = ForwardDiff.Dual{ForwardDiff.Tag{:r45_1, Float64}, Float64, 1}
+    DBad = ForwardDiff.Dual{:r45_bad, Float64, 1}
+    d1(x, dx = 1.0) = D1(x, ForwardDiff.Partials((dx,)))
+    dbad(x, dx = 1.0) = DBad(x, ForwardDiff.Partials((dx,)))
+
+    # P0-1: cyclic _TriSymHessWrapper during reinit! does not StackOverflowError
+    A_t = Matrix{Union{D1, Float64, UpperTriangular}}(undef, 1, 1)
+    U_t = UpperTriangular(A_t)
+    A_t[1, 1] = U_t
+    c_cyc = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - p.a], [1.5], (; a = d1(4.0), m = U_t)), NewtonRaphson())
+    @test solve!(c_cyc).u ≈ [d1(2.0, 0.25)] atol = 1.0e-10
+    A_p = Matrix{Union{Float64, UpperTriangular}}(undef, 1, 1)
+    U_p = UpperTriangular(A_p)
+    A_p[1, 1] = U_p
+    reinit!(c_cyc; p = (; a = 9.0, m = U_p))
+    @test parent(c_cyc.p.m)[1, 1] === c_cyc.p.m
+    @test ForwardDiff.value(solve!(c_cyc).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P0-2: Adjoint/Transpose between Vector and N×1 Matrix parents
+    f_at(u, p) = [u[1]^2 - p[1, 1] - p[1, 2]]
+    c_a1 = init(NonlinearProblem{false}(f_at, [1.5], adjoint(D1[d1(1.0), d1(3.0)])), NewtonRaphson())
+    solve!(c_a1)
+    reinit!(c_a1; p = adjoint(reshape([4.0, 5.0], 2, 1)))
+    @test ForwardDiff.value(solve!(c_a1).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    c_t1 = init(NonlinearProblem{false}(f_at, [1.5], transpose(D1[d1(1.0), d1(3.0)])), NewtonRaphson())
+    solve!(c_t1)
+    reinit!(c_t1; p = transpose(reshape([4.0, 5.0], 2, 1)))
+    @test ForwardDiff.value(solve!(c_t1).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    c_a2 = init(NonlinearProblem{false}(f_at, [1.5], adjoint(reshape(D1[d1(1.0), d1(3.0)], 2, 1))), NewtonRaphson())
+    solve!(c_a2)
+    reinit!(c_a2; p = adjoint([4.0, 5.0]))
+    @test ForwardDiff.value(solve!(c_a2).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P0-3: _lift_reshaped_array mismatched parent ndims and resized reinit!
+    c_rs1 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[1, 1] - p[2, 2]], [1.5],
+            reshape(view(D1[d1(1.0), d1(0.0), d1(0.0), d1(3.0)], 1:4), 2, 2),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_rs1)
+    reinit!(c_rs1; p = reshape(view([4.0 0.0; 0.0 5.0], 1:2, 1:2), 2, 2))
+    @test ForwardDiff.value(solve!(c_rs1).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    c_rs2 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[1] - p[4]], [1.5],
+            reshape(view(D1[d1(1.0) d1(0.0); d1(0.0) d1(3.0)], 1:2, 1:2), 4),
+        ),
+        NewtonRaphson(),
+    )
+    solve!(c_rs2)
+    reinit!(c_rs2; p = [4.0, 0.0, 0.0, 5.0, 6.0])
+    @test ForwardDiff.value(solve!(c_rs2).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P0-4: Union-eltype sparse and #undef slots in _lift_subarray / _lift_reshaped_array / _lift_permuted_dims
+    f_m(u, p) = [u[1]^2 - p.m[1, 1]]
+    sp_t = SparseMatrixCSC{Union{Float64, D1}, Int}(2, 2, [1, 2, 2], [1], Union{Float64, D1}[d1(4.0)])
+    sp_p = SparseMatrixCSC{Union{Float32, Float64}, Int}(2, 2, [1, 2, 2], [1], Union{Float32, Float64}[9.0])
+
+    c_sp1 = init(NonlinearProblem{false}(f_m, [1.5], (; m = view(sp_t, 1:2, 1:2))), NewtonRaphson())
+    solve!(c_sp1)
+    reinit!(c_sp1; p = (; m = view(sp_p, 1:2, 1:2)))
+    @test ForwardDiff.value(solve!(c_sp1).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    v_t = Union{D1, Float64}[d1(4.0), 0.0, 0.0, d1(1.0)]
+    c_sp2 = init(NonlinearProblem{false}(f_m, [1.5], (; m = reshape(view(v_t, 1:4), 2, 2))), NewtonRaphson())
+    solve!(c_sp2)
+    reinit!(c_sp2; p = (; m = sp_p))
+    @test ForwardDiff.value(solve!(c_sp2).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    c_sp3 = init(NonlinearProblem{false}(f_m, [1.5], (; m = PermutedDimsArray(sp_t, (2, 1)))), NewtonRaphson())
+    solve!(c_sp3)
+    reinit!(c_sp3; p = (; m = sp_p))
+    @test ForwardDiff.value(solve!(c_sp3).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    A_u = Matrix{Union{D1, Float64}}(undef, 2, 2)
+    A_u[1, 1] = d1(4.0)
+    A_u[2, 2] = d1(1.0)
+    B_u = Matrix{Union{Float64, String}}(undef, 2, 2)
+    B_u[1, 1] = 9.0
+    B_u[2, 2] = 1.0
+    c_ud1 = init(NonlinearProblem{false}(f_m, [1.5], (; m = view(UpperTriangular(A_u), 1:2, 1:2))), NewtonRaphson())
+    solve!(c_ud1)
+    reinit!(c_ud1; p = (; m = B_u))
+    @test ForwardDiff.value(solve!(c_ud1).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    v_u = Vector{Union{D1, Float64}}(undef, 4)
+    v_u[1] = d1(4.0)
+    v_u[4] = d1(1.0)
+    c_ud2 = init(NonlinearProblem{false}(f_m, [1.5], (; m = reshape(view(v_u, 1:4), 2, 2))), NewtonRaphson())
+    solve!(c_ud2)
+    reinit!(c_ud2; p = (; m = view(B_u, 1:2, 1:2)))
+    @test ForwardDiff.value(solve!(c_ud2).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P1-1: StaticArray SubArray lifting does not leak foreign unorderable Dual into inactive slots
+    S_bad = SMatrix{2, 2, Union{D1, DBad}}(d1(4.0), dbad(9.0), d1(1.0), d1(2.0))
+    c_sb = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1]], [1.5], view(S_bad, 1:1, 1:1)), NewtonRaphson())
+    solve!(c_sb)
+    reinit!(c_sb; p = [9.0;;])
+    @test FDExt_r45._dual_zero(parent(c_sb.p)) isa D1
+    @test ForwardDiff.value(solve!(c_sb).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # Non-upper-triangular Matrix is not silently truncated when lifting a view over UpperTriangular
+    B_bad = [9.0 0.0; 5.0 1.0]
+    l_bad = FDExt_r45._lift_subarray(
+        view(UpperTriangular(A_u), 1:2, 1:2), B_bad, FDExt_r45._LiftState()
+    )
+    @test l_bad[2, 1] == 5.0
+
+    # Shared Symmetric(Transpose(...)) preserves wrapper type and sharing across reinit!
+    At_sh = Matrix{Union{D1, Float64}}(undef, 2, 2)
+    At_sh[1, 1] = d1(4.0)
+    At_sh[1, 2] = 0.0
+    At_sh[2, 1] = 0.0
+    At_sh[2, 2] = d1(1.0)
+    St_sh = Symmetric(Transpose(At_sh), :U)
+    Ap_sh = Matrix{Union{Float64, String}}(undef, 2, 2)
+    Ap_sh[1, 1] = 9.0
+    Ap_sh[1, 2] = 0.0
+    Ap_sh[2, 1] = 0.0
+    Ap_sh[2, 2] = 1.0
+    Sp_sh = Symmetric(Transpose(Ap_sh), :U)
+    f_st(u, p) = [u[1]^2 - p[1][1, 1] - p[2][1, 1] + p[2][2, 2]]
+    c_st = init(NonlinearProblem{false}(f_st, [1.5], (St_sh, St_sh)), NewtonRaphson())
+    solve!(c_st)
+    reinit!(c_st; p = (Sp_sh, Sp_sh))
+    @test c_st.p[1] isa Symmetric{<:Any, <:Transpose}
+    @test c_st.p[2] isa Symmetric{<:Any, <:Transpose}
+    @test c_st.p[1] === c_st.p[2]
+    @test ForwardDiff.value(solve!(c_st).u[1]) ≈ sqrt(17.0) atol = 1.0e-10
+end

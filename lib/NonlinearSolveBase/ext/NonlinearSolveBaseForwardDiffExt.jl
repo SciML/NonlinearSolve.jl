@@ -4331,7 +4331,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
                 (_dual_type(E_pp0) === Nothing || _dual_type(E_pp0) === _dual_type(E_pt0)) &&
                 (!(isconcretetype(E_pt0) && E_pt0 <: Number) || E_pp0 <: Real || E_pt0 <: Complex)
         ) || (same_la_wrapper && size(p) == size(pp0))
-        if (same_inds || same_la_wrapper) && pp0_safe && (
+        if (same_la_wrapper || (same_inds && !(pt0 isa _LAStructuredParent))) && pp0_safe && (
                 (isconcretetype(E_pt0) && E_pt0 <: Number) || (
                     typeof(_dual_zero(pt0)) === typeof(_dual_zero(template)) &&
                         size(pp0) == size(pt0) && p.indices == template.indices
@@ -4380,36 +4380,287 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
                 template.indices,
             )
             use_inds = (size(p) == size(template) && is_injective) ? template.indices : new_inds
-            buf = if isconcretetype(eltype(p)) && eltype(p) <: Number
-                zeros(eltype(p), size(pt)...)
-            elseif isconcretetype(eltype(pt)) && eltype(pt) <: Number
-                fill(zero(eltype(pt)), size(pt)...)
-            else
-                tmp_buf = Array{Any}(undef, size(pt)...)
-                for j in eachindex(pt)
-                    tmp_buf[j] = _strip_duals(pt[j])
-                end
-                tmp_buf
+            E_pt = eltype(pt)
+            if isconcretetype(E_pt) && E_pt <: Number
+                buf = (isconcretetype(eltype(p)) && eltype(p) <: Number) ?
+                    zeros(eltype(p), size(pt)...) : fill(zero(E_pt), size(pt)...)
+                copyto!(view(buf, use_inds...), p)
+                lifted_parent = _lift_to_dual_p(pt, buf, st)
+                return view(lifted_parent, use_inds...)
             end
-            copyto!(view(buf, use_inds...), p)
-            lifted_parent = _lift_to_dual_p(pt, buf, st)
+            # Non-concrete StaticArray parent: keep inactive slots free of foreign Dual tags.
+            d_t = _dual_zero(template)
+            ok_z, zv = _inactive_zero(E_pt)
+            tmp_buf = Array{E_pt}(undef, size(pt)...)
+            if d_t isa Dual && d_t isa E_pt
+                fill!(tmp_buf, d_t)
+            elseif ok_z
+                fill!(tmp_buf, zv)
+            else
+                for j in eachindex(pt)
+                    if isassigned(pt, j)
+                        vj = pt[j]
+                        if _dual_type(typeof(vj)) === Nothing ||
+                                (d_t isa Dual && _same_tag(vj, d_t))
+                            tmp_buf[j] = vj isa Number ? zero(vj) : _strip_duals(vj)
+                        end
+                    end
+                end
+            end
+            out_v = view(tmp_buf, use_inds...)
+            same_sz_t = size(p) == size(template)
+            for (idx_o, idx_p) in zip(eachindex(out_v), eachindex(p))
+                isassigned(p, idx_p) || continue
+                pv = p[idx_p]
+                if same_sz_t && isassigned(template, idx_o)
+                    tv = template[idx_o]
+                    out_v[idx_o] = (
+                            _lift_compatible(tv, pv) &&
+                            (
+                                _dual_type(typeof(tv)) === Nothing ||
+                                (d_t isa Dual && _same_tag(tv, d_t))
+                            )
+                        ) ? _lift_to_dual_p(tv, pv, st) : _convert_leaf_target(E_pt, pv)
+                else
+                    out_v[idx_o] = _convert_leaf_target(E_pt, pv)
+                end
+            end
+            lifted_parent = typeof(pt)(Tuple(tmp_buf))
             return view(lifted_parent, use_inds...)
         end
-        arr = reshape(collect(p), parent_dims...)
+        arr = reshape(_safe_materialize_array(p), parent_dims...)
         E_t = eltype(pt)
         lifted_arr = (isconcretetype(E_t) && E_t <: Number) ?
-            map(v -> _convert_leaf_target(E_t, v), arr) : arr
+            _safe_convert_array(arr, E_t) : arr
         return view(lifted_arr, new_inds...)
     end
-    arr = reshape(collect(p), parent_dims...)
+    mat_p = _safe_materialize_array(p)
+    keep_offset = Tuple(parent_dims) == size(p) && any(ax -> first(ax) != 1, axes(mat_p))
+    arr = keep_offset ? mat_p : reshape(mat_p, parent_dims...)
     if pt isa _LAStructuredParent && !(arr isa typeof(pt).name.wrapper)
+        if !keep_offset && _can_wrap_la_parent(pt, arr)
+            lifted_arr = _safe_lift_la_array(pt, arr, st)
+            wrapped = _rewrap_lifted_parent(pt, lifted_arr, st)
+            return view(wrapped, new_inds...)
+        end
         E_t = eltype(pt)
         lifted_arr = (isconcretetype(E_t) && E_t <: Number) ?
-            map(v -> _convert_leaf_target(E_t, v), arr) : arr
-        return view(lifted_arr, new_inds...)
+            _safe_convert_array(arr, E_t) : arr
+        return view(lifted_arr, (keep_offset ? ntuple(_ -> Colon(), ndims(arr)) : new_inds)...)
     end
     lifted_parent = _lift_to_dual_p(pt, arr, st)
+    if keep_offset && any(ax -> first(ax) != 1, axes(lifted_parent))
+        return view(lifted_parent, ntuple(_ -> Colon(), ndims(lifted_parent))...)
+    end
     return view(lifted_parent, new_inds...)
+end
+
+function _is_structural_zero(v, ::Type{D_t}) where {D_t}
+    v isa Number || return false
+    if v isa Complex
+        return _is_structural_zero(real(v), D_t) && _is_structural_zero(imag(v), D_t)
+    elseif v isa Dual
+        _dual_type(typeof(v)) === D_t || return false
+        return _is_structural_zero(ForwardDiff.value(v), D_t) &&
+            all(x -> _is_structural_zero(x, D_t), ForwardDiff.partials(v))
+    end
+    return iszero(v)
+end
+
+function _is_structural_one(v, ::Type{D_t}) where {D_t}
+    v isa Number || return false
+    if v isa Complex
+        return _is_structural_one(real(v), D_t) && _is_structural_zero(imag(v), D_t)
+    elseif v isa Dual
+        _dual_type(typeof(v)) === D_t || return false
+        return _is_structural_one(ForwardDiff.value(v), D_t) &&
+            all(x -> _is_structural_zero(x, D_t), ForwardDiff.partials(v))
+    end
+    return isone(v)
+end
+
+function _exact_la_entry_eq(va, vi, ::Type{D_t}) where {D_t}
+    if va isa Number && vi isa Number
+        (_dual_type(typeof(va)) === Nothing || _dual_type(typeof(va)) === D_t) || return false
+        (_dual_type(typeof(vi)) === Nothing || _dual_type(typeof(vi)) === D_t) || return false
+        if va isa Dual || vi isa Dual || va isa Complex{<:Dual} || vi isa Complex{<:Dual}
+            return _is_structural_zero(va - vi, D_t)
+        end
+        return va == vi
+    end
+    return va === vi
+end
+
+function _can_wrap_la_parent(pt::_LAStructuredParent, arr::AbstractArray)
+    ndims(arr) == 2 && !any(ax -> first(ax) != 1, axes(arr)) || return false
+    m, n = size(arr)
+    if !(pt isa LinearAlgebra.UpperHessenberg) && m != n
+        return false
+    end
+    D_t = _dual_type(eltype(pt))
+    if pt isa LinearAlgebra.UpperTriangular
+        for j in 1:n, i in (j + 1):m
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+    elseif pt isa LinearAlgebra.LowerTriangular
+        for j in 1:n, i in 1:min(j - 1, m)
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+    elseif pt isa LinearAlgebra.UnitUpperTriangular
+        for j in 1:n, i in (j + 1):m
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+        for i in 1:n
+            (!isassigned(arr, i, i) || _is_structural_one(arr[i, i], D_t)) || return false
+        end
+    elseif pt isa LinearAlgebra.UnitLowerTriangular
+        for j in 1:n, i in 1:min(j - 1, m)
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+        for i in 1:n
+            (!isassigned(arr, i, i) || _is_structural_one(arr[i, i], D_t)) || return false
+        end
+    elseif pt isa LinearAlgebra.UpperHessenberg
+        for j in 1:n, i in (j + 2):m
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+    elseif pt isa LinearAlgebra.Symmetric
+        for j in 2:n, i in 1:(j - 1)
+            ai, aj = pt.uplo == 'U' ? (i, j) : (j, i)
+            ii, ij = aj, ai
+            if isassigned(arr, ii, ij)
+                isassigned(arr, ai, aj) || return false
+                vi = arr[ii, ij]
+                (vi isa Number || vi isa AbstractMatrix) || return false
+                vi_m = vi isa Number ? vi : transpose(vi)
+                _exact_la_entry_eq(arr[ai, aj], vi_m, D_t) || return false
+            end
+        end
+    elseif pt isa LinearAlgebra.Hermitian
+        for i in 1:n
+            if isassigned(arr, i, i)
+                v = arr[i, i]
+                (
+                    v isa Number && _is_structural_zero(imag(v), D_t) &&
+                        (_dual_type(typeof(v)) === Nothing || _dual_type(typeof(v)) === D_t)
+                ) || return false
+            end
+        end
+        for j in 2:n, i in 1:(j - 1)
+            ai, aj = pt.uplo == 'U' ? (i, j) : (j, i)
+            ii, ij = aj, ai
+            if isassigned(arr, ii, ij)
+                (
+                    isassigned(arr, ai, aj) && arr[ii, ij] isa Number &&
+                        _exact_la_entry_eq(arr[ai, aj], adjoint(arr[ii, ij]), D_t)
+                ) || return false
+            end
+        end
+    elseif pt isa LinearAlgebra.Diagonal
+        for j in 1:n, i in 1:m
+            i == j && continue
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+    elseif pt isa LinearAlgebra.Bidiagonal
+        is_u = pt.uplo == 'U'
+        for j in 1:n, i in 1:m
+            (i == j || (is_u ? j == i + 1 : i == j + 1)) && continue
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+    elseif pt isa LinearAlgebra.Tridiagonal
+        for j in 1:n, i in 1:m
+            abs(i - j) <= 1 && continue
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+    elseif pt isa LinearAlgebra.SymTridiagonal
+        for j in 1:n, i in 1:m
+            abs(i - j) <= 1 && continue
+            (!isassigned(arr, i, j) || _is_structural_zero(arr[i, j], D_t)) || return false
+        end
+        for k in 1:(n - 1)
+            if isassigned(arr, k, k + 1) && isassigned(arr, k + 1, k)
+                _exact_la_entry_eq(arr[k, k + 1], arr[k + 1, k], D_t) || return false
+            end
+        end
+    else
+        return false
+    end
+    return true
+end
+
+function _safe_lift_la_array(pt::_LAStructuredParent, arr::AbstractMatrix, st::_LiftState)
+    E_t = eltype(pt)
+    if isconcretetype(E_t) && E_t <: Number
+        return _safe_convert_array(arr, E_t)
+    end
+    out = similar(Array{E_t}, axes(arr))
+    ok_z, zv = _inactive_zero(E_t)
+    m_t, n_t = size(pt)
+    for j in axes(arr, 2), i in axes(arr, 1)
+        if (pt isa _TriSymHessWrapper && !_is_active_entry(pt, i, j)) || !isassigned(arr, i, j)
+            ok_z && (out[i, j] = zv)
+            continue
+        end
+        pv = arr[i, j]
+        if i <= m_t && j <= n_t
+            st_t, tv = _safe_stored_entry(pt, i, j)
+            if st_t == Int8(2) && _lift_compatible(tv, pv)
+                out[i, j] = _lift_to_dual_p(tv, pv, st)
+                continue
+            end
+        end
+        out[i, j] = _convert_leaf_target(E_t, pv)
+    end
+    return out
+end
+
+function _safe_convert_array(arr::AbstractArray, ::Type{E_t}) where {E_t}
+    out = similar(Array{E_t}, axes(arr))
+    ok_z, zv = _inactive_zero(E_t)
+    for i in eachindex(arr)
+        if isassigned(arr, i)
+            out[i] = _convert_leaf_target(E_t, arr[i])
+        elseif ok_z
+            out[i] = zv
+        end
+    end
+    return out
+end
+
+function _safe_materialize_array(p::AbstractArray)
+    if _is_sparse_csc(p) || _is_sparse_vec(p) || _has_union_sparse_or_la_parent(p)
+        E = isconcretetype(eltype(p)) ? eltype(p) : Any
+        out = similar(Array{E}, axes(p))
+        if ndims(p) == 1
+            for i in axes(p, 1)
+                st_e, v = _safe_stored_1d(p, i)
+                st_e == Int8(-1) && continue
+                out[i] = st_e == Int8(2) ? v : (st_e == Int8(1) ? 1.0 : 0.0)
+            end
+        elseif ndims(p) == 2
+            for j in axes(p, 2), i in axes(p, 1)
+                st_e, v = _safe_stored_entry(p, i, j)
+                st_e == Int8(-1) && continue
+                out[i, j] = st_e == Int8(2) ? v : (st_e == Int8(1) ? 1.0 : 0.0)
+            end
+        else
+            for I in CartesianIndices(axes(p))
+                st_e, v = _safe_stored_coords(p, Tuple(I))
+                st_e == Int8(-1) && continue
+                out[I] = st_e == Int8(2) ? v : (st_e == Int8(1) ? 1.0 : 0.0)
+            end
+        end
+        return out
+    end
+    if any(i -> !isassigned(p, i), eachindex(p))
+        out = similar(Array{eltype(p)}, axes(p))
+        for i in eachindex(p)
+            isassigned(p, i) || continue
+            out[i] = p[i]
+        end
+        return out
+    end
+    return any(ax -> first(ax) != 1, axes(p)) ? copy(p) : collect(p)
 end
 
 function _lift_permuted_dims(template::PermutedDimsArray, p::AbstractArray, st::_LiftState)
@@ -4419,27 +4670,36 @@ function _lift_permuted_dims(template::PermutedDimsArray, p::AbstractArray, st::
     end
     N = length(perm)
     iperm = ntuple(i -> findfirst(==(i), perm)::Int, Val(N))
-    p_inv = similar(p, ntuple(d -> size(p, iperm[d]), Val(N)))
-    for I in CartesianIndices(p)
-        isassigned(p, I) || continue
+    src = (!isconcretetype(eltype(p)) && (_is_sparse_csc(p) || _has_union_sparse_or_la_parent(p))) ?
+        _safe_materialize_array(p) : p
+    p_inv = similar(src, ntuple(d -> axes(src, iperm[d]), Val(N)))
+    for I in CartesianIndices(axes(src))
+        isassigned(src, I) || continue
         tI = Tuple(I)
-        p_inv[ntuple(d -> tI[iperm[d]], Val(N))...] = p[I]
+        p_inv[ntuple(d -> tI[iperm[d]], Val(N))...] = src[I]
     end
     return PermutedDimsArray(_lift_to_dual_p(parent(template), p_inv, st), perm)
 end
 
 function _lift_reshaped_array(template::Base.ReshapedArray, p::AbstractArray, st::_LiftState)
-    if p isa Base.ReshapedArray
-        return reshape(_lift_to_dual_p(parent(template), parent(p), st), size(p))
+    pt = parent(template)
+    if p isa Base.ReshapedArray && ndims(parent(p)) == ndims(pt)
+        return reshape(_lift_to_dual_p(pt, parent(p), st), size(p))
     end
-    p_parent = if ndims(parent(template)) == 1
-        vec(collect(p))
-    elseif length(p) == length(parent(template))
-        reshape(collect(p), size(parent(template)))
+    flat = vec(_safe_materialize_array(p))
+    N = ndims(pt)
+    p_parent = if N == 0
+        out0 = Array{eltype(flat), 0}(undef)
+        isassigned(flat, 1) && (out0[] = flat[1])
+        out0
+    elseif N == 1
+        flat
+    elseif length(flat) == length(pt)
+        reshape(flat, size(pt))
     else
-        collect(p)
+        reshape(flat, (length(flat), ntuple(_ -> 1, N - 1)...))
     end
-    return reshape(_lift_to_dual_p(parent(template), p_parent, st), size(p))
+    return reshape(_lift_to_dual_p(pt, p_parent, st), size(p))
 end
 
 function _lift_compatible(tv, v)
@@ -4892,14 +5152,14 @@ function _rewrap_lifted_parent(pt, out, st::_LiftState)
         perm = _permuted_dims_perm(pt)
         N = length(perm)
         iperm = ntuple(i -> findfirst(==(i), perm)::Int, Val(N))
-        p_inv = Array{E_t}(undef, ntuple(d -> size(out, iperm[d]), Val(N)))
-        for I in CartesianIndices(out)
+        p_inv = similar(Array{E_t}, ntuple(d -> axes(out, iperm[d]), Val(N)))
+        for I in CartesianIndices(axes(out))
+            tI = Tuple(I)
+            dst_I = ntuple(d -> tI[iperm[d]], Val(N))
             if isassigned(out, I)
-                tI = Tuple(I)
-                p_inv[ntuple(d -> tI[iperm[d]], Val(N))...] = out[I]
+                p_inv[dst_I...] = out[I]
             elseif ok_z
-                tI = Tuple(I)
-                p_inv[ntuple(d -> tI[iperm[d]], Val(N))...] = zv
+                p_inv[dst_I...] = zv
             end
         end
         pp_w = p_inv isa typeof(parent(pt)) ? p_inv : _rewrap_lifted_parent(parent(pt), p_inv, st)
@@ -5001,6 +5261,18 @@ function _lift_tri_sym_hess_parent(
         return _rewrap_lifted_parent(pt, out_sp, st)
     end
     out = Array{E_t}(undef, m, n)
+    if out isa typeof(pt)
+        if ismutable(p)
+            st.memo[(typeof(template), p)] = _wrap_tri_sym_hess(template, out)
+        elseif !isbitstype(typeof(p))
+            imm_key_cyc = _imm_key!(st.slot, p, st.intern)
+            if imm_key_cyc !== nothing
+                push!(st.imm_roots, st.slot[])
+                st.slot[] = nothing
+                st.imm_memo[(typeof(template), imm_key_cyc)] = _wrap_tri_sym_hess(template, out)
+            end
+        end
+    end
     ok_z, zv = _inactive_zero(E_t)
     concrete_num_t = isconcretetype(E_t) && E_t <: Number
     D_t = _dual_type(E_t)
@@ -5109,23 +5381,39 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
     elseif template isa LinearAlgebra.Hermitian && p isa LinearAlgebra.Hermitian
         return LinearAlgebra.Hermitian(_lift_tri_sym_hess_parent(template, p, st), Symbol(template.uplo))
     elseif template isa LinearAlgebra.Adjoint && p isa AbstractArray
+        pt_p = parent(template)
         p_parent = if p isa LinearAlgebra.Adjoint
-            parent(p)
-        elseif parent(template) isa AbstractVector && ndims(p) == 2 && size(p, 1) == 1
+            pp_raw = parent(p)
+            if pt_p isa AbstractVector && ndims(pp_raw) == 2 && size(pp_raw, 2) == 1
+                vec(pp_raw)
+            elseif pt_p isa AbstractMatrix && pp_raw isa AbstractVector
+                reshape(pp_raw, :, 1)
+            else
+                pp_raw
+            end
+        elseif pt_p isa AbstractVector && ndims(p) == 2 && size(p, 1) == 1
             vec(adjoint(p))
         else
             adjoint(p)
         end
-        return LinearAlgebra.Adjoint(_lift_to_dual_p(parent(template), p_parent, st))
+        return LinearAlgebra.Adjoint(_lift_to_dual_p(pt_p, p_parent, st))
     elseif template isa LinearAlgebra.Transpose && p isa AbstractArray
+        pt_p = parent(template)
         p_parent = if p isa LinearAlgebra.Transpose
-            parent(p)
-        elseif parent(template) isa AbstractVector && ndims(p) == 2 && size(p, 1) == 1
+            pp_raw = parent(p)
+            if pt_p isa AbstractVector && ndims(pp_raw) == 2 && size(pp_raw, 2) == 1
+                vec(pp_raw)
+            elseif pt_p isa AbstractMatrix && pp_raw isa AbstractVector
+                reshape(pp_raw, :, 1)
+            else
+                pp_raw
+            end
+        elseif pt_p isa AbstractVector && ndims(p) == 2 && size(p, 1) == 1
             vec(transpose(p))
         else
             transpose(p)
         end
-        return LinearAlgebra.Transpose(_lift_to_dual_p(parent(template), p_parent, st))
+        return LinearAlgebra.Transpose(_lift_to_dual_p(pt_p, p_parent, st))
     elseif template isa LinearAlgebra.UpperHessenberg && p isa LinearAlgebra.UpperHessenberg
         return LinearAlgebra.UpperHessenberg(_lift_tri_sym_hess_parent(template, p, st))
     elseif template isa LinearAlgebra.Bidiagonal && p isa LinearAlgebra.Bidiagonal
@@ -5162,10 +5450,10 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         new_rv = Ti[]
         new_nz = E_t[]
         same_sz = size(template) == size(p)
-        for col in 1:n
+        for (col, j) in enumerate(axes(p, 2))
             new_cp[col] = Ti(length(new_rv) + 1)
-            for row in 1:m
-                st_p, pv = _safe_stored_entry(p, row, col)
+            for (row, i) in enumerate(axes(p, 1))
+                st_p, pv = _safe_stored_entry(p, i, j)
                 (st_p == Int8(-1) || st_p == Int8(0)) && continue
                 pv_val = st_p == Int8(1) ? 1 : pv
                 pv_val isa Number && iszero(pv_val) && continue
@@ -5189,19 +5477,19 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         new_ind = Ti[]
         new_nz = E_t[]
         same_sz = length(template) == n
-        for i in 1:n
+        for (pos, i) in enumerate(axes(p, 1))
             st_p, pv = _safe_stored_1d(p, i)
             (st_p == Int8(-1) || st_p == Int8(0)) && continue
             pv_val = st_p == Int8(1) ? 1 : pv
             pv_val isa Number && iszero(pv_val) && continue
             lv = if same_sz
-                st_t, tv = _safe_stored_1d(template, i)
+                st_t, tv = _safe_stored_1d(template, pos)
                 st_t == Int8(2) ? _lift_to_dual_p(tv, pv_val, st) :
                     _convert_leaf_target(E_t, pv_val)
             else
                 _convert_leaf_target(E_t, pv_val)
             end
-            push!(new_ind, Ti(i))
+            push!(new_ind, Ti(pos))
             push!(new_nz, lv)
         end
         return T.name.wrapper(n, new_ind, new_nz)
