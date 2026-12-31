@@ -637,6 +637,23 @@ function SciMLBase.__solve(
     return __generated_polysolve(prob, alg, args...; kwargs...)
 end
 
+"""
+    __solve_polyalg_primary(primary::Val, prob::NonlinearProblem, alg::NonlinearSolvePolyAlgorithm; kwargs...)
+
+Developer entry point for default polyalgorithms whose stages return the same concrete
+solution type. The index encoded in `primary` must equal `alg.start_index`. Solve the
+primary stage with static dispatch and defer the remaining stages until it fails.
+"""
+function __solve_polyalg_primary(
+        primary::Val, prob::NonlinearProblem, alg::NonlinearSolvePolyAlgorithm;
+        kwargs...
+    )
+    if !(alg.store_original isa Val{false}) || EnzymeCore.within_autodiff()
+        return __generated_polysolve(prob, alg; kwargs...)
+    end
+    return __generated_polysolve(primary, nothing, prob, alg; kwargs...)
+end
+
 function SciMLBase.__solve(
         prob::AbstractNonlinearProblem, args...; default_set = false, second_time = false,
         kwargs...
@@ -666,7 +683,16 @@ function __init(
     end
 end
 
+function __generated_polysolve(prob::AbstractNonlinearProblem, alg::NonlinearSolvePolyAlgorithm, args...; kwargs...)
+    return __generated_polysolve(nothing, nothing, prob, alg, args...; kwargs...)
+end
+
+@noinline function _polysolve_fallback(primary, failed, prob, alg, args, options)
+    return __generated_polysolve(primary, failed, prob, alg, args...; options...)
+end
+
 @generated function __generated_polysolve(
+        primary::Union{Nothing, Val}, failed::Union{Nothing, Tuple},
         prob::AbstractNonlinearProblem, alg::NonlinearSolvePolyAlgorithm{Val{N}}, args...;
         stats = NLStats(0, 0, 0, 0, 0), alias = NonlinearAliasSpecifier(alias_u0 = false), verbose = NonlinearVerbosity(),
         initializealg = NonlinearSolveDefaultInit(), kwargs...
@@ -685,40 +711,88 @@ end
     sol_syms = [gensym("sol") for _ in 1:N]
     prob_syms = [gensym("prob") for _ in 1:N]
     u_result_syms = [gensym("u_result") for _ in 1:N]
-    calls = [
-        quote
-            alias_u0 = alias.alias_u0
-            current = alg.start_index
-            if alias_u0 && !ArrayInterface.ismutable(prob.u0)
-                @SciMLMessage("`alias_u0` has been set to `true`, but `u0` is
+    first_stage = primary === Nothing ? 1 : primary.parameters[1]
+    calls = Expr[]
+    if failed === Nothing
+        push!(
+            calls, quote
+                alias_u0 = alias.alias_u0
+                if alias_u0 && !ArrayInterface.ismutable(prob.u0)
+                    @SciMLMessage("`alias_u0` has been set to `true`, but `u0` is
             immutable (checked using `ArrayInterface.ismutable``).", verbose, :alias_u0_immutable)
-                alias_u0 = false  # If immutable don't care about aliasing
+                    alias_u0 = false  # If immutable don't care about aliasing
+                end
             end
-        end,
-    ]
+        )
 
-    push!(
-        calls,
-        quote
-            prob, success = $(run_initialization!)(prob, initializealg, prob)
-            if !success
-                u = $(SII.state_values)(prob)
-                return build_solution_less_specialize(
-                    prob, alg, u, $(Utils.evaluate_f)(prob, u);
-                    retcode = $(ReturnCode.InitialFailure),
-                    alg.store_original
+        push!(
+            calls, quote
+                prob, success = $(run_initialization!)(prob, initializealg, prob)
+                if !success
+                    u = $(SII.state_values)(prob)
+                    return build_solution_less_specialize(
+                        prob, alg, u, $(Utils.evaluate_f)(prob, u);
+                        retcode = $(ReturnCode.InitialFailure),
+                        alg.store_original
+                    )
+                end
+            end
+        )
+
+        push!(
+            calls, quote
+                u0 = prob.u0
+                u0_aliased = alias_u0 ? zero(u0) : u0
+            end
+        )
+    else
+        push!(
+            calls, quote
+                $(sol_syms[first_stage]), u0_aliased, alias_u0 = failed
+                u0 = prob.u0
+                if alias_u0
+                    $(u_result_syms[first_stage]) = copy($(sol_syms[first_stage]).u)
+                end
+                current = $(first_stage + 1)
+            end
+        )
+    end
+
+    if primary !== Nothing && failed === Nothing
+        push!(
+            calls, quote
+                if alias_u0
+                    copyto!(u0_aliased, u0)
+                    stage_prob = @set prob.u0 = u0_aliased
+                else
+                    stage_prob = prob
+                end
+                sol = SciMLBase.__solve(
+                    stage_prob, alg.algs[$first_stage], args...;
+                    stats, alias_u0, verbose, initializealg = SciMLBase.NoInit(), kwargs...
                 )
+                res = build_solution_less_specialize(
+                    prob, alg, alias_u0 ? u0 : sol.u, sol.resid;
+                    sol.retcode, sol.stats, sol.trace, original = sol, alg.store_original
+                )
+                if SciMLBase.successful_retcode(sol) && sol.retcode !== ReturnCode.StalledSuccess
+                    alias_u0 && copyto!(u0, sol.u)
+                    return res
+                end
+                fallback = Base.inferencebarrier(_polysolve_fallback)(
+                    primary, (sol, u0_aliased, alias_u0), prob, alg, args, (; stats, verbose, kwargs...)
+                )
+                return fallback::typeof(res)
             end
-        end
-    )
+        )
+        return Expr(:block, calls...)
+    end
 
-    push!(
-        calls, quote
-            u0 = prob.u0
-            u0_aliased = alias_u0 ? zero(u0) : u0
-        end
-    )
-    for i in 1:N
+    if failed === Nothing
+        push!(calls, :(current = alg.start_index))
+    end
+
+    for i in (failed === Nothing ? 1 : first_stage + 1):N
         cur_sol = sol_syms[i]
         push!(
             calls,
@@ -770,7 +844,7 @@ end
         end
     )
 
-    for i in 1:N
+    for i in first_stage:N
         push!(
             calls,
             quote

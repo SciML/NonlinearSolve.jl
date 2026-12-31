@@ -20,6 +20,29 @@ polyalgs = (
     end
 end
 
+@testset "Default primary and fallback stages" begin
+    for n in (2, 26)
+        sol = @inferred solve(NonlinearProblem(f, ones(n)))
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ fill(sqrt(2.0), n)
+    end
+
+    residual(u, p) = atan.(u)
+    alg = FastShortcutNonlinearPolyalg(Float64; u0_len = 2)
+    alias = SciMLBase.NonlinearAliasSpecifier(alias_u0 = true)
+    for maxiters in (30, 0)
+        prob = NonlinearProblem(residual, fill(2.0, 2))
+        ref = solve(prob, alg; maxiters)
+        sol = @inferred solve(prob; maxiters, alias)
+
+        @test SciMLBase.successful_retcode(sol) == (maxiters == 30)
+        @test sol.retcode == ref.retcode
+        @test sol.u === prob.u0
+        @test sol.u ≈ ref.u
+        @test sol.resid ≈ ref.resid
+    end
+end
+
 @testset "Caching Interface" begin
     @testset for alg in polyalgs
         alg = alg === missing ? () : (alg,)

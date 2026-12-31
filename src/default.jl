@@ -43,17 +43,22 @@ function SciMLBase.__solve(prob::NonlinearProblem, ::Nothing, args...; kwargs...
     end
     must_use_jacobian = Val(SciMLBase.has_jac(prob.f))
     prefer_simplenonlinearsolve = Val(prob.u0 isa StaticArray)
-    return SciMLBase.__solve(
-        prob,
-        FastShortcutNonlinearPolyalg(
-            eltype(prob.u0);
-            must_use_jacobian,
-            prefer_simplenonlinearsolve,
-            u0_len = length(prob.u0)
-        ),
-        args...;
-        kwargs...
+    alg = FastShortcutNonlinearPolyalg(
+        eltype(prob.u0);
+        must_use_jacobian,
+        prefer_simplenonlinearsolve,
+        u0_len = length(prob.u0)
     )
+    if isempty(args) && prob.u0 isa Union{AbstractFloat, Vector{<:AbstractFloat}} &&
+            !SciMLBase.has_initialization_data(prob.f) && !haskey(kwargs, :initializealg) &&
+            !NonlinearSolveBase.needs_conditioning(prob, kwargs)
+        if alg.start_index == 3
+            return NonlinearSolveBase.__solve_polyalg_primary(Val(3), prob, alg; kwargs...)
+        elseif alg.start_index == 1
+            return NonlinearSolveBase.__solve_polyalg_primary(Val(1), prob, alg; kwargs...)
+        end
+    end
+    return SciMLBase.__solve(prob, alg, args...; kwargs...)
 end
 
 function SciMLBase.__init(prob::SciMLBase.AbstractSteadyStateProblem, ::Nothing, args...; kwargs...)
