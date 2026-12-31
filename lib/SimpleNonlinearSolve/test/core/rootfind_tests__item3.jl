@@ -31,3 +31,35 @@ include("setup_rootfindtestsnippet.jl")
         @test all(solve(probN, alg; termination_condition).u .≈ sqrt(2.0))
     end
 end
+
+@testset "SimpleLimitedMemoryBroyden static asymmetric start" begin
+    f(u, p) = u .* u .- p
+    u0 = @SVector[0.99, 1.01, 0.98, 1.02]
+    for tol in (1.0e-3, 1.0e-5, 1.0e-7, 1.0e-9, 1.0e-11)
+        sol = solve(
+            NonlinearProblem(f, u0, 4.0), SimpleLimitedMemoryBroyden();
+            abstol = tol, reltol = tol
+        )
+        @test SciMLBase.successful_retcode(sol)
+        @test all(isfinite, sol.u)
+        @test maximum(abs, f(sol.u, 4.0)) ≤ tol
+    end
+end
+
+@testset "SimpleLimitedMemoryBroyden static sine threshold=2" begin
+    f(u, p) = sin.(u) .- p
+    u0 = @SVector[
+        1.5931459992967048, 0.5629489409468937,
+        1.5867473814408304, 0.31593019059258665,
+    ]
+    for u in (u0, Vector(u0))
+        sol = solve(
+            NonlinearProblem{false}(f, u, 0.2),
+            SimpleLimitedMemoryBroyden(; threshold = 2);
+            abstol = 1.0e-8, maxiters = 1000
+        )
+        @test SciMLBase.successful_retcode(sol)
+        @test all(isfinite, sol.u)
+        @test maximum(abs, f(sol.u, 0.2)) ≤ 1.0e-8
+    end
+end

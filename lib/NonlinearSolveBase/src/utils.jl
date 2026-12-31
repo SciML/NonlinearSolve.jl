@@ -1,6 +1,7 @@
 module Utils
 
 using ArrayInterface: ArrayInterface
+using Compat: @compat
 using ConcreteStructs: @concrete
 using FastClosures: @closure
 using LinearAlgebra: LinearAlgebra, Diagonal, Symmetric, norm, dot, cond, diagind, pinv
@@ -262,8 +263,14 @@ function linsolve_workspace(A::AbstractMatrix, linsolve = nothing)
     return (; lincache, rhs), A
 end
 
-# scalar analog of the default solver's least-squares rescue: a singular (zero) entry
-# inverts to zero instead of Inf
+@compat(public, (safe_inv,))
+
+"""
+    safe_inv(x::Number)
+
+Return the scalar pseudoinverse: `inv(x)` for nonzero entries, or a zero of the
+inverse's type for a zero entry.
+"""
 safe_inv(x::Number) = iszero(x) ? zero(inv(x)) : inv(x)
 
 linsolve_identity!!(workspace, x::Number) = safe_inv(x)
