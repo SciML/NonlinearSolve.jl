@@ -6,7 +6,7 @@ using ConcreteStructs: @concrete
 using FastClosures: @closure
 using LinearAlgebra: LinearAlgebra, Diagonal, Symmetric, norm, dot, cond, diagind, pinv
 using MaybeInplace: @bb
-using RecursiveArrayTools: AbstractVectorOfArray, ArrayPartition, recursivecopy!
+using RecursiveArrayTools: recursivecopy!
 using SciMLOperators: AbstractSciMLOperator
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, NonlinearFunction
 using StaticArraysCore: StaticArray, SArray, SMatrix
@@ -26,21 +26,6 @@ function Base.convert(::Type{AbstractArray}, A::Pinv)
     @warn lazy"`pinv` not defined for $(typeof(A.J)). Jacobian will not be inverted when \
            tracing." maxlog = 1
     return A.J
-end
-
-function nonallocating_isapprox(
-        x::Number, y::Number; atol = false,
-        rtol = atol > 0 ? false : sqrt(eps(promote_type(typeof(x), typeof(y))))
-    )
-    return isapprox(x, y; atol, rtol)
-end
-function nonallocating_isapprox(
-        x::AbstractArray, y::AbstractArray; atol = false,
-        rtol = atol > 0 ? false : sqrt(eps(eltype(x)))
-    )
-    length(x) == length(y) || return false
-    d = nonallocating_maximum(-, x, y)
-    return d ≤ max(atol, rtol * max(maximum(abs, x), maximum(abs, y)))
 end
 
 function nonallocating_maximum(f::F, x, y) where {F}
@@ -63,14 +48,10 @@ function abs2_and_sum(x, y)
         reduce(Base.add_sum, y, init = zero(real(value(eltype(y)))))
 end
 
-children(x::AbstractVectorOfArray) = x.u
-children(x::ArrayPartition) = x.x
-
 value(::Type{T}) where {T} = T
 value(x) = x
 
 zero_init(x) = zero(real(value(eltype(x))))
-one_init(x) = one(real(value(eltype(x))))
 
 standardize_norm(::typeof(Base.Fix1(maximum, abs))) = Linf_NORM
 standardize_norm(::typeof(Base.Fix2(norm, Inf))) = Linf_NORM

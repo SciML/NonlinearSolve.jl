@@ -149,7 +149,7 @@ end
 # An empty, per-block solution container in exactly the representation the driver
 # builds up to: a growing `Tuple` for tuple-form blocks, or a concretely-`Vector{ST}`-
 # typed vector (via `__scc_vector_sol_type`) for vector-form blocks. `view`s of the
-# latter, even with zero elements so far, type-match what `solve_single_scc` passes a
+# latter, even with zero elements so far, type-match what `_solve_single_scc` passes a
 # block's `explicitfuns!` during a full `solve`, which matters for e.g. tuple-typed or
 # `FunctionWrappers`-typed `explicitfuns!`.
 __scc_fresh_sols(probs::Tuple) = ()
@@ -185,12 +185,6 @@ probvec(prob::Union{NonlinearProblem, NonlinearLeastSquaresProblem, SciMLBase.Ho
 probvec(prob::LinearProblem) = prob.b
 
 iteratively_build_sols(alg, sols; kwargs...) = sols
-
-function solve_single_scc(alg, prob, explicitfun, sols; kwargs...)
-    return _solve_single_scc(
-        alg, __block_alg(alg.nlalg, prob), prob, explicitfun, sols; kwargs...
-    )
-end
 
 function _solve_single_scc(alg, blockalg, prob, explicitfun, sols; kwargs...)
     SciMLBase.invoke_with_despecialized_parameters(
@@ -289,7 +283,7 @@ end
 # Combines the per-block solutions `sols` (in SCC order) into the single
 # `NonlinearSolution` that `solve`/`solve!` return. Shared by `_scc_solve` (the
 # all-at-once path) and `SCCNonlinearCache`'s `solve!` (the stepped path), so the
-# two can only disagree if `solve_single_scc` itself is nondeterministic.
+# two can only disagree if `_solve_single_scc` itself is nondeterministic.
 function __scc_combine_sols(prob::SciMLBase.SCCNonlinearProblem, alg::SCCAlg, sols)
     # Use splatted vcat instead of reduce (reduce over tuples infers Any,
     # which exceeds Enzyme's type analysis limits).
