@@ -54,7 +54,7 @@ function SciMLBase.__solve(prob::NonlinearProblem, ::Nothing, args...; kwargs...
             !NonlinearSolveBase.needs_conditioning(prob, kwargs)
         if alg.start_index == 3
             return NonlinearSolveBase.__solve_polyalg_primary(Val(3), prob, alg; kwargs...)
-        elseif alg.start_index == 1
+        else
             return NonlinearSolveBase.__solve_polyalg_primary(Val(1), prob, alg; kwargs...)
         end
     end
