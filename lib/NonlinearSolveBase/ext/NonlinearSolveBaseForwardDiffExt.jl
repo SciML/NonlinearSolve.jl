@@ -2992,7 +2992,8 @@ function _is_stripped(x, stripped)
     rest isa Dual || return true
     d_x = _dual_zero(x)
     d_x isa Dual || return true
-    return !_has_dual_tag(typeof(d_x).parameters[1], typeof(rest))
+    return rest isa typeof(ForwardDiff.value(d_x)) ||
+        !_has_dual_tag(_dual_tag(d_x), typeof(rest))
 end
 
 function _unwrap_f(prob)
