@@ -7217,7 +7217,7 @@ SciMLStructures.replace(::SciMLStructures.Tunable, ::_R42SciML, vals) = _R42SciM
     )
     solve!(c_r42)
     reinit!(c_r42; p = Symmetric([9.0 1.0; 1.0 2.0], :L))
-    @test iszero(parent(c_r42.p)[1, 2])
+    @test iszero(parent(c_r42.p)[2, 1])
     @test ForwardDiff.value(solve!(c_r42).u[1]) ≈ 3.0 atol = 1.0e-10
 
     Ac_r42 = Complex{D1}[
@@ -7230,7 +7230,7 @@ SciMLStructures.replace(::SciMLStructures.Tunable, ::_R42SciML, vals) = _R42SciM
     )
     solve!(cc_r42)
     reinit!(cc_r42; p = Hermitian([9.0 + 0.0im 1.0 + 0.0im; 1.0 + 0.0im 2.0 + 0.0im], :L))
-    @test iszero(parent(cc_r42.p)[1, 2])
+    @test iszero(parent(cc_r42.p)[2, 1])
     @test ForwardDiff.value(solve!(cc_r42).u[1]) ≈ 3.0 atol = 1.0e-10
 
     Ad_r42 = Diagonal(D1[d1(4.0), d1(2.0)])
@@ -7458,4 +7458,124 @@ end
     reinit!(c_sv; p = [9.0, 0.0])
     @test c_sv.p isa SparseVector{Union{Float64, D1}, Int}
     @test ForwardDiff.value(solve!(c_sv).u[1]) ≈ 3.0 atol = 1.0e-10
+end
+
+@testset "R44 regressions" begin
+    using LinearAlgebra, SparseArrays
+    FDExt_r44 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    D1 = ForwardDiff.Dual{ForwardDiff.Tag{:r44_1, Float64}, Float64, 1}
+    D2 = ForwardDiff.Dual{ForwardDiff.Tag{:r44_2, Float64}, Float64, 1}
+    DBad = ForwardDiff.Dual{:r44_bad, Float64, 1}
+    d1(x, dx = 1.0) = D1(x, ForwardDiff.Partials((dx,)))
+    d2(x, dx = 1.0) = D2(x, ForwardDiff.Partials((dx,)))
+    dbad(x, dx = 1.0) = DBad(x, ForwardDiff.Partials((dx,)))
+
+    # P0-1: uplo switch on nested Symmetric/Hermitian over UpperTriangular/UnitUpper/Bidiagonal/Sparse
+    A_ut = [d1(1.0, 1.0) d1(2.0, 1.0); d1(0.0, 0.0) d1(3.0, 1.0)]
+    B_lt = [d1(1.0, 1.0) d1(0.0, 0.0); d1(5.0, 1.0) d1(3.0, 1.0)]
+    f_off(u, p) = [u[1] - p[1, 2] - p[2, 1]]
+    c_sut = init(NonlinearProblem(f_off, [1.0], Symmetric(UpperTriangular(A_ut), :U)), NewtonRaphson())
+    @test solve!(c_sut).u ≈ [d1(4.0, 2.0)] atol = 1.0e-10
+    reinit!(c_sut; p = Symmetric(LowerTriangular(B_lt), :L))
+    @test solve!(c_sut).u ≈ [d1(10.0, 2.0)] atol = 1.0e-10
+
+    c_suut = init(NonlinearProblem(f_off, [1.0], Symmetric(UnitUpperTriangular(A_ut), :U)), NewtonRaphson())
+    solve!(c_suut)
+    reinit!(c_suut; p = Symmetric(UnitLowerTriangular(B_lt), :L))
+    @test solve!(c_suut).u ≈ [d1(10.0, 2.0)] atol = 1.0e-10
+
+    c_sbd = init(
+        NonlinearProblem(f_off, [1.0], Symmetric(Bidiagonal(D1[d1(1.0), d1(3.0)], D1[d1(2.0)], :U), :U)),
+        NewtonRaphson(),
+    )
+    solve!(c_sbd)
+    reinit!(c_sbd; p = Symmetric([1.0 0.0; 5.0 3.0], :L))
+    @test ForwardDiff.value(solve!(c_sbd).u[1]) ≈ 10.0 atol = 1.0e-10
+
+    Ac_ut = Complex{D1}[
+        Complex(d1(1.0), d1(0.0)) Complex(d1(2.0), d1(1.0))
+        Complex(d1(0.0), d1(0.0)) Complex(d1(3.0), d1(0.0))
+    ]
+    Bc_lt = Complex{D1}[
+        Complex(d1(1.0), d1(0.0)) Complex(d1(0.0), d1(0.0))
+        Complex(d1(5.0), d1(2.0)) Complex(d1(3.0), d1(0.0))
+    ]
+    c_hut = init(
+        NonlinearProblem((u, p) -> [u[1] - imag(p[1, 2])], [1.0], Hermitian(UpperTriangular(Ac_ut), :U)),
+        NewtonRaphson(),
+    )
+    solve!(c_hut)
+    reinit!(c_hut; p = Hermitian(LowerTriangular(Bc_lt), :L))
+    sol_hut = solve!(c_hut)
+    @test ForwardDiff.value(sol_hut.u[1]) ≈ -2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(sol_hut.u[1], 1) ≈ -1.0 atol = 1.0e-10
+
+    sp_r44 = sparse([1, 1, 2], [1, 2, 2], D1[d1(1.0), d1(2.0), d1(3.0)], 2, 2)
+    sp_r44_l = sparse([1, 2, 2], [1, 1, 2], D1[d1(1.0), d1(5.0), d1(3.0)], 2, 2)
+    c_ssp44 = init(NonlinearProblem(f_off, [1.0], Symmetric(sp_r44, :U)), NewtonRaphson())
+    solve!(c_ssp44)
+    reinit!(c_ssp44; p = Symmetric(sp_r44_l, :L))
+    @test solve!(c_ssp44).u ≈ [d1(10.0, 2.0)] atol = 1.0e-10
+
+    # P0-3: bounds checks in _safe_stored_entry / _safe_stored_1d on different-size reinit!
+    vA_r44 = view(Union{D1, Float64}[d1(1.0), 0.0, d1(2.0), d1(3.0)], 1:4)
+    c_rsz = init(
+        NonlinearProblem((u, p) -> [u[1] - p.M[1, 1] - p.M[end, end]], [1.0], (; M = UpperTriangular(reshape(vA_r44, 2, 2)))),
+        NewtonRaphson(),
+    )
+    solve!(c_rsz)
+    vB_r44 = view(Float64[1, 0, 0, 2, 3, 0, 4, 5, 6], 1:9)
+    reinit!(c_rsz; p = (; M = UpperTriangular(reshape(vB_r44, 3, 3))))
+    @test ForwardDiff.value(solve!(c_rsz).u[1]) ≈ 7.0 atol = 1.0e-10
+    @test FDExt_r44._safe_stored_1d(sparsevec([1], [1.0], 2), 5) === (Int8(-1), nothing)
+
+    # P0-4: _lift_subarray ignores incompatible out-of-view elements in parent(p)
+    A_sub = [d1(1.0) d1(2.0) d1(3.0); d1(4.0) d1(5.0) d1(6.0); d1(7.0) d1(8.0) d1(9.0)]
+    c_sub = init(
+        NonlinearProblem((u, p) -> [u[1] - p[1, 1] - p[2, 2]], [1.0], view(A_sub, 1:2, 1:2)),
+        NewtonRaphson(),
+    )
+    B_sub = Matrix{Any}(undef, 3, 3)
+    B_sub[1:2, 1:2] .= [10.0 20.0; 30.0 40.0]
+    B_sub[3, 3] = "out_of_view"
+    reinit!(c_sub; p = view(B_sub, 1:2, 1:2))
+    @test ForwardDiff.value(solve!(c_sub).u[1]) ≈ 50.0 atol = 1.0e-10
+
+    Au_sub = Matrix{Union{D1, Float64}}([d1(1.0) 2.0 3.0; 4.0 d1(5.0) 6.0; 7.0 8.0 9.0])
+    c_subu = init(
+        NonlinearProblem((u, p) -> [u[1] - p[1, 1] - p[2, 2]], [1.0], view(Au_sub, 1:2, 1:2)),
+        NewtonRaphson(),
+    )
+    Bu_sub = Matrix{Union{Float64, D2}}(undef, 3, 3)
+    Bu_sub[1:2, 1:2] .= [10.0 20.0; 30.0 40.0]
+    Bu_sub[3, 3] = d2(99.0)
+    reinit!(c_subu; p = view(Bu_sub, 1:2, 1:2))
+    @test ForwardDiff.value(solve!(c_subu).u[1]) ≈ 50.0 atol = 1.0e-10
+
+    # P1-1: _rewrap_lifted_parent does not inject foreign Dual tags into inactive SubArray slots
+    A_bad = Union{D1, DBad, Float64}[d1(1.0) d1(2.0); dbad(9.0) d1(4.0)]
+    c_bad = init(
+        NonlinearProblem(
+            (u, p) -> [u[1] - p.M[1, 1] - p.M[1, 2] - p.M[2, 2]], [1.0],
+            (; M = UpperTriangular(view(A_bad, 1:2, 1:2))),
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c_bad; p = (; M = UpperTriangular(view([1.0 5.0; 0.0 4.0], 1:2, 1:2))))
+    @test FDExt_r44._dual_zero(parent(c_bad.p.M)) isa D1
+    @test parent(c_bad.p.M)[2, 1] === 0.0
+
+    # P1-2: _lift_permuted_dims handles #undef slots cleanly
+    A_pd = Matrix{Union{D1, Float64}}(undef, 2, 2)
+    A_pd[1, 1] = d1(2.0)
+    A_pd[2, 2] = d1(3.0)
+    c_pd = init(
+        NonlinearProblem((u, p) -> [u[1] - p.M[1, 1] - p.M[2, 2]], [1.0], (; M = PermutedDimsArray(A_pd, (2, 1)))),
+        NewtonRaphson(),
+    )
+    B_pd = Matrix{Union{Float64, String}}(undef, 2, 2)
+    B_pd[1, 1] = 4.0
+    B_pd[2, 2] = 5.0
+    reinit!(c_pd; p = (; M = B_pd))
+    @test ForwardDiff.value(solve!(c_pd).u[1]) ≈ 9.0 atol = 1.0e-10
 end
