@@ -1,4 +1,5 @@
-using NonlinearSolveBase, LinearSolve, LinearAlgebra, StaticArrays, SciMLBase
+using NonlinearSolveBase, LinearSolve, LinearAlgebra, StaticArrays, SciMLBase, SciMLOperators
+using ForwardDiff: ForwardDiff
 
 # `construct_linear_solver` routes to the native `\` fallback only for scalars, Diagonal,
 # an explicit `linsolve = \`, and static arrays (possibly wrapped). A `Symmetric`-wrapped
@@ -30,6 +31,53 @@ lc_smat_sym = NonlinearSolveBase.construct_linear_solver(
     nothing, nothing, Symmetric(A_smat), bs, us, nothing; stats
 )
 @test lc_smat_sym isa NonlinearSolveBase.NativeJLLinearSolveCache
+
+@testset "Native static tall least squares" begin
+    function tall_cache(A, b, linsolve = nothing)
+        u = zero(SVector{size(A, 2), eltype(b)})
+        return NonlinearSolveBase.construct_linear_solver(
+            nothing, linsolve, A, b, u, nothing; stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        )
+    end
+    function check_tall(A, b)
+        cache = tall_cache(A, b)
+        res = @inferred cache()
+        @test res.u isa SVector{size(A, 2), eltype(A)}
+        @test res.u ≈ Matrix(A) \ Vector(b)
+        @test (@allocated cache()) == 0
+    end
+
+    A = SA[2.0 1.0; 0.0 2.0; 1.0 0.0]
+    b = SA[1.0, 2.0, 3.0]
+    check_tall(A, b)
+    check_tall(Float32.(A), Float32.(b))
+    cache = tall_cache(A, b)
+    for bad_A in (
+            SA[1.0 1.0; 2.0 2.0; 3.0 3.0],
+            SA[1.0 1.0; 0.0 1.0e-10; 0.0 0.0],
+            SA[1.0 1.0e5; 0.0 1.0; 0.0 0.0],
+        )
+        @test NonlinearSolveBase.try_static_qr(bad_A, b) === nothing
+        @test cache(; A = bad_A).u == bad_A \ b
+    end
+    @test NonlinearSolveBase.try_static_qr(A, SA[1.0, Inf, 3.0]) === nothing
+    @test NonlinearSolveBase.try_static_qr(A .* Inf, b) === nothing
+    @test NonlinearSolveBase.use_static_qr(SMatrix{3, 0, Float64}(), b) isa Val{false}
+
+    backslash = tall_cache(A, b, (\))
+    @test backslash.static_qr isa Val{false}
+    @test backslash().u == A \ b
+    qr = QRFactorization()
+    explicit = tall_cache(A, b, qr)
+    @test explicit isa NonlinearSolveBase.LinearSolveJLCache
+    @test explicit.linsolve === qr
+
+    dual_A, dual_b = ForwardDiff.Dual.(A, 0.0), ForwardDiff.Dual.(b, 1.0)
+    dual_cache = tall_cache(dual_A, dual_b)
+    @test dual_cache.static_qr isa Val{false}
+    @test dual_cache().u == dual_A \ dual_b
+    @test NonlinearSolveBase.use_static_qr(complex.(A), complex.(b)) isa Val{false}
+end
 
 # Plain dense matrices go to LinearSolve (unchanged behavior)
 lc_dense = NonlinearSolveBase.construct_linear_solver(
@@ -154,5 +202,25 @@ end
             @test !result.linsolve_success
             @test result.linsolve_retcode === code
         end
+    end
+end
+
+@testset "Default GMRES takes a new operator even when factorization reuse is requested" begin
+    A = [4.0 1.0; 1.0 3.0]
+    b = [1.0, 2.0]
+    for flags in ((;), (; safetyfallback = false), (; residualsafety = true))
+        linsolve = LinearSolve.DefaultLinearSolver(
+            LinearSolve.DefaultAlgorithmChoice.KrylovJL_GMRES; flags...
+        )
+        stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
+        first_op, second_op = MatrixOperator(copy(A)), MatrixOperator(2A)
+        cache = NonlinearSolveBase.construct_linear_solver(
+            nothing, linsolve, first_op, b, zeros(2), nothing; stats
+        )
+        result = cache(; A = first_op, b)
+        @test A * result.u ≈ b
+        result = cache(; A = second_op, b, reuse_A_if_factorization = true)
+        @test 2A * result.u ≈ b
+        @test stats.nfactors == 0
     end
 end

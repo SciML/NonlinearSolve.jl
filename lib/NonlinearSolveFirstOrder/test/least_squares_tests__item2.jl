@@ -36,3 +36,22 @@ prob_square = NonlinearLeastSquaresProblem((u, p) -> u .^ 2 .- 1, @SVector(fill(
 sol = solve(prob_square, LevenbergMarquardt(; linsolve = CholeskyFactorization()))
 @test SciMLBase.successful_retcode(sol)
 @test sol.u ≈ ones(8)
+
+@testset "Tiny static Levenberg–Marquardt" begin
+    f(u, p) = vcat(u .* u .- p, sum(u .* u .- p))
+    function check_static_lm(prob, root)
+        lm = LevenbergMarquardt()
+        sol = solve(prob, lm)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ root
+        reference = solve(prob, LevenbergMarquardt(; linsolve = (\)))
+        @test SciMLBase.successful_retcode(reference)
+        @test sol.u ≈ reference.u
+        @test (@allocated solve(prob, lm)) < (@allocated solve(prob, LevenbergMarquardt(; linsolve = (\))))
+    end
+    for T in (Float32, Float64)
+        root = SVector{3, T}(1, 2, 3)
+        prob = NonlinearLeastSquaresProblem(f, root .+ T(0.2), root .* root)
+        check_static_lm(prob, root)
+    end
+end
