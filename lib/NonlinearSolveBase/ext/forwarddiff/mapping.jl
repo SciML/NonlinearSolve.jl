@@ -401,6 +401,7 @@ function _map_tri_sym_hess_wrapper(g::G, x::_TriSymHessWrapper, state) where {G}
                         for ptr in cp[col]:(cp[col + 1] - 1)
                             row = rv[ptr]
                             if _is_active_entry(x, row, col)
+                                isassigned(nz, ptr) || continue
                                 v = nz[ptr]
                                 nv = _map_duals(g, v, st)
                                 push!(new_rv, row)
@@ -831,14 +832,14 @@ end
     lo <= hi || return (false, nothing)
     pos = searchsortedfirst(view(rv, lo:hi), ri)
     ptr = lo + pos - 1
-    return (ptr <= hi && rv[ptr] == ri) ? (true, nz[ptr]) : (false, nothing)
+    return (ptr <= hi && rv[ptr] == ri && isassigned(nz, ptr)) ? (true, nz[ptr]) : (false, nothing)
 end
 
 @inline function _sparse_vec_lookup(sv, ri::Int)
     ni = getfield(sv, :nzind)
     nz = getfield(sv, :nzval)
     pos = searchsortedfirst(ni, ri)
-    return (pos <= length(ni) && ni[pos] == ri) ? (true, nz[pos]) : (false, nothing)
+    return (pos <= length(ni) && ni[pos] == ri && isassigned(nz, pos)) ? (true, nz[pos]) : (false, nothing)
 end
 
 function _map_subarray(g::G, x::SubArray, state) where {G}
@@ -2136,7 +2137,11 @@ NonlinearSolveBase.nodual_value(x) = _strip_duals(x)
 
 # Whether `stripped` lost the outermost Dual level of `x`. Duals in an object that cannot
 # be rebuilt, such as a field of a user-defined struct, survive stripping.
-function _has_unstripped_tag(d_x::Dual, o, s, seen::Base.IdSet{Any})
+function _has_unstripped_tag(
+        d_x::Dual, o, s, seen::Base.IdSet{Any},
+        imm_seen::Set{Tuple{Any, Any}}, imm_roots::Vector{Any},
+        slot::Ref{Any}, intern::Base.IdDict{Any, Int},
+    )
     s === nothing && return false
     if s isa Dual
         if o isa Dual && _same_tag(d_x, o)
@@ -2147,34 +2152,55 @@ function _has_unstripped_tag(d_x::Dual, o, s, seen::Base.IdSet{Any})
     end
     s isa Complex && return (
         o isa Complex ?
-            (_has_unstripped_tag(d_x, real(o), real(s), seen) || _has_unstripped_tag(d_x, imag(o), imag(s), seen)) :
+            (
+                _has_unstripped_tag(d_x, real(o), real(s), seen, imm_seen, imm_roots, slot, intern) ||
+                _has_unstripped_tag(d_x, imag(o), imag(s), seen, imm_seen, imm_roots, slot, intern)
+            ) :
             (_has_tag_in_container(d_x, real(s)) || _has_tag_in_container(d_x, imag(s)))
     )
     if ismutable(s)
         s in seen && return false
         push!(seen, s)
+    elseif !isbitstype(typeof(s))
+        s_key = _imm_key!(slot, s, intern)
+        if s_key !== nothing
+            push!(imm_roots, slot[])
+            slot[] = nothing
+            o_key = (!ismutable(o) && !isbitstype(typeof(o))) ? _imm_key!(slot, o, intern) : o
+            if !ismutable(o) && !isbitstype(typeof(o)) && o_key !== nothing
+                push!(imm_roots, slot[])
+                slot[] = nothing
+            end
+            pair_key = (o_key, s_key)
+            pair_key in imm_seen && return false
+            push!(imm_seen, pair_key)
+        end
     end
     if s isa LinearAlgebra.UniformScaling
         return o isa LinearAlgebra.UniformScaling ?
-            _has_unstripped_tag(d_x, o.λ, s.λ, seen) : _has_tag_in_container(d_x, s.λ)
+            _has_unstripped_tag(d_x, o.λ, s.λ, seen, imm_seen, imm_roots, slot, intern) :
+            _has_tag_in_container(d_x, s.λ)
     elseif s isa Tuple
         o isa Tuple && length(o) == length(s) || return _has_tag_in_container(d_x, s)
         for i in eachindex(s)
-            _has_unstripped_tag(d_x, o[i], s[i], seen) && return true
+            _has_unstripped_tag(d_x, o[i], s[i], seen, imm_seen, imm_roots, slot, intern) && return true
         end
         return false
     elseif s isa NamedTuple
         o isa NamedTuple && keys(o) === keys(s) || return _has_tag_in_container(d_x, s)
         for i in 1:fieldcount(typeof(s))
-            _has_unstripped_tag(d_x, getfield(o, i), getfield(s, i), seen) && return true
+            _has_unstripped_tag(d_x, getfield(o, i), getfield(s, i), seen, imm_seen, imm_roots, slot, intern) && return true
         end
         return false
     elseif s isa Core.SimpleVector
         o isa Core.SimpleVector && length(o) == length(s) || return _has_tag_in_container(d_x, s)
         for i in 1:length(s)
             isassigned(s, i) || continue
-            isassigned(o, i) || (_has_tag_in_container(d_x, s[i]) && return true; continue)
-            _has_unstripped_tag(d_x, o[i], s[i], seen) && return true
+            if !isassigned(o, i)
+                _has_tag_in_container(d_x, s[i]) && return true
+                continue
+            end
+            _has_unstripped_tag(d_x, o[i], s[i], seen, imm_seen, imm_roots, slot, intern) && return true
         end
         return false
     elseif s isa AbstractDict
@@ -2183,11 +2209,22 @@ function _has_unstripped_tag(d_x::Dual, o, s, seen::Base.IdSet{Any})
             return _has_tag_in_container(d_x, s)
         end
         for (k, v) in s
+            _has_tag_in_container(d_x, k) && return true
             if haskey(o, k)
-                _has_unstripped_tag(d_x, o[k], v, seen) && return true
+                _has_unstripped_tag(d_x, o[k], v, seen, imm_seen, imm_roots, slot, intern) && return true
             else
-                _has_tag_in_container(d_x, k) && return true
                 _has_tag_in_container(d_x, v) && return true
+            end
+        end
+        if !_is_builtin_dict(s)
+            same_w = typeof(o).name.wrapper === typeof(s).name.wrapper
+            for i in 1:fieldcount(typeof(s))
+                isdefined(s, i) || continue
+                if same_w && isdefined(o, i)
+                    _has_unstripped_tag(d_x, getfield(o, i), getfield(s, i), seen, imm_seen, imm_roots, slot, intern) && return true
+                else
+                    _has_tag_in_container(d_x, getfield(s, i)) && return true
+                end
             end
         end
         return false
@@ -2208,7 +2245,7 @@ function _has_unstripped_tag(d_x::Dual, o, s, seen::Base.IdSet{Any})
             if same_sz
                 st_o, vo = _safe_stored_entry(po, i, j)
                 if st_o == Int8(2)
-                    _has_unstripped_tag(d_x, vo, vs, seen) && return true
+                    _has_unstripped_tag(d_x, vo, vs, seen, imm_seen, imm_roots, slot, intern) && return true
                 else
                     _has_tag_in_container(d_x, vs) && return true
                 end
@@ -2219,13 +2256,13 @@ function _has_unstripped_tag(d_x::Dual, o, s, seen::Base.IdSet{Any})
         return false
     elseif s isa AbstractMatrix && _is_sparse_csc(s)
         return (o isa AbstractMatrix && _is_sparse_csc(o)) ?
-            _has_unstripped_tag(d_x, getfield(o, :nzval), getfield(s, :nzval), seen) :
+            _has_unstripped_tag(d_x, getfield(o, :nzval), getfield(s, :nzval), seen, imm_seen, imm_roots, slot, intern) :
             _has_tag_in_container(d_x, s)
     elseif s isa AbstractVector && _is_sparse_vec(s)
         return (o isa AbstractVector && _is_sparse_vec(o)) ?
-            _has_unstripped_tag(d_x, getfield(o, :nzval), getfield(s, :nzval), seen) :
+            _has_unstripped_tag(d_x, getfield(o, :nzval), getfield(s, :nzval), seen, imm_seen, imm_roots, slot, intern) :
             _has_tag_in_container(d_x, s)
-    elseif _is_banded_matrix(s)
+    elseif s isa AbstractMatrix && _is_banded_matrix(s)
         o isa AbstractMatrix && _is_banded_matrix(o) || return _has_tag_in_container(d_x, s)
         m, n = size(s)
         ls, us = getfield(s, :l), getfield(s, :u)
@@ -2237,34 +2274,32 @@ function _has_unstripped_tag(d_x::Dual, o, s, seen::Base.IdSet{Any})
             drs = us + i - j + 1
             isassigned(ds, drs, j) || continue
             if same_sz && max(1, j - uo) <= i <= min(m, j + lo) && isassigned(do_, uo + i - j + 1, j)
-                _has_unstripped_tag(d_x, do_[uo + i - j + 1, j], ds[drs, j], seen) && return true
+                _has_unstripped_tag(d_x, do_[uo + i - j + 1, j], ds[drs, j], seen, imm_seen, imm_roots, slot, intern) && return true
             else
                 _has_tag_in_container(d_x, ds[drs, j]) && return true
             end
         end
         return false
     elseif s isa SubArray
-        found = false
         if o isa SubArray && size(o) == size(s)
             for (io, is_) in zip(eachindex(o), eachindex(s))
                 st_s, vs = is_ isa CartesianIndex ? _safe_stored_coords(s, Tuple(is_)) : _safe_stored_1d(s, is_)
                 st_s == Int8(2) || continue
                 st_o, vo = io isa CartesianIndex ? _safe_stored_coords(o, Tuple(io)) : _safe_stored_1d(o, io)
                 if st_o == Int8(2)
-                    _has_unstripped_tag(d_x, vo, vs, seen) && (found = true; break)
+                    _has_unstripped_tag(d_x, vo, vs, seen, imm_seen, imm_roots, slot, intern) && return true
                 else
-                    _has_tag_in_container(d_x, vs) && (found = true; break)
+                    _has_tag_in_container(d_x, vs) && return true
                 end
             end
-        else
-            found = _has_tag_in_container(d_x, s)
+            return false
         end
-        return found
+        return _has_tag_in_container(d_x, s)
     elseif s isa Union{LinearAlgebra.Diagonal, LinearAlgebra.Bidiagonal, LinearAlgebra.Tridiagonal, LinearAlgebra.SymTridiagonal, LinearAlgebra.Adjoint, LinearAlgebra.Transpose, Base.ReshapedArray, PermutedDimsArray}
         typeof(o).name.wrapper === typeof(s).name.wrapper || return _has_tag_in_container(d_x, s)
         for i in 1:fieldcount(typeof(s))
             isdefined(s, i) && isdefined(o, i) || continue
-            _has_unstripped_tag(d_x, getfield(o, i), getfield(s, i), seen) && return true
+            _has_unstripped_tag(d_x, getfield(o, i), getfield(s, i), seen, imm_seen, imm_roots, slot, intern) && return true
         end
         return false
     elseif s isa AbstractArray
@@ -2272,32 +2307,52 @@ function _has_unstripped_tag(d_x::Dual, o, s, seen::Base.IdSet{Any})
             return _has_tag_in_container(d_x, s)
         end
         o isa AbstractArray && size(o) == size(s) || return _has_tag_in_container(d_x, s)
+        unsafe_s = _is_banded_matrix(s) || _is_sparse_csc(s) || _is_sparse_vec(s) ||
+            s isa _LAStructuredParent || s isa SubArray || _has_union_sparse_or_la_parent(s)
+        unsafe_o = _is_banded_matrix(o) || _is_sparse_csc(o) || _is_sparse_vec(o) ||
+            o isa _LAStructuredParent || o isa SubArray || _has_union_sparse_or_la_parent(o)
         for (io, is_) in zip(eachindex(o), eachindex(s))
-            isassigned(s, is_) || continue
-            if isassigned(o, io)
-                _has_unstripped_tag(d_x, o[io], s[is_], seen) && return true
+            if unsafe_s
+                st_s, vs = is_ isa CartesianIndex ? _safe_stored_coords(s, Tuple(is_)) : _safe_stored_1d(s, is_)
+                st_s == Int8(2) || continue
             else
-                _has_tag_in_container(d_x, s[is_]) && return true
+                isassigned(s, is_) || continue
+                vs = s[is_]
+            end
+            if unsafe_o
+                st_o, vo = io isa CartesianIndex ? _safe_stored_coords(o, Tuple(io)) : _safe_stored_1d(o, io)
+                if st_o == Int8(2)
+                    _has_unstripped_tag(d_x, vo, vs, seen, imm_seen, imm_roots, slot, intern) && return true
+                else
+                    _has_tag_in_container(d_x, vs) && return true
+                end
+            elseif isassigned(o, io)
+                _has_unstripped_tag(d_x, o[io], vs, seen, imm_seen, imm_roots, slot, intern) && return true
+            else
+                _has_tag_in_container(d_x, vs) && return true
+            end
+        end
+        if !_is_builtin_array(s) && !_is_dense_offset_array(s)
+            same_w = typeof(o).name.wrapper === typeof(s).name.wrapper
+            for i in 1:fieldcount(typeof(s))
+                isdefined(s, i) || continue
+                if same_w && isdefined(o, i)
+                    _has_unstripped_tag(d_x, getfield(o, i), getfield(s, i), seen, imm_seen, imm_roots, slot, intern) && return true
+                else
+                    _has_tag_in_container(d_x, getfield(s, i)) && return true
+                end
             end
         end
         return false
     elseif _has_tag_in_container(d_x, s)
-        if !isbitstype(typeof(s)) && s === o
-            return true
-        end
-        if isbitstype(typeof(s)) && s === o
-            return true
-        end
+        s === o && return true
         if SciMLStructures.isscimlstructure(s) && typeof(o) <: typeof(s).name.wrapper
-            for portion in FD_PORTIONS
-                hasmethod(SciMLStructures.canonicalize, Tuple{typeof(portion), typeof(s)}) || continue
-                bs, _, _ = SciMLStructures.canonicalize(portion, s)
-                bo, _, _ = SciMLStructures.canonicalize(portion, o)
-                (bs === nothing || bs === s) && continue
-                if bo === nothing || bo === o
-                    _has_tag_in_container(d_x, bs) && return true
+            for i in 1:fieldcount(typeof(s))
+                isdefined(s, i) || continue
+                if isdefined(o, i)
+                    _has_unstripped_tag(d_x, getfield(o, i), getfield(s, i), seen, imm_seen, imm_roots, slot, intern) && return true
                 else
-                    _has_unstripped_tag(d_x, bo, bs, seen) && return true
+                    _has_tag_in_container(d_x, getfield(s, i)) && return true
                 end
             end
             return false
@@ -2315,7 +2370,10 @@ function _is_stripped(x, stripped)
     d_x isa Dual || return true
     tag = typeof(d_x).parameters[1]
     _dual_tag_depth(tag, typeof(rest)) < _dual_tag_depth(tag, typeof(d_x)) || return false
-    return !_has_unstripped_tag(d_x, x, stripped, Base.IdSet{Any}())
+    return !_has_unstripped_tag(
+        d_x, x, stripped, Base.IdSet{Any}(), Set{Tuple{Any, Any}}(), Any[],
+        Ref{Any}(nothing), Base.IdDict{Any, Int}(),
+    )
 end
 
 function _unwrap_f(prob)
@@ -2429,6 +2487,7 @@ function _collect_dual_types!(
             for ptr in cp[col]:(cp[col + 1] - 1)
                 row = rv[ptr]
                 (ridx isa Colon || row in ridx) || continue
+                isassigned(nz, ptr) || continue
                 _collect_dual_types!(nz[ptr], out, seen, imm_seen, imm_roots, slot, intern)
             end
         end
@@ -2440,6 +2499,7 @@ function _collect_dual_types!(
         for ptr in eachindex(ni)
             row = ni[ptr]
             (idx isa Colon || row in idx) || continue
+            isassigned(nz, ptr) || continue
             _collect_dual_types!(nz[ptr], out, seen, imm_seen, imm_roots, slot, intern)
         end
     elseif x isa _TriSymHessWrapper

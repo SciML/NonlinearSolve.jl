@@ -695,6 +695,30 @@ function _match_offset_view_inds(
                 end
             end
             pd += ci_N
+        elseif idx isa AbstractArray{<:Integer}
+            idx_ndims = ndims(idx)
+            p_axes_slice = ntuple(
+                j -> (k + j - 1 <= ndims(p) ? axes(p, k + j - 1) : axes(idx, j)),
+                idx_ndims,
+            )
+            k += idx_ndims
+            if ArrayInterface.can_setindex(idx)
+                target_idx_axes = ntuple(idx_ndims) do j
+                    i_ax = axes(idx, j)
+                    p_ax = p_axes_slice[j]
+                    i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax
+                end
+                out_idx = similar(idx, target_idx_axes)
+                for (di, v) in zip(eachindex(out_idx), ax)
+                    out_idx[di] = v
+                end
+                matched[d] = out_idx
+            else
+                cand = reshape(collect(ax), map(length, p_axes_slice))
+                matched[d] = (idx isa StaticArray && size(idx) == size(cand)) ?
+                    convert(typeof(idx), cand) : cand
+            end
+            pd += 1
         else
             k += ndims(idx)
             matched[d] = first(ax):last(ax)
@@ -1561,6 +1585,14 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
                     lazy"cannot lift Dual of type $(typeof(x)) with $np partials into type $(E) with $nt partials"
                 )
             )
+        elseif E.parameters[2] <: Dual && ForwardDiff.value(x) isa Dual
+            Vt_in = E.parameters[2]
+            v_conv = _convert_dual_leaf(Vt_in, ForwardDiff.value(x))
+            ps_conv = _make_partials(
+                typeof(v_conv),
+                ntuple(j -> _convert_dual_leaf(Vt_in, ForwardDiff.partials(x, j)), Val(nt)),
+            )
+            return Dual{E.parameters[1]}(v_conv, ps_conv)
         end
     elseif E <: Complex{<:Dual} && x isa Complex && (real(x) isa Dual || imag(x) isa Dual)
         RE = real(E)
@@ -1972,6 +2004,7 @@ function _lift_tri_sym_hess_parent(
                 new_cp[col] = length(new_rv) + 1
                 for ptr in cp[col]:(cp[col + 1] - 1)
                     row = rv[ptr]
+                    isassigned(nz, ptr) || continue
                     pv = nz[ptr]
                     if !_is_active_entry(p, row, col)
                         if pv isa E_t && (_dual_type(typeof(pv)) === Nothing || _dual_type(typeof(pv)) === D_t)
@@ -2006,6 +2039,7 @@ function _lift_tri_sym_hess_parent(
                 for ptr in cp[col]:(cp[col + 1] - 1)
                     row = rv[ptr]
                     _is_active_entry(p, row, col) || continue
+                    isassigned(nz, ptr) || continue
                     pv = nz[ptr]
                     if row != col
                         pv = p isa LinearAlgebra.Hermitian ? _safe_adjoint_val(pv) :
@@ -2113,6 +2147,28 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                         lazy"cannot lift Dual parameter of type $(typeof(p)) with $np partials into template type $(T) with $nt partials"
                     )
                 )
+            elseif T.parameters[2] <: Dual && ForwardDiff.value(p) isa Dual
+                Td_in = T.parameters[1]
+                Vt_in = T.parameters[2]
+                v_lifted = _lift_to_dual_p(
+                    ForwardDiff.value(template), ForwardDiff.value(p), st
+                )
+                v_conv = _convert_dual_leaf(Vt_in, v_lifted)
+                ps_conv = _make_partials(
+                    typeof(v_conv),
+                    ntuple(
+                        j -> _convert_dual_leaf(
+                            Vt_in,
+                            _lift_to_dual_p(
+                                ForwardDiff.partials(template, j),
+                                ForwardDiff.partials(p, j),
+                                st,
+                            ),
+                        ),
+                        Val(nt),
+                    ),
+                )
+                return Dual{Td_in}(v_conv, ps_conv)
             end
         end
         return convert(T, p)
@@ -2363,7 +2419,16 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         out = if same_sz && l_out == l_t && u_out == u_t
             similar(template, E_t)
         else
-            data_new = similar(tdata, E_t, (max(0, l_out + u_out + 1), n_p))
+            h_out = max(0, l_out + u_out + 1)
+            data_new = similar(tdata, E_t, (h_out, n_p))
+            if tdata isa SubArray && !(data_new isa typeof(tdata))
+                backing = Matrix{E_t}(undef, h_out, n_p)
+                if tdata.indices isa Tuple{UnitRange{Int}, UnitRange{Int}}
+                    data_new = view(backing, 1:h_out, 1:n_p)
+                elseif tdata.indices isa Tuple{Base.OneTo{Int}, Base.OneTo{Int}}
+                    data_new = view(backing, Base.OneTo(h_out), Base.OneTo(n_p))
+                end
+            end
             parentmodule(T)._BandedMatrix(data_new, m_p, l_out, u_out)
         end
         _register_cyclic_lift_placeholder!(T, p, out, st)
@@ -2377,7 +2442,8 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 i = p_r0 + row - 1
                 st_p, pv = _safe_stored_entry(p, i, j)
                 st_p == Int8(-1) && continue
-                pv_val = st_p == Int8(0) ? zero(Float64) : (st_p == Int8(1) ? 1 : pv)
+                ok_z, zv = _materialize_zero(E_t)
+                pv_val = st_p == Int8(0) ? (ok_z ? zv : zero(Float64)) : (st_p == Int8(1) ? 1 : pv)
                 dr_o = u_out + row - col + 1
                 if same_sz && max(1, col - u_t) <= row <= min(m_t, col + l_t)
                     dr_t = u_t + row - col + 1

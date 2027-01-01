@@ -1983,3 +1983,129 @@ end
     @test_throws ArgumentError FDExt_r53._collapse_ci0_output(v_mix53, m_mix1, [1])
     @test_throws ArgumentError FDExt_r53._collapse_ci0_output(v_mix53, m_mix2, [1])
 end
+
+
+struct _R54HalfSciML{A, B}
+    tunable::A
+    hidden::B
+end
+SciMLStructures.isscimlstructure(::_R54HalfSciML) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_R54HalfSciML) =
+    (p.tunable, v -> _R54HalfSciML(v, p.hidden), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::_R54HalfSciML, v) =
+    _R54HalfSciML(v, p.hidden)
+
+struct _R54MetaVec{T, M} <: AbstractVector{T}
+    data::Vector{T}
+    meta::M
+end
+Base.size(v::_R54MetaVec) = size(v.data)
+Base.getindex(v::_R54MetaVec, i::Int) = v.data[i]
+Base.map(f, v::_R54MetaVec) = _R54MetaVec(map(f, v.data), v.meta)
+
+@testset "R54 regressions" begin
+    FDExt_r54 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    D1 = ForwardDiff.Dual{ForwardDiff.Tag{:r54_p1, Float64}, Float64, 1}
+    D1n = ForwardDiff.Dual{ForwardDiff.Tag{:r54_p1, Float64}, D1, 1}
+    d1(x, p = 1.0) = D1(x, ForwardDiff.Partials((p,)))
+    d1n(x, p1 = 1.0, p2 = 1.0, p12 = 0.0) =
+        D1n(d1(x, p1), ForwardDiff.Partials((d1(p2, p12),)))
+
+    # P0-1: shallower unstrippable same-tag Dual alongside deeper strippable Dual
+    c54 = d1(1.0, 1.0) + d1n(3.0, 1.0, 1.0, 0.0)
+    u_ref = solve(NonlinearProblem((u, c) -> [u[1]^3 + u[1] - c], [1.0], c54), Broyden()).u[1]
+    for (p_case, f_case) in (
+            (
+                Dict(d1(1.0, 1.0) => d1n(3.0, 1.0, 1.0, 0.0)),
+                (u, p) -> [u[1]^3 + u[1] - sum(k + v for (k, v) in p)],
+            ),
+            (
+                Base.ImmutableDict(d1(1.0, 1.0) => d1n(3.0, 1.0, 1.0, 0.0)),
+                (u, p) -> [u[1]^3 + u[1] - sum(k + v for (k, v) in p)],
+            ),
+            (
+                _R54HalfSciML([d1n(3.0, 1.0, 1.0, 0.0)], d1(1.0, 1.0)),
+                (u, p) -> [u[1]^3 + u[1] - (p.tunable[1] + p.hidden)],
+            ),
+            (
+                _R54MetaVec([d1n(3.0, 1.0, 1.0, 0.0)], d1(1.0, 1.0)),
+                (u, p) -> [u[1]^3 + u[1] - (p[1] + p.meta)],
+            ),
+        )
+        @test !FDExt_r54._is_stripped(p_case, FDExt_r54._strip_duals(p_case))
+        u_sol = solve(NonlinearProblem(f_case, [1.0], p_case), Broyden()).u[1]
+        @test ForwardDiff.partials(ForwardDiff.value(u_sol), 1) ≈
+            ForwardDiff.partials(ForwardDiff.value(u_ref), 1) atol = 1.0e-10
+        @test ForwardDiff.value(ForwardDiff.partials(u_sol, 1)) ≈
+            ForwardDiff.value(ForwardDiff.partials(u_ref, 1)) atol = 1.0e-10
+    end
+
+    # P0-2: cyclic immutable wrappers (SubArray, UpperTriangular) with nested Duals
+    A54 = Vector{Any}(undef, 2)
+    A54[1] = d1n(3.0)
+    v54 = view(A54, 1:2)
+    A54[2] = v54
+    s_v54 = solve(NonlinearProblem((u, p) -> [u[1]^3 + u[1] - p[1]], [1.0], v54), Broyden())
+    @test SciMLBase.successful_retcode(s_v54)
+
+    M54 = Matrix{Any}(undef, 2, 2)
+    M54[1, 1] = d1n(3.0); M54[2, 1] = 0.0; M54[2, 2] = 1.0
+    U54 = UpperTriangular(M54)
+    M54[1, 2] = U54
+    s_u54_strip = FDExt_r54._strip_duals(U54)
+    @test FDExt_r54._is_stripped(U54, s_u54_strip)
+
+    # P1-1: immutable DAG scaling in _is_stripped (no exponential blowup)
+    x_dag = [d1n(3.0)]
+    for _ in 1:18
+        x_dag = (x_dag, x_dag)
+    end
+    s_dag = FDExt_r54._strip_duals(x_dag)
+    @test FDExt_r54._is_stripped(x_dag, s_dag)
+    t_dag = @elapsed FDExt_r54._is_stripped(x_dag, s_dag)
+    @test t_dag < 0.2
+
+    # P1-4: nested Dual inner N=0 widening and inner N mismatch
+    T_out54 = typeof(ForwardDiff.Tag(:r54_o, Float64))
+    T_in54 = typeof(ForwardDiff.Tag(:r54_i, Float64))
+    Din2 = ForwardDiff.Dual{T_in54, Float64, 2}
+    Din0 = ForwardDiff.Dual{T_in54, Float64, 0}
+    Din3 = ForwardDiff.Dual{T_in54, Float64, 3}
+    D_out2 = ForwardDiff.Dual{T_out54, Din2, 1}
+    D_out0 = ForwardDiff.Dual{T_out54, Din0, 1}
+    D_out3 = ForwardDiff.Dual{T_out54, Din3, 1}
+    p0_54 = (
+        a = D_out2(
+            Din2(3.0, ForwardDiff.Partials((1.0, 0.0))),
+            ForwardDiff.Partials((Din2(1.0, ForwardDiff.Partials((0.0, 0.0))),)),
+        ),
+    )
+    p_z_54 = (
+        a = D_out0(
+            Din0(4.0, ForwardDiff.Partials{0, Float64}(())),
+            ForwardDiff.Partials((Din0(1.0, ForwardDiff.Partials{0, Float64}(())),)),
+        ),
+    )
+    p_bad_54 = (
+        a = D_out3(
+            Din3(4.0, ForwardDiff.Partials((1.0, 0.0, 0.0))),
+            ForwardDiff.Partials((Din3(1.0, ForwardDiff.Partials((0.0, 0.0, 0.0))),)),
+        ),
+    )
+    c_n54 = init(NonlinearProblem((u, p) -> [u[1]^3 + u[1] - p.a], [1.0], p0_54), Broyden())
+    reinit!(c_n54; p = p_z_54)
+    s_n54 = solve!(c_n54)
+    @test SciMLBase.successful_retcode(s_n54)
+    @test ForwardDiff.value(ForwardDiff.value(s_n54.u[1]))^3 +
+        ForwardDiff.value(ForwardDiff.value(s_n54.u[1])) ≈ 4.0 atol = 1.0e-10
+    @test_throws ArgumentError reinit!(c_n54; p = p_bad_54)
+
+    # P1-6: SparseMatrixCSC{Any} / SparseVector{Any} with #undef in nzval
+    nz54 = Vector{Any}(undef, 2)
+    nz54[1] = d1(3.0)
+    sp54 = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], nz54)
+    sv54 = SparseVector(2, [1, 2], nz54)
+    @test FDExt_r54._dual_zero(view(sp54, 1:2, 1:2)) isa D1
+    @test FDExt_r54._dual_zero(UpperTriangular(sp54)) isa D1
+    @test FDExt_r54._dual_zero(view(sv54, 1:2)) isa D1
+end

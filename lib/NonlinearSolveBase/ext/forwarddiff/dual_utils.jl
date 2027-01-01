@@ -979,6 +979,7 @@ function _visit_tri_sym_hess(visit::F, x::_TriSymHessWrapper) where {F}
             for ptr in cp[col]:(cp[col + 1] - 1)
                 row = rv[ptr]
                 _is_active_entry(x, row, col) || continue
+                isassigned(nz, ptr) || continue
                 visit(nz[ptr]) && return true
             end
         end
@@ -1061,6 +1062,7 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
             for ptr in cp[col]:(cp[col + 1] - 1)
                 row = rv[ptr]
                 (ridx isa Colon || row in ridx) || continue
+                isassigned(nz, ptr) || continue
                 acc = _combine_dual(acc, _dual_zero_runtime(nz[ptr], seen, imm_seen, slot, intern))
                 acc isa _UnorderableDual && return acc
             end
@@ -1073,6 +1075,7 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
         for ptr in eachindex(ni)
             row = ni[ptr]
             (idx isa Colon || row in idx) || continue
+            isassigned(nz, ptr) || continue
             acc = _combine_dual(acc, _dual_zero_runtime(nz[ptr], seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
         end
