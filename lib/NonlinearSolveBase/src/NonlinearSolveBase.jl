@@ -154,6 +154,7 @@ include("forward_diff.jl")
 @compat(public, (get_concrete_problem, initialization_alg))
 @compat(public, (prepare_autospecialized_problem,))
 @compat(public, (solve_call,))
+@compat(public, (__solve_polyalg_primary,))
 @compat(public, (nlls_solve_adjoint_dp,))
 @compat(public, (construct_linear_solver, needs_square_A, needs_concrete_A, get_linear_cache))
 @compat(

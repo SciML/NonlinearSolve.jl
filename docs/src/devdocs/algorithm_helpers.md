@@ -75,5 +75,6 @@ NonlinearSolveBase.NAN_CHECK
 NonlinearSolveBase.get_tolerance
 NonlinearSolveBase.nonlinearsolve_forwarddiff_solve
 NonlinearSolveBase.nonlinearsolve_dual_solution
+NonlinearSolveBase.__solve_polyalg_primary
 NonlinearSolveBase.Utils.safe_inv
 ```
