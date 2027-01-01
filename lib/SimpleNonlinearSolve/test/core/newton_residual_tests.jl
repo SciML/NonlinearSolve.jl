@@ -1,5 +1,6 @@
+using LinearAlgebra: norm
 using NonlinearSolveBase: AbsNormSafeBestTerminationMode, RelNormSafeBestTerminationMode
-using SciMLBase: NonlinearFunction, NonlinearProblem, ReturnCode
+using SciMLBase: NonlinearFunction, NonlinearLeastSquaresProblem, NonlinearProblem, ReturnCode
 using SimpleNonlinearSolve: SimpleNewtonRaphson, solve
 using Test
 
@@ -43,7 +44,7 @@ end
     # At x = 1 the full step would evaluate log(-1).
     @testset "Initial criterion ($(nameof(typeof(mode))))" for (mode, abstol, reltol) in (
             (AbsNormSafeBestTerminationMode(abs), 2s, 0.0),
-            (RelNormSafeBestTerminationMode(abs), 0.0, 2s / (1 + 2s + eps(Float64))),
+            (RelNormSafeBestTerminationMode(abs), 0.0, 2s / (1 + 2s)),
         )
         sol = solve(
             prob, SimpleNewtonRaphson(); abstol, reltol, termination_condition = mode
@@ -52,6 +53,66 @@ end
         @test sol.u == 1.0
         @test sol.resid == f(sol.u, s) == 2s
         @test iszero(jac_calls[])
+    end
+    @test_throws DomainError solve(
+        prob, SimpleNewtonRaphson(); abstol = 0.0, reltol = 2s / (1 + 2s + eps(Float64)),
+        termination_condition = RelNormSafeBestTerminationMode(abs)
+    )
+
+    @testset "Relative tolerance near zero" begin
+        linear(x, p) = x - p
+        linear!(out, x, p) = (out[1] = x[1] - p; nothing)
+        jac!(J, x, p) = (J[1, 1] = one(p); nothing)
+        scalar = NonlinearFunction(linear; jac = (x, p) -> one(p))
+        vector = NonlinearFunction(linear!; jac = jac!)
+        for root in (2.0f0^-40, 2.0f0^-32)
+            for (problem, internalnorm) in (
+                    (NonlinearProblem(linear, 0.0f0, root), abs),
+                    (NonlinearProblem(scalar, 0.0f0, root), abs),
+                    (NonlinearProblem(vector, [0.0f0], root), Base.Fix1(maximum, abs)),
+                )
+                sol = solve(
+                    problem, SimpleNewtonRaphson(); abstol = 0.0f0, reltol = 2.0f0^-12,
+                    termination_condition = RelNormSafeBestTerminationMode(internalnorm),
+                    maxiters = 3
+                )
+                @test sol.retcode == ReturnCode.Success
+                @test only(sol.u) == root
+                @test iszero(sol.resid)
+            end
+        end
+
+        for T in (Float32, Float64, BigFloat)
+            reltol = T(2)^-12
+            # At zero the scaled norm gives 2p / (2p + eps(reltol)).
+            boundary = reltol * eps(reltol) / (2 * (1 - reltol))
+            mode = RelNormSafeBestTerminationMode(x -> 2abs(x))
+            for (p, expected) in (
+                    (boundary / 2, zero(T)), (boundary, zero(T)),
+                    (nextfloat(boundary), nextfloat(boundary)),
+                )
+                sol = solve(
+                    NonlinearProblem(linear, zero(T), p), SimpleNewtonRaphson();
+                    abstol = zero(T), reltol, termination_condition = mode, maxiters = 1
+                )
+                @test sol.retcode == ReturnCode.Success
+                @test sol.u == expected
+                @test sol.resid == expected - p
+            end
+        end
+    end
+
+    @testset "Relative tolerance with a rectangular residual" begin
+        problem = NonlinearLeastSquaresProblem((x, _) -> [zero(x[1]), x[1] - 0.5], [1.0])
+        for internalnorm in (norm, Base.Fix1(maximum, abs))
+            sol = solve(
+                problem, SimpleNewtonRaphson(); reltol = 0.4, maxiters = 1,
+                termination_condition = RelNormSafeBestTerminationMode(internalnorm)
+            )
+            @test sol.retcode == ReturnCode.Success
+            @test sol.u == [0.5]
+            @test iszero(sol.resid)
+        end
     end
 
     @testset "Iteration budget" begin

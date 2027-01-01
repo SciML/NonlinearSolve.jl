@@ -75,7 +75,11 @@ function SciMLBase.__solve(
     rel_best = termination_condition isa NonlinearSolveBase.RelNormSafeBestTerminationMode
     if (abs_best || rel_best) && maxiters > 0
         tol = abs_best ? abstol : reltol
-        objective = tc_cache.initial_objective
+        internalnorm = termination_condition.internalnorm
+        objective = internalnorm(fx)
+        if rel_best
+            objective /= Utils.relative_norm_scale(internalnorm, fx, x) + eps(reltol)
+        end
         if isfinite(objective) && objective ≤ tol
             return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)
         end

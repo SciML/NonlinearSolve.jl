@@ -57,6 +57,19 @@ identity_jacobian!!(::SMatrix{S1, S2, T}) where {S1, S2, T} = SMatrix{S1, S2, T}
 identity_jacobian!!(::SVector{S1, T}) where {S1, T} = ones(SVector{S1, T})
 
 # Termination Conditions
+function relative_norm_scale(internalnorm, fx, x)
+    # The built-in norms pair entries even for rectangular least squares.
+    fast = ArrayInterface.fast_scalar_indexing(fx) && ArrayInterface.fast_scalar_indexing(x)
+    if internalnorm === NonlinearSolveBase.Linf_NORM
+        fast && return maximum(t -> abs(t[1] + t[2]), zip(fx, x))
+        return mapreduce((a, b) -> abs(a + b), max, fx, x)
+    elseif internalnorm === NonlinearSolveBase.L2_NORM
+        fast && return sqrt(sum(t -> (t[1] + t[2])^2, zip(fx, x)))
+        return sqrt(mapreduce((a, b) -> (a + b)^2, +, fx, x))
+    end
+    return internalnorm(fx .+ x)
+end
+
 function check_termination(cache, fx, x, xo, prob)
     return check_termination(cache, fx, x, xo, prob, cache.mode)
 end
