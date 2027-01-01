@@ -249,7 +249,7 @@ function SciMLBase.__init(
 
         linsolve_workspace,
             J = Utils.unwrap_val(inverted_jac) ?
-            Utils.linsolve_workspace(J, alg.inverse_linsolve) : (nothing, J)
+            inverse_jacobian_workspace(initialization_cache, J, alg.inverse_linsolve) : (nothing, J)
 
         descent_cache = InternalAPI.init(
             prob, alg.descent, J, fu, u;
@@ -337,7 +337,7 @@ function InternalAPI.step!(
                     )
                     cache.J = J_init
                 else
-                    cache.J = Utils.linsolve_identity!!(cache.linsolve_workspace, J_init)
+                    cache.J = invert_initialized_jacobian!(cache.linsolve_workspace, J_init)
                 end
             else
                 if NonlinearSolveBase.jacobian_initialized_preinverted(
@@ -382,7 +382,7 @@ function InternalAPI.step!(
                     cache.initialization_cache, cache.fu, cache.u, Val(true)
                 )
                 cache.J = Utils.unwrap_val(NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache)) ?
-                    Utils.linsolve_identity!!(cache.linsolve_workspace, J_init) : J_init
+                    invert_initialized_jacobian!(cache.linsolve_workspace, J_init) : J_init
                 J = cache.J
                 cache.steps_since_last_reset = 0
             else
