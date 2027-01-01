@@ -7,13 +7,66 @@ mutable struct _MapState{R}
     intern::Base.IdDict{Any, Int}
     slot::R
     changes::Int
+    sciml_rejected::Base.IdSet{Any}
 end
 function _MapState()
     return _MapState(
         Base.IdDict{Any, Any}(), Base.IdSet{Any}(),
         Base.IdDict{Any, Tuple{Any, Bool}}(), Base.IdSet{Any}(), Any[],
-        Base.IdDict{Any, Int}(), Ref{Any}(nothing), 0,
+        Base.IdDict{Any, Int}(), Ref{Any}(nothing), 0, Base.IdSet{Any}(),
     )
+end
+
+function _refs_obj(v, target, seen::Base.IdSet{Any})
+    v === target && return true
+    isbitstype(typeof(v)) && return false
+    if ismutable(v)
+        v in seen && return false
+        push!(seen, v)
+    end
+    if v isa Array || (isdefined(Base, :GenericMemory) && v isa Base.GenericMemory)
+        for i in eachindex(v)
+            isassigned(v, i) || continue
+            _refs_obj(v[i], target, seen) && return true
+        end
+        return false
+    elseif v isa Tuple
+        for el in v
+            _refs_obj(el, target, seen) && return true
+        end
+        return false
+    elseif v isa NamedTuple
+        for el in values(v)
+            _refs_obj(el, target, seen) && return true
+        end
+        return false
+    end
+    for i in 1:nfields(v)
+        isdefined(v, i) || continue
+        _refs_obj(getfield(v, i), target, seen) && return true
+    end
+    return false
+end
+
+function _purge_speculative_shell!(st::_MapState, x, shell)
+    delete!(st.memo, x)
+    push!(st.sciml_rejected, x)
+    shell === x && return nothing
+    dead_memo = Any[]
+    for (k, v) in st.memo
+        _refs_obj(v, shell, Base.IdSet{Any}()) && push!(dead_memo, k)
+    end
+    for k in dead_memo
+        delete!(st.memo, k)
+    end
+    dead_imm = Any[]
+    for (k, pair) in st.imm_memo
+        _refs_obj(pair[1], shell, Base.IdSet{Any}()) && push!(dead_imm, k)
+    end
+    for k in dead_imm
+        delete!(st.imm_memo, k)
+    end
+    return nothing
 end
 
 function _imm_memo_call(f::F, st::_MapState, @nospecialize(x)) where {F}
@@ -48,7 +101,7 @@ struct RetagDual{T, D} end
 @inline function (::RetagDual{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, N_d}
     ) where {T, Td, Vd, N_d, V_x}
-    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
         d = _convert_dual_leaf(Dual{Td, Vd, N_d}, x)
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
@@ -57,7 +110,7 @@ end
 @inline function (::RetagDual{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, N_d, V_x}
-    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
         d = _convert_dual_leaf(Dual{Td, Vd, N_d}, x)
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
@@ -1116,9 +1169,10 @@ function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
     _is_array_partition(x) && return _map_array_partition(g, x, state)
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     if !_is_builtin_array(x)
-        if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
+        if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x) &&
+                !(state !== nothing && ismutable(x) && x in state.sciml_rejected)
             sciml_out = _map_sciml(g, x, state, true)
-            if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
+            if sciml_out !== x && _accept_custom_mapped(g, x, sciml_out)
                 return sciml_out
             end
         end
@@ -1145,7 +1199,21 @@ function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
                 end
             end
         end
-        out = isbitstype(eltype(x)) ? map(g, x) : _map_nonbits_dual_array(g, x)
+        out = if isbitstype(eltype(x))
+            map(g, x)
+        else
+            cand_m = all(i -> isassigned(x, i), eachindex(x)) ? try
+                    map(g, x)
+            catch err
+                    err isa InterruptException && rethrow()
+                    nothing
+            end : nothing
+            (
+                    cand_m !== nothing &&
+                    typeof(cand_m).name.wrapper === typeof(x).name.wrapper &&
+                    size(cand_m) == size(x)
+                ) ? cand_m : _map_nonbits_dual_array(g, x)
+        end
         if typeof(out).name.wrapper !== typeof(x).name.wrapper && isbitstype(eltype(x))
             bc = broadcast(g, x)
             if typeof(bc).name.wrapper === typeof(x).name.wrapper && size(bc) == size(x)
@@ -1248,9 +1316,10 @@ function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     mg = _MapComplex(g)
     if !_is_builtin_array(x)
-        if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
+        if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x) &&
+                !(state !== nothing && ismutable(x) && x in state.sciml_rejected)
             sciml_out = _map_sciml(g, x, state, true)
-            if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
+            if sciml_out !== x && _accept_custom_mapped(g, x, sciml_out)
                 return sciml_out
             end
         end
@@ -1277,7 +1346,21 @@ function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {
                 end
             end
         end
-        out = isbitstype(D) ? map(mg, x) : _map_nonbits_complex_dual_array(g, x)
+        out = if isbitstype(D)
+            map(mg, x)
+        else
+            cand_m = all(i -> isassigned(x, i), eachindex(x)) ? try
+                    map(mg, x)
+            catch err
+                    err isa InterruptException && rethrow()
+                    nothing
+            end : nothing
+            (
+                    cand_m !== nothing &&
+                    typeof(cand_m).name.wrapper === typeof(x).name.wrapper &&
+                    size(cand_m) == size(x)
+                ) ? cand_m : _map_nonbits_complex_dual_array(g, x)
+        end
         if typeof(out).name.wrapper !== typeof(x).name.wrapper && isbitstype(D)
             bc = broadcast(mg, x)
             if typeof(bc).name.wrapper === typeof(x).name.wrapper && size(bc) == size(x)
@@ -1386,9 +1469,10 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     _is_array_partition(x) && return _map_array_partition(g, x, state)
     _is_structured_array(x) && return _map_structured_array(g, x, state)
-    if !_is_builtin_array(x) && !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
+    if !_is_builtin_array(x) && !_is_array_partition(x) && SciMLStructures.isscimlstructure(x) &&
+            !(state !== nothing && ismutable(x) && x in state.sciml_rejected)
         sciml_out = _map_sciml(g, x, state, true)
-        if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
+        if sciml_out !== x && _accept_custom_mapped(g, x, sciml_out)
             return sciml_out
         end
     end
@@ -1586,6 +1670,19 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
         end
     end
     out = _is_open_scalar_type(eltype(x)) ? tmp : _narrow_array(x, tmp, _strip_type(g, eltype(x)), eltype(x))
+    if !_is_builtin_array(x) && typeof(out).name.wrapper !== typeof(x).name.wrapper &&
+            all(i -> isassigned(x, i), eachindex(x))
+        cand_ca = try
+            map(v -> _map_duals(g, v, st), x)
+        catch err
+            err isa InterruptException && rethrow()
+            nothing
+        end
+        if cand_ca !== nothing && typeof(cand_ca).name.wrapper === typeof(x).name.wrapper &&
+                size(cand_ca) == size(x)
+            out = cand_ca
+        end
+    end
     if !_is_builtin_array(x) && !_accept_custom_mapped(g, x, out)
         if is_mut
             st.memo[x] = x
@@ -1863,10 +1960,11 @@ end
 function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     if !_is_builtin_dict(x)
-        if SciMLStructures.isscimlstructure(x)
+        if SciMLStructures.isscimlstructure(x) &&
+                !(state !== nothing && ismutable(x) && x in state.sciml_rejected)
             sciml_out = _map_sciml(g, x, state, true)
-            if sciml_out !== x
-                return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
+            if sciml_out !== x && _accept_custom_mapped(g, x, sciml_out)
+                return sciml_out
             end
         end
         typeof(empty(x, keytype(x), valtype(x))).name.wrapper === typeof(x).name.wrapper || return x
@@ -1904,7 +2002,12 @@ function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     if haskey(st.memo, x)
         out = st.memo[x]
         out === x && return x
-        return _fill_dict!(out, entries)
+        _fill_dict!(out, entries)
+        if !_is_builtin_dict(x) && !_accept_custom_mapped(g, x, out)
+            st.memo[x] = x
+            return x
+        end
+        return out
     end
     V_in = valtype(x)
     if !changed
@@ -1969,7 +2072,8 @@ function _alloc_cyclic_sciml(g::G, x, st::_MapState) where {G}
         pbuf = _alloc_cyclic_placeholder(g, buf, st)
         if hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(pbuf)})
             cand = SciMLStructures.replace(portion, shell, pbuf)
-            if cand !== shell && ismutable(cand)
+            if cand !== shell && ismutable(cand) &&
+                    typeof(cand).name.wrapper === typeof(x).name.wrapper
                 shell = cand
                 continue
             end
@@ -1977,7 +2081,8 @@ function _alloc_cyclic_sciml(g::G, x, st::_MapState) where {G}
         if shell === x && pbuf !== buf &&
                 hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(buf)})
             cand2 = SciMLStructures.replace(portion, shell, buf)
-            if cand2 !== shell && ismutable(cand2)
+            if cand2 !== shell && ismutable(cand2) &&
+                    typeof(cand2).name.wrapper === typeof(x).name.wrapper
                 shell = cand2
             end
         end
@@ -2028,14 +2133,29 @@ function _finish_mutable_sciml!(g, x, out, st::_MapState, speculative::Bool = fa
                     setfield!(shell, i, v)
                 end
             end
-            ok && return shell::typeof(out)
-            speculative || (st.memo[x] = x)
+            if ok
+                if speculative && !_accept_custom_mapped(g, x, shell)
+                    _purge_speculative_shell!(st, x, shell)
+                    return x
+                end
+                return shell::typeof(out)
+            end
+            if speculative
+                _purge_speculative_shell!(st, x, shell)
+            else
+                st.memo[x] = x
+            end
             return x
         end
-        speculative || (st.memo[x] = x)
+        if speculative
+            _purge_speculative_shell!(st, x, shell)
+        else
+            st.memo[x] = x
+        end
         return x
     end
     if speculative && (out === x || !_accept_custom_mapped(g, x, out))
+        push!(st.sciml_rejected, x)
         return x
     end
     st.memo[x] = out
@@ -2091,19 +2211,25 @@ _map_duals(g::G, x, state = nothing) where {G} = _map_sciml(g, x, state)
 function _map_sciml(g::G, x, state, speculative::Bool = false) where {G}
     SciMLStructures.isscimlstructure(x) && _has_duals(x) || return x
     # Keep `isbits` `SciMLStructures` (e.g. scalar/SVector structs) allocation-free.
-    isbitstype(typeof(x)) && return _map_portions(g, x, FD_PORTIONS, state)
+    if isbitstype(typeof(x))
+        out_b = _map_portions(g, x, FD_PORTIONS, state)
+        if speculative && (out_b === x || !_accept_custom_mapped(g, x, out_b))
+            return x
+        end
+        return out_b
+    end
     # Bypass memo lookup for a top-level immutable call so return type inference stays
     # concrete while still sharing a `_MapState` across portions (e.g. `SP2(v, v)`).
     if state === nothing
         st = _MapState()
-        ismutabletype(typeof(x)) || return _map_imm_sciml(g, x, st, Val(true))
+        ismutabletype(typeof(x)) || return _map_imm_sciml(g, x, st, Val(true), speculative)
         push!(st.active, x)
         out = try
             _map_portions(g, x, FD_PORTIONS, st)
         finally
             delete!(st.active, x)
         end
-        return _finish_mutable_sciml!(g, x, out, st)
+        return _finish_mutable_sciml!(g, x, out, st, speculative)
     end
     if ismutable(x)
         if haskey(state.memo, x)
@@ -2113,6 +2239,9 @@ function _map_sciml(g::G, x, state, speculative::Bool = false) where {G}
         end
         if x in state.active
             shell = _alloc_cyclic_sciml(g, x, state)
+            if speculative && (shell === x || typeof(shell).name.wrapper !== typeof(x).name.wrapper)
+                return x
+            end
             shell !== x && (state.changes += 1)
             state.memo[x] = shell
             return shell
@@ -2595,6 +2724,11 @@ function _collect_dual_types!(
             push!(imm_seen, imm_key)
         end
     end
+    if x isa Dual
+        dz = _dual_zero_runtime(x, Base.IdSet{Any}(), Base.IdDict{Any, Any}(), slot, intern)
+        dz isa Dual && push!(out, typeof(dz))
+        return nothing
+    end
     if x isa SubArray && _is_rect_csc_view(x)
         sp = parent(x)
         ridx = x.indices[1]
@@ -2781,7 +2915,7 @@ _SanitizeAndRetag{T, D}(san::S) where {T, D, S <: _SanitizeSymbolTags} =
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, N_d}
     ) where {T, Td, Vd, N_d, V_x}
-    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
         d = r.san(_convert_dual_leaf(Dual{Td, Vd, N_d}, x))
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
@@ -2792,7 +2926,7 @@ end
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, N_d, V_x}
-    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
         d = r.san(_convert_dual_leaf(Dual{Td, Vd, N_d}, x))
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
@@ -2803,7 +2937,7 @@ end
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, 0}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, V_x}
-    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
         d = r.san(_convert_dual_leaf(Dual{Td, Vd, 0}, x))
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end

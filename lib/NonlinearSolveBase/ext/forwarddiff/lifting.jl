@@ -2860,6 +2860,29 @@ struct _ConvertEltype{T} end
 @inline (::_ConvertEltype{T})(x) where {T} = _convert_dual_leaf(T, x)
 
 function _safe_map_convert(::Type{E_t}, p::AbstractArray) where {E_t}
+    if _is_sparse_csc(p)
+        nz_new = _safe_map_convert(E_t, getfield(p, :nzval))
+        return typeof(p).name.wrapper(
+            size(p, 1), size(p, 2),
+            copy(getfield(p, :colptr)), copy(getfield(p, :rowval)), nz_new,
+        )
+    elseif _is_sparse_vec(p)
+        nz_new = _safe_map_convert(E_t, getfield(p, :nzval))
+        return typeof(p).name.wrapper(length(p), copy(getfield(p, :nzind)), nz_new)
+    end
+    if !_is_builtin_array(p) && !isbitstype(eltype(p)) &&
+            all(i -> isassigned(p, i), eachindex(p))
+        cand_m = try
+            map(_ConvertEltype{E_t}(), p)
+        catch err
+            err isa InterruptException && rethrow()
+            nothing
+        end
+        if cand_m !== nothing && typeof(cand_m).name.wrapper === typeof(p).name.wrapper &&
+                size(cand_m) == size(p)
+            return cand_m
+        end
+    end
     if !isbitstype(eltype(p)) && ArrayInterface.can_setindex(p)
         mapped = similar(p, E_t)
         ok_z, zv = _inactive_zero(E_t)
@@ -2882,12 +2905,8 @@ _convert_u0_eltype(::Type, u0) = u0
 
 function _lift_u0_to_dual(u0, d::Dual, copy_alias::Bool = false)
     E = eltype(u0)
-    D_u0 = if E <: Dual
-        P = _safe_promote_dual(E, typeof(d))
-        P === _UnorderableDual ? E : P
-    else
-        promote_type(E, typeof(d))
-    end
+    P_u0 = _safe_promote_type_or_unord(E, typeof(d))
+    D_u0 = P_u0 === _UnorderableDual ? E : P_u0
     if u0 isa AbstractArray && E === D_u0
         return copy_alias && ArrayInterface.can_setindex(u0) ? copy(u0) : u0
     end

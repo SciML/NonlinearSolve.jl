@@ -320,11 +320,9 @@ function InternalAPI.forwarddiff_solve(
             d_ep = _dual_zero(eval_prob.p)
             E_pr = eltype(proto)
             E_u = eltype(eval_prob.u0)
-            T_fu = (E_pr <: Dual && E_u <: Dual) ? _safe_promote_dual(E_pr, E_u) :
-                promote_type(E_pr, E_u)
+            T_fu = _safe_promote_type_or_unord(E_pr, E_u)
             if d_ep isa Dual && T_fu !== _UnorderableDual
-                T_fu = T_fu <: Dual ? _safe_promote_dual(T_fu, typeof(d_ep)) :
-                    promote_type(T_fu, typeof(d_ep))
+                T_fu = _safe_promote_type_or_unord(T_fu, typeof(d_ep))
             end
             T_fu === _UnorderableDual && (T_fu = Any)
             fu = Utils.safe_similar(proto, T_fu)
@@ -428,8 +426,7 @@ function InternalAPI.forwarddiff_init(
     has_custom_linsolve = supports_native && _has_custom_linsolve(alg_in)
     has_custom_ad_tag = supports_native && _has_custom_ad_tag(alg_in)
     E_u0 = eltype(newprob.u0)
-    target_dual = E_u0 <: Dual ? _safe_promote_dual(E_u0, typeof(d)) :
-        promote_type(E_u0, typeof(d))
+    target_dual = _safe_promote_type_or_unord(E_u0, typeof(d))
     has_incompatible_jac_prototype = hasfield(typeof(ad_prob.f), :jac_prototype) &&
         ad_prob.f.jac_prototype !== nothing &&
         eltype(ad_prob.f.jac_prototype) !== target_dual

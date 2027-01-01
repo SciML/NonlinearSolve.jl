@@ -255,6 +255,21 @@ function _safe_promote_dual(::Type{D1}, ::Type{D2}) where {D1 <: Dual, D2 <: Dua
     end
 end
 
+@inline function _safe_promote_type_or_unord(::Type{A}, ::Type{B}) where {A, B}
+    if A <: Complex || B <: Complex
+        Pr = _safe_promote_type_or_unord(real(A), real(B))
+        return Pr === _UnorderableDual ? _UnorderableDual : Complex{Pr}
+    end
+    if A <: Dual && B <: Dual
+        return _safe_promote_dual(A, B)
+    elseif A <: Dual
+        return _promote_nondual_with_dual(B, A)
+    elseif B <: Dual
+        return _promote_nondual_with_dual(A, B)
+    end
+    return promote_type(A, B)
+end
+
 @inline function _zero_partials_val(x, ::Val{N}) where {N}
     z = zero(x)
     return _make_partials(typeof(x), ntuple(_ -> z, Val(N)))
@@ -1119,6 +1134,27 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
             imm_seen[key] = slot[]
             slot[] = nothing
         end
+    end
+    if x isa Dual
+        v_raw = ForwardDiff.value(x)
+        v_z = _dual_zero_runtime(v_raw, seen, imm_seen, slot, intern)
+        v_z isa _UnorderableDual && return v_z
+        V_pr = typeof(_strip_all_duals(v_raw))
+        for p_i in ForwardDiff.partials(x)
+            p_z = _dual_zero_runtime(p_i, seen, imm_seen, slot, intern)
+            p_z isa _UnorderableDual && return p_z
+            v_z = _combine_dual(v_z, p_z)
+            v_z isa _UnorderableDual && return v_z
+            V_pr = promote_type(V_pr, typeof(_strip_all_duals(p_i)))
+        end
+        V_z = if v_z isa Dual
+            P_vz = _safe_promote_type_or_unord(V_pr, typeof(v_z))
+            P_vz === _UnorderableDual && return _UnorderableDual()
+            P_vz
+        else
+            V_pr
+        end
+        return zero(Dual{_dual_tag(x), V_z, _dual_npartials(x)})
     end
     acc = false
     if x isa SubArray && _is_rect_csc_view(x)

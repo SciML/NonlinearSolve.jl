@@ -2592,3 +2592,213 @@ struct _R57TagL end
     @test FDExt_r57._dual_type(ForwardDiff.Dual{To57, AbstractFloat, 1}) === Any
     @test FDExt_r57._dual_type(ForwardDiff.Dual{To57, Signed, 1}) === Any
 end
+
+struct _R58TagA end
+struct _R58TagB end
+
+mutable struct _R58CyclicSciMLMismatch <: AbstractDict{Symbol, Any}
+    d::Dict{Symbol, Any}
+    extra::Any
+end
+Base.iterate(x::_R58CyclicSciMLMismatch, s...) = iterate(x.d, s...)
+Base.length(x::_R58CyclicSciMLMismatch) = length(x.d)
+Base.getindex(x::_R58CyclicSciMLMismatch, k) = x.d[k]
+Base.get(x::_R58CyclicSciMLMismatch, k, d) = get(x.d, k, d)
+Base.setindex!(x::_R58CyclicSciMLMismatch, v, k) = (x.d[k] = v)
+Base.empty(::_R58CyclicSciMLMismatch, ::Type{K}, ::Type{V}) where {K, V} =
+    _R58CyclicSciMLMismatch(Dict{Symbol, Any}(), 0.0)
+SciMLStructures.isscimlstructure(::_R58CyclicSciMLMismatch) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, x::_R58CyclicSciMLMismatch) =
+    x.d, v -> _R58CyclicSciMLMismatch(v, x.extra), true
+SciMLStructures.replace(::SciMLStructures.Tunable, x::_R58CyclicSciMLMismatch, v) =
+    isempty(v) ? _R58CyclicSciMLMismatch(v, x.extra) : v
+
+mutable struct _R58PartialSciMLDict{K, V} <: AbstractDict{K, V}
+    d::Dict{K, V}
+end
+Base.iterate(x::_R58PartialSciMLDict, s...) = iterate(x.d, s...)
+Base.length(x::_R58PartialSciMLDict) = length(x.d)
+Base.getindex(x::_R58PartialSciMLDict, k) = x.d[k]
+Base.get(x::_R58PartialSciMLDict, k, d) = get(x.d, k, d)
+Base.setindex!(x::_R58PartialSciMLDict, v, k) = (x.d[k] = v)
+Base.empty(::_R58PartialSciMLDict, ::Type{K}, ::Type{V}) where {K, V} =
+    _R58PartialSciMLDict(Dict{K, V}())
+SciMLStructures.isscimlstructure(::_R58PartialSciMLDict) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, x::_R58PartialSciMLDict) =
+    [x.d[:a]], v -> _R58PartialSciMLDict(Dict{keytype(x.d), Any}(:a => v[1], :b => x.d[:b])), false
+SciMLStructures.replace(::SciMLStructures.Tunable, x::_R58PartialSciMLDict, v) =
+    _R58PartialSciMLDict(Dict{keytype(x.d), Any}(:a => v[1], :b => x.d[:b]))
+
+struct _R58DropWrapArr{T} <: AbstractVector{T}
+    v::Vector{T}
+end
+Base.size(a::_R58DropWrapArr) = size(a.v)
+Base.getindex(a::_R58DropWrapArr, i::Int) = a.v[i]
+Base.setindex!(a::_R58DropWrapArr, val, i::Int) = (a.v[i] = val)
+Base.map(f, a::_R58DropWrapArr) = _R58DropWrapArr(map(f, a.v))
+SciMLStructures.isscimlstructure(::_R58DropWrapArr) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, a::_R58DropWrapArr) = a.v, identity, true
+SciMLStructures.replace(::SciMLStructures.Tunable, ::_R58DropWrapArr, vals) = vals
+
+struct _R58IsbitsDropArr{T} <: AbstractVector{T}
+    x::T
+end
+Base.size(::_R58IsbitsDropArr) = (1,)
+Base.getindex(a::_R58IsbitsDropArr, i::Int) = a.x
+Base.map(f, a::_R58IsbitsDropArr) = _R58IsbitsDropArr(f(a.x))
+SciMLStructures.isscimlstructure(::_R58IsbitsDropArr) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, a::_R58IsbitsDropArr) =
+    (a.x,), t -> t[1], true
+SciMLStructures.replace(::SciMLStructures.Tunable, ::_R58IsbitsDropArr, t) = [t[1]]
+
+struct _R58NoSimMat{T} <: AbstractMatrix{T}
+    mat::Matrix{T}
+    meta::Int
+end
+Base.size(a::_R58NoSimMat) = size(a.mat)
+Base.getindex(a::_R58NoSimMat, i::Int, j::Int) = a.mat[i, j]
+Base.setindex!(a::_R58NoSimMat, v, i::Int, j::Int) = (a.mat[i, j] = v)
+Base.map(f, a::_R58NoSimMat) = _R58NoSimMat(map(f, a.mat), a.meta)
+
+@testset "R58 regressions" begin
+    FDExt_r58 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    Ta58 = typeof(ForwardDiff.Tag(_R58TagA(), Float64))
+    Tb58 = typeof(ForwardDiff.Tag(_R58TagB(), Float64))
+    Dp58 = promote_type(ForwardDiff.Dual{Ta58, Float64, 1}, ForwardDiff.Dual{Tb58, Float64, 1})
+    To58 = Dp58.parameters[1]
+    Ti58 = To58 === Tb58 ? Ta58 : Tb58
+    Do1_58 = ForwardDiff.Dual{To58, Float64, 1}
+    d1_58 = Do1_58(4.0, ForwardDiff.Partials((1.0,)))
+
+    # P0-1: _dual_zero_runtime and _collect_dual_types! handle non-concrete Dual value types
+    D_af58 = ForwardDiff.Dual{To58, AbstractFloat, 1}
+    D_sig58 = ForwardDiff.Dual{To58, Signed, 1}
+    d_af58 = D_af58(4.0, ForwardDiff.Partials{1, AbstractFloat}((1.0,)))
+    d_sig58 = D_sig58(4, ForwardDiff.Partials{1, Signed}((1,)))
+    @test FDExt_r58._dual_zero(d_af58) isa ForwardDiff.Dual{To58, Float64, 1}
+    @test FDExt_r58._dual_zero(d_sig58) isa ForwardDiff.Dual{To58, Int, 1}
+    s_af58 = solve(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [2.0], (a = d_af58,)), Broyden())
+    @test SciMLBase.successful_retcode(s_af58)
+    @test ForwardDiff.value(s_af58.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_af58.u[1], 1) ≈ 0.25 atol = 1.0e-10
+    s_sig58 = solve(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [2.0], (a = d_sig58,)), Broyden())
+    @test SciMLBase.successful_retcode(s_sig58)
+    @test ForwardDiff.value(s_sig58.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_sig58.u[1], 1) ≈ 0.25 atol = 1.0e-10
+    d_af_mix58 = D_af58(4.0f0, ForwardDiff.Partials{1, AbstractFloat}((1.0,)))
+    @test FDExt_r58._dual_zero(d_af_mix58) isa ForwardDiff.Dual{To58, Float64, 1}
+    s_af_mix58 = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.a], [2.0], (a = d_af_mix58,)), Broyden()
+    )
+    @test SciMLBase.successful_retcode(s_af_mix58)
+    @test ForwardDiff.value(s_af_mix58.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_af_mix58.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    # P0-2: speculative _map_sciml cyclic shell, top-level partial dict, and wrapper drops
+    cd58 = _R58CyclicSciMLMismatch(Dict{Symbol, Any}(:a => d1_58), 1.0)
+    cd58[:self] = cd58
+    s_cd58_strip = FDExt_r58._strip_duals((c = cd58, x = 1.0))
+    @test s_cd58_strip.c isa _R58CyclicSciMLMismatch
+    @test length(s_cd58_strip.c) == 2
+    @test s_cd58_strip.c[:a] == 4.0
+    @test s_cd58_strip.c[:self] === s_cd58_strip.c
+    @test FDExt_r58._is_stripped((c = cd58, x = 1.0), s_cd58_strip)
+    s_cd58_sib = FDExt_r58._strip_duals((c = cd58, d = cd58.d))
+    @test s_cd58_sib.c isa _R58CyclicSciMLMismatch
+    @test s_cd58_sib.d[:self] === s_cd58_sib.c
+    s_cd58 = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.c[:a]], [2.0], (c = cd58, x = 1.0)),
+        SimpleNewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(s_cd58)
+    @test ForwardDiff.value(s_cd58.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_cd58.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    pd58 = _R58PartialSciMLDict(Dict(:a => d1_58, :b => d1_58))
+    @test FDExt_r58._is_stripped(pd58, FDExt_r58._strip_duals(pd58))
+
+    f_dw58(u, p::_R58DropWrapArr) = [u[1]^2 - p.v[1]]
+    s_dw58 = solve(NonlinearProblem(f_dw58, [2.0], _R58DropWrapArr([d1_58])), Broyden())
+    @test ForwardDiff.value(s_dw58.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_dw58.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    f_idw58(u, p) = [u[1]^2 - (p.a::_R58IsbitsDropArr).x]
+    s_idw58 = solve(
+        NonlinearProblem(f_idw58, [2.0], (a = _R58IsbitsDropArr(d1_58), b = 1.0)), Broyden()
+    )
+    @test ForwardDiff.value(s_idw58.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_idw58.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    # P0-3: _root_partials widens values_p_work before nonlinearsolve_∂f_∂u (IIP)
+    Di2_58 = ForwardDiff.Dual{Ti58, Float64, 2}
+    Di0_58 = ForwardDiff.Dual{Ti58, Float64, 0}
+    Do1_i2_58 = ForwardDiff.Dual{To58, Di2_58, 1}
+    Do1_i0_58 = ForwardDiff.Dual{To58, Di0_58, 1}
+    a2_58 = Do1_i2_58(
+        Di2_58(2.0, ForwardDiff.Partials((1.0, 2.0))),
+        ForwardDiff.Partials((Di2_58(3.0, ForwardDiff.Partials((0.5, 0.25))),)),
+    )
+    b0_58 = Do1_i0_58(
+        Di0_58(5.0, ForwardDiff.Partials{0, Float64}(())),
+        ForwardDiff.Partials((Di0_58(7.0, ForwardDiff.Partials{0, Float64}(())),)),
+    )
+    f_iip58!(du, u, p) = (du[1] = u[1]^2 - p.a; du[2] = p.b; du[2] -= u[2]; nothing)
+    s_iip58 = solve(NonlinearProblem(f_iip58!, [2.0, 5.0], (a = a2_58, b = b0_58)), Broyden())
+    @test SciMLBase.successful_retcode(s_iip58)
+    @test ForwardDiff.value(ForwardDiff.value(s_iip58.u[2])) ≈ 5.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s_iip58.u[2], 1)) ≈ 7.0 atol = 1.0e-10
+
+    # Symbol-tag variant
+    Ds_i2_58 = ForwardDiff.Dual{:so58, ForwardDiff.Dual{:si58, Float64, 2}, 1}
+    Ds_i0_58 = ForwardDiff.Dual{:so58, ForwardDiff.Dual{:si58, Float64, 0}, 1}
+    as58 = Ds_i2_58(
+        ForwardDiff.Dual{:si58}(2.0, ForwardDiff.Partials((1.0, 2.0))),
+        ForwardDiff.Partials((ForwardDiff.Dual{:si58}(3.0, ForwardDiff.Partials((0.5, 0.25))),)),
+    )
+    bs58 = Ds_i0_58(
+        ForwardDiff.Dual{:si58}(5.0, ForwardDiff.Partials{0, Float64}(())),
+        ForwardDiff.Partials((ForwardDiff.Dual{:si58}(7.0, ForwardDiff.Partials{0, Float64}(())),)),
+    )
+    s_siip58 = solve(NonlinearProblem(f_iip58!, [2.0, 5.0], (a = as58, b = bs58)), Broyden())
+    @test SciMLBase.successful_retcode(s_siip58)
+    @test ForwardDiff.value(ForwardDiff.value(s_siip58.u[2])) ≈ 5.0 atol = 1.0e-10
+
+    # P0-4: _lift_u0_to_dual & OverrideInitData InitialFailure with Complex{Di0}
+    di0_58 = Di0_58(2.0, ForwardDiff.Partials{0, Float64}(()))
+    lu_58 = FDExt_r58._lift_u0_to_dual([Complex(di0_58, zero(di0_58))], a2_58)
+    @test eltype(lu_58) === Complex{Do1_i2_58}
+    initprob58 = NonlinearProblem((v, p) -> [v[1]^2 + 1.0], [2.0])
+    ov58 = SciMLBase.OverrideInitData(
+        initprob58, nothing, _ -> [Complex(di0_58, zero(di0_58))], nothing
+    )
+    fn58 = NonlinearFunction((u, p) -> [u[1]^2 - p.a]; initialization_data = ov58)
+    s_ov58 = solve(NonlinearProblem(fn58, [2.0], (a = a2_58,)), NewtonRaphson())
+    @test s_ov58.retcode == SciMLBase.ReturnCode.InitialFailure
+
+    # P1-1: _safe_map_convert on SparseVector{Any} / SparseMatrixCSC{Any} with #undef
+    nz58 = Vector{Any}(undef, 2)
+    nz58[1] = 2.0
+    sv_any58 = SparseVector(4, [1, 3], nz58)
+    sm_any58 = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], nz58)
+    @test FDExt_r58._convert_u0_eltype(Do1_58, sv_any58) isa SparseVector{Do1_58}
+    @test FDExt_r58._convert_u0_eltype(Do1_58, sm_any58) isa SparseMatrixCSC{Do1_58}
+    cu_sv58 = FDExt_r58._coerce_prob_u0(SparseVector(4, [1, 3], [d1_58, d1_58]), sv_any58)
+    @test cu_sv58 isa SparseVector{Do1_58} && ForwardDiff.value(cu_sv58[1]) == 2.0
+
+    # Bounded NLLS with mismatched inner Dual widths in lb/ub and p
+    nlls_b58 = NonlinearLeastSquaresProblem(
+        (u, p) -> [u[1] - p.b, u[2]^2 - p.a], [5.0, 2.0], (a = a2_58, b = b0_58);
+        lb = [Di2_58(0.0, ForwardDiff.Partials((0.0, 0.0))), Di2_58(0.0, ForwardDiff.Partials((0.0, 0.0)))],
+        ub = [Di2_58(10.0, ForwardDiff.Partials((0.0, 0.0))), Di2_58(10.0, ForwardDiff.Partials((0.0, 0.0)))],
+    )
+    s_b58 = solve(nlls_b58, TrustRegion())
+    @test SciMLBase.successful_retcode(s_b58)
+    @test ForwardDiff.value(ForwardDiff.value(s_b58.u[1])) ≈ 5.0 atol = 1.0e-8
+    @test ForwardDiff.value(ForwardDiff.partials(s_b58.u[1], 1)) ≈ 7.0 atol = 1.0e-8
+
+    # P1-2: NoSimMat{Union{Do1, Float64}} _strip_duals
+    m_u58 = _R58NoSimMat(Matrix{Union{Do1_58, Float64}}([d1_58 2.0]), 7)
+    sm_u58 = FDExt_r58._strip_duals((a = m_u58, b = 1.0))
+    @test FDExt_r58._is_stripped((a = m_u58, b = 1.0), sm_u58)
+    @test sm_u58.a isa _R58NoSimMat && sm_u58.a.meta === 7
+end

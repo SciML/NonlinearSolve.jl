@@ -153,19 +153,24 @@ _dual_npartials(::Dual{T, V, N}) where {T, V, N} = N
 _dual_npartials_val(::Dual{T, V, N}) where {T, V, N} = Val(N)
 
 @inline function _safe_promote_val_type(::Type{A}, ::Type{B}) where {A, B}
-    if A <: Complex || B <: Complex
-        return Complex{_safe_promote_val_type(real(A), real(B))}
-    end
-    if A <: Dual && B <: Dual
-        P = _safe_promote_dual(A, B)
-        return P === _UnorderableDual ? promote_type(A, B) : P
-    elseif A <: Dual
-        return _promote_nondual_with_dual(B, A)
-    elseif B <: Dual
-        return _promote_nondual_with_dual(A, B)
-    end
-    return promote_type(A, B)
+    P = _safe_promote_type_or_unord(A, B)
+    return P === _UnorderableDual ? promote_type(A, B) : P
 end
+
+struct _WidenInnerDual{V} end
+@inline function (::_WidenInnerDual{V})(x::Dual) where {V <: Dual}
+    _same_tag(zero(V), x) && return (typeof(x) === V ? x : _convert_dual_leaf(V, x))
+    if V.parameters[2] <: Dual && _has_dual_tag(typeof(x).parameters[1], V.parameters[2])
+        return _WidenInnerDual{V.parameters[2]}()(x)
+    end
+    return x
+end
+@inline function (w::_WidenInnerDual{V})(x::Complex{<:Dual}) where {V <: Dual}
+    r = w(real(x))
+    im = w(imag(x))
+    return (r === real(x) && im === imag(x)) ? x : Complex(r, im)
+end
+(::_WidenInnerDual)(x) = x
 
 @inline function _retag_value_type(::Type{V_work}, ::Type{U_el}, d_vp, san) where {V_work, U_el}
     V0 = U_el <: Dual ? (V_work <: Dual ? _safe_promote_val_type(V_work, U_el) : U_el) : V_work
@@ -236,6 +241,23 @@ function _root_partials(
     if use_projected_vjp
         lb_u = _strip_bound_for_tag(ad_prob.lb, d, san)
         ub_u = _strip_bound_for_tag(ad_prob.ub, d, san)
+        d_lb_u = lb_u === nothing ? false : _dual_zero(lb_u)
+        d_ub_u = ub_u === nothing ? false : _dual_zero(ub_u)
+        if d_lb_u isa Dual
+            V_tag = V_tag <: Dual ? _safe_promote_val_type(V_tag, typeof(d_lb_u)) : typeof(d_lb_u)
+        end
+        if d_ub_u isa Dual
+            V_tag = V_tag <: Dual ? _safe_promote_val_type(V_tag, typeof(d_ub_u)) : typeof(d_ub_u)
+        end
+        if V_tag <: Dual
+            w_b = _WidenInnerDual{V_tag}()
+            if d_lb_u isa Dual
+                lb_u = GC.@preserve lb_u _map_duals(w_b, lb_u)
+            end
+            if d_ub_u isa Dual
+                ub_u = GC.@preserve ub_u _map_duals(w_b, ub_u)
+            end
+        end
         vjp_prob_u = ad_prob isa NonlinearLeastSquaresProblem ?
             _with_bounds(ad_prob, lb_u, ub_u) :
             NonlinearLeastSquaresProblem(ad_prob.f, ad_prob.u0, ad_prob.p; lb = lb_u, ub = ub_u)
@@ -276,7 +298,10 @@ function _root_partials(
     else
         fn_p(u_work, dual_p)
     end
-    Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn_u, u_work, values_p_work)
+    values_p_jac = (V_tag <: Dual && _dual_zero(values_p_work) isa Dual) ?
+        (GC.@preserve values_p_work _map_duals(_WidenInnerDual{V_tag}(), values_p_work)) :
+        values_p_work
+    Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn_u, u_work, values_p_jac)
     if need_san
         rest = _RestoreSymbolTags()
         u0_work = u0 === nothing ? nothing : (GC.@preserve u0 _map_duals(san, u0))
@@ -466,24 +491,44 @@ function _u0_only_partials(
         ) : nothing
     u_work = need_san ? (GC.@preserve u _map_duals(san, u)) : u
     values_p_work = need_san ? (GC.@preserve values_p _map_duals(san, values_p)) : values_p
+    lb_u = has_bounds ? _strip_bound_for_tag(ad_prob.lb, d, san) : nothing
+    ub_u = has_bounds ? _strip_bound_for_tag(ad_prob.ub, d, san) : nothing
+    d_vp_u0 = _dual_zero(values_p_work)
+    d_lb_u0 = lb_u === nothing ? false : _dual_zero(lb_u)
+    d_ub_u0 = ub_u === nothing ? false : _dual_zero(ub_u)
+    V_u0_tag = eltype(u_work)
+    if d_vp_u0 isa Dual
+        V_u0_tag = V_u0_tag <: Dual ? _safe_promote_val_type(V_u0_tag, typeof(d_vp_u0)) : typeof(d_vp_u0)
+    end
+    if d_lb_u0 isa Dual
+        V_u0_tag = V_u0_tag <: Dual ? _safe_promote_val_type(V_u0_tag, typeof(d_lb_u0)) : typeof(d_lb_u0)
+    end
+    if d_ub_u0 isa Dual
+        V_u0_tag = V_u0_tag <: Dual ? _safe_promote_val_type(V_u0_tag, typeof(d_ub_u0)) : typeof(d_ub_u0)
+    end
+    values_p_jac = values_p_work
+    if V_u0_tag <: Dual
+        w_u0 = _WidenInnerDual{V_u0_tag}()
+        if d_vp_u0 isa Dual
+            values_p_jac = GC.@preserve values_p_work _map_duals(w_u0, values_p_work)
+        end
+        if d_lb_u0 isa Dual
+            lb_u = GC.@preserve lb_u _map_duals(w_u0, lb_u)
+        end
+        if d_ub_u0 isa Dual
+            ub_u = GC.@preserve ub_u _map_duals(w_u0, ub_u)
+        end
+    end
     prob_u = if ad_prob isa NonlinearLeastSquaresProblem
-        _with_bounds(
-            ad_prob,
-            _strip_bound_for_tag(ad_prob.lb, d, san),
-            _strip_bound_for_tag(ad_prob.ub, d, san),
-        )
+        _with_bounds(ad_prob, lb_u, ub_u)
     elseif has_bounds
-        NonlinearLeastSquaresProblem(
-            ad_prob.f, ad_prob.u0, ad_prob.p;
-            lb = _strip_bound_for_tag(ad_prob.lb, d, san),
-            ub = _strip_bound_for_tag(ad_prob.ub, d, san),
-        )
+        NonlinearLeastSquaresProblem(ad_prob.f, ad_prob.u0, ad_prob.p; lb = lb_u, ub = ub_u)
     else
         ad_prob
     end
     fn = prob_u isa NonlinearLeastSquaresProblem ?
         NonlinearSolveBase.nlls_generate_vjp_function(prob_u, sol, u_work) : prob_u.f
-    Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn, u_work, values_p_work)
+    Jᵤ = NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob_u, fn, u_work, values_p_jac)
     d_work = need_san ? san(d) : d
     u0_work = need_san ? (GC.@preserve u0_val _map_duals(san, u0_val)) : u0_val
     post_cache_work = (need_san && postcondition !== nothing) ?
