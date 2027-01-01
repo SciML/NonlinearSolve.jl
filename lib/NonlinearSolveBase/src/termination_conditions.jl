@@ -149,7 +149,7 @@ function CommonSolve.init(
             u0_norm = nothing
         else
             initial_objective = Utils.apply_norm(mode.internalnorm, du) /
-                (Utils.apply_norm(mode.internalnorm, du, u) + eps(TT))
+                (Utils.apply_norm(mode.internalnorm, du, u) + eps(reltol))
             u0_norm = mode.max_stalled_steps === nothing ? nothing : L2_NORM(u)
         end
         objectives_trace = Vector{TT}(undef, mode.patience_steps)
@@ -198,14 +198,13 @@ function SciMLBase.reinit!(
     cache.abstol = get_tolerance(u, abstol, T)
     cache.reltol = get_tolerance(u, reltol, T)
     cache.nsteps = 0
-    TT = typeof(cache.abstol)
 
     return if mode isa AbstractSafeNonlinearTerminationMode
         if mode isa AbsNormSafeTerminationMode || mode isa AbsNormSafeBestTerminationMode
             cache.initial_objective = Utils.apply_norm(mode.internalnorm, du)
         else
             cache.initial_objective = Utils.apply_norm(mode.internalnorm, du) /
-                (Utils.apply_norm(mode.internalnorm, du, u) + eps(TT))
+                (Utils.apply_norm(mode.internalnorm, du, u) + eps(cache.reltol))
             cache.max_stalled_steps !== nothing && (cache.u0_norm = L2_NORM(u))
         end
         cache.best_objective_value = cache.initial_objective
