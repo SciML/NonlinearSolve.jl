@@ -1,5 +1,5 @@
 """
-    ITP(; k1::Real = 0.007, k2::Real = 1.5, n0::Int = 10)
+    ITP(; scaled_k1::Union{Real, Nothing} = nothing, k2::Real = 2, n0::Int = 10)
 
 ITP (Interpolate Truncate & Project)
 
@@ -17,7 +17,8 @@ The following keyword parameters are accepted.
   - `n₀::Int = 10`, the 'slack'. Must not be negative. When n₀ = 0 the worst-case is
     identical to that of bisection, but increasing n₀ provides greater opportunity for
     superlinearity.
-  - `scaled_κ₁::Float64 = 0.2`. Must not be negative. The recommended value is `0.2`.
+  - `scaled_k1 = nothing`. The default uses `0.2f0` for Float32 brackets and `0.2` otherwise.
+    An explicitly supplied value must not be negative.
     Lower values produce tighter asymptotic behaviour, while higher values improve the
     steady-state behaviour when truncation is not helpful.
   - `κ₂::Real = 2`. Must lie in [1, 1+ϕ ≈ 2.62). Higher values allow for a greater
@@ -46,8 +47,8 @@ rate is √`κ₂`.
     n0::Int
 end
 
-function ITP(; scaled_k1::Real = 0.2, k2::Real = 2, n0::Int = 10)
-    scaled_k1 < 0 && error("Hyper-parameter κ₁ should not be negative")
+function ITP(; scaled_k1::Union{Real, Nothing} = nothing, k2::Real = 2, n0::Int = 10)
+    scaled_k1 !== nothing && scaled_k1 < 0 && error("Hyper-parameter κ₁ should not be negative")
     n0 < 0 && error("Hyper-parameter n₀ should not be negative")
     if !(1 <= k2 <= 1.5 + sqrt(5) / 2)
         throw(ArgumentError("Hyper-parameter κ₂ should be between 1 and 1 + ϕ where \
@@ -59,7 +60,8 @@ end
 @inline function init_bracketing_state(alg::ITP, left, right, fl, fr, abstol)
     span = right - left
     k2 = alg.k2
-    k1 = alg.scaled_k1 * span^(1 - k2) # k1 > 0
+    scaled_k1 = something(alg.scaled_k1, span isa Float32 ? 0.2f0 : 0.2)
+    k1 = scaled_k1 * span^(1 - k2) # k1 > 0
     n0 = alg.n0
     if iszero(abstol) || span / 2 > abstol * floatmax(typeof(span))
         # Workaround for when span / (2 * abstol) == Inf
@@ -81,7 +83,7 @@ end
     diff = mid - x_f
     xt = ifelse(δ ≤ abs(diff), x_f + copysign(δ, diff), mid) # Truncation Step
     xp = ifelse(abs(xt - mid) ≤ r, xt, mid - copysign(r, diff)) # Projection Step
-    return xp, xt
+    return (xt isa Float32 ? Float32(xp) : xp), xt
 end
 
 @inline function accept_step(::ITP, left, right, fl, fr, t, ft, state, _)
