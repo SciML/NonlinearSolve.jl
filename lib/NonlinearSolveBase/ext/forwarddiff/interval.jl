@@ -193,6 +193,15 @@ end
     )
 end
 
+@inline function _interval_div_partials(u, f_at_root::Dual{T, V, N}, dfdt) where {T, V, N}
+    if isconcretetype(V) && isconcretetype(typeof(dfdt))
+        return -ForwardDiff.partials(f_at_root) / dfdt
+    end
+    return _make_partials(
+        typeof(u), map(p -> -p / dfdt, Tuple(ForwardDiff.partials(f_at_root)))
+    )
+end
+
 function _interval_secant_solve(
         primal::F, prob::IntervalNonlinearProblem, d::Dual{T, V, N}, t1, t2, input_d, args...;
         kwargs...
@@ -255,14 +264,14 @@ function _interval_secant_solve(
     if _same_tag(d, f_at_root)
         partials = if sol.retcode == SciMLBase.ReturnCode.InitialFailure ||
                 _dual_npartials(f_at_root) == 0
-            zero(ForwardDiff.partials(f_at_root))
+            _zero_partials(u, f_at_root)
         else
             # Non-NewtonBracket bracketing methods ignore `jac` by contract.
             dfdt = (is_newton_bracket && jac_stripped !== nothing) ?
                 _strip_tag(f_at_root, f_orig.jac(u_eval, prob.p)) :
                 _interval_time_derivative(f_orig, prob.p, u_stripped, f_at_root, t_lo, t_hi)
             (!iszero(_strip_all_duals(dfdt)) && _all_finite_number(dfdt)) ?
-                -ForwardDiff.partials(f_at_root) / dfdt : zero(ForwardDiff.partials(f_at_root))
+                _interval_div_partials(u, f_at_root, dfdt) : _zero_partials(u, f_at_root)
         end
         return SciMLBase.build_solution(
             prob, alg, _dual_or_nothing(u, partials, f_at_root), sol.resid;
@@ -271,7 +280,7 @@ function _interval_secant_solve(
             right = _dual_or_nothing(sol.right, partials, f_at_root)
         )
     elseif input_d isa Dual && _same_tag(d, input_d)
-        partials = zero(ForwardDiff.partials(d))
+        partials = _zero_partials(u, d)
         return SciMLBase.build_solution(
             prob, alg, _dual_or_nothing(u, partials, d), sol.resid;
             sol.retcode, sol.stats, sol.original, sol.trace,
@@ -338,7 +347,7 @@ function InternalAPI.forwarddiff_solve(
             )
             sol_pf === nothing && return nothing
             if d_t isa Dual && !(sol_pf.u isa Dual)
-                partials = zero(ForwardDiff.partials(d_t))
+                partials = _zero_partials(sol_pf.u, d_t)
                 return SciMLBase.build_solution(
                     prob, sol_pf.alg, _dual_or_nothing(sol_pf.u, partials, d_t), sol_pf.resid;
                     sol_pf.retcode, sol_pf.stats, sol_pf.original, sol_pf.trace,

@@ -1653,12 +1653,33 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
         if x isa Dual && _dual_tag(x) === Td_e
             np = _dual_npartials(x)
             if np == 0 && nt_e > 0
-                v_conv = _convert_dual_leaf(Vt_e, ForwardDiff.value(x))
                 if _is_concrete_num_type(Vt_e)
+                    if !(Vt_e <: Dual) && ForwardDiff.value(x) isa Dual
+                        throw(
+                            ArgumentError(
+                                lazy"cannot lift nested Dual of type $(typeof(x)) into type $(E)"
+                            )
+                        )
+                    end
+                    v_conv = _convert_dual_leaf(Vt_e, ForwardDiff.value(x))
                     return Dual{Td_e}(v_conv, _zero_partials_val(zero(Vt_e), Val(nt_e)))
+                elseif Vt_e <: Dual
+                    v_conv = _convert_dual_leaf(Vt_e, ForwardDiff.value(x))
+                    return Dual{Td_e, Vt_e, nt_e}(
+                        v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_conv))
+                    )
+                end
+                v_try = _try_convert_nonconcrete_val(Vt_e, ForwardDiff.value(x))
+                if v_try === nothing
+                    ForwardDiff.value(x) isa Dual && throw(
+                        ArgumentError(
+                            lazy"cannot lift nested Dual of type $(typeof(x)) into type $(E)"
+                        )
+                    )
+                    v_try = _convert_dual_leaf(Vt_e, ForwardDiff.value(x))
                 end
                 return Dual{Td_e, Vt_e, nt_e}(
-                    v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_conv))
+                    v_try, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_try))
                 )
             elseif np != nt_e
                 throw(
@@ -1707,11 +1728,14 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
             P_ord = _safe_promote_dual(Dual{Td_e, Float64, 1}, Dual{Tx, Float64, 1})
             if P_ord !== _UnorderableDual && P_ord.parameters[1] === Td_e
                 v_sub = _try_convert_nonconcrete_val(Vt_e, x)
-                if v_sub !== nothing
-                    return Dual{Td_e, Vt_e, nt_e}(
-                        v_sub, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_sub))
+                v_sub === nothing && throw(
+                    ArgumentError(
+                        lazy"cannot lift nested Dual of type $(typeof(x)) into type $(E)"
                     )
-                end
+                )
+                return Dual{Td_e, Vt_e, nt_e}(
+                    v_sub, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_sub))
+                )
             end
         elseif !_is_concrete_dual_type(E) && !(x isa Dual)
             v_conv = Vt_e <: Dual ? _convert_dual_leaf(Vt_e, x) : convert(Vt_e, x)
@@ -1774,7 +1798,7 @@ function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
         tv = template[k]
         (v isa typeof(tv) || _lift_compatible(tv, v)) && return _lift_to_dual_p(tv, v, st)
     end
-    if v isa V && (v isa Integer || _dual_type(V) === Nothing || (isconcretetype(V) && !(v isa Number)))
+    if v isa V && (v isa Integer || _dual_type(V) === Nothing || (_is_fixed_lift_type(V) && !(v isa Number)))
         return v
     end
     for tv in values(template)
@@ -1802,7 +1826,7 @@ function _lift_array_elem(
             (v isa typeof(tv) || _lift_compatible(tv, v)) && return _lift_to_dual_p(tv, v, st)
         end
     end
-    if v isa V && (v isa Integer || _dual_type(V) === Nothing || (isconcretetype(V) && !(v isa Number)))
+    if v isa V && (v isa Integer || _dual_type(V) === Nothing || (_is_fixed_lift_type(V) && !(v isa Number)))
         return v
     end
     if unsafe_t
@@ -2320,6 +2344,13 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 Td = T.parameters[1]
                 Vt = T.parameters[2]
                 if _is_concrete_num_type(Vt)
+                    if !(Vt <: Dual) && ForwardDiff.value(p) isa Dual
+                        throw(
+                            ArgumentError(
+                                lazy"cannot lift nested Dual parameter of type $(typeof(p)) into template type $(T)"
+                            )
+                        )
+                    end
                     v_lifted = _lift_to_dual_p(
                         ForwardDiff.value(template), ForwardDiff.value(p), st
                     )

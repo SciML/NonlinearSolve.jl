@@ -197,7 +197,7 @@ function _make_partials(::Type{V}, t::Tuple) where {V}
     if _is_concrete_num_type(P) || (P <: Dual && isconcretetype(P))
         return ForwardDiff.Partials{length(t), P}(_convert_partial_tuple(P, t))
     end
-    E = P <: Number ? P : Real
+    E = (P <: Dual && !(P isa DataType)) ? Real : (P <: Number ? P : Real)
     if all(x -> x isa E, t)
         return ForwardDiff.Partials{length(t), E}(t)
     end
@@ -211,7 +211,8 @@ end
 
 struct _WidenInnerDual{V} end
 @inline function (::_WidenInnerDual{V})(x::Dual) where {V <: Dual}
-    if V isa DataType && typeof(x).parameters[1] === V.parameters[1]
+    V isa DataType || return x
+    if typeof(x).parameters[1] === V.parameters[1]
         return typeof(x) === V ? x : _convert_dual_leaf(V, x)
     end
     if V.parameters[2] <: Dual && _has_dual_tag(typeof(x).parameters[1], V.parameters[2])
@@ -227,14 +228,14 @@ end
 (::_WidenInnerDual)(x) = x
 
 @inline function _widen_for_dual_wrap(u::Dual, ::ForwardDiff.Partials{N, Vp}) where {N, Vp}
-    if Vp <: Dual && typeof(u) !== Vp
+    if Vp isa DataType && Vp <: Dual && typeof(u) !== Vp
         P = _safe_promote_type_or_unord(typeof(u), Vp)
-        P !== _UnorderableDual && P <: Dual && return _WidenInnerDual{P}()(u)
+        P !== _UnorderableDual && P isa DataType && P <: Dual && return _WidenInnerDual{P}()(u)
     end
     return u
 end
 @inline function _widen_for_dual_wrap(u::Real, ::ForwardDiff.Partials{N, Vp}) where {N, Vp}
-    if Vp <: Dual && !_is_concrete_dual_type(Vp)
+    if Vp isa DataType && Vp <: Dual && !_is_concrete_dual_type(Vp)
         return _convert_dual_leaf(Vp, u)
     end
     return u
@@ -244,13 +245,23 @@ end
 @inline function _widen_partials_for_dual_wrap(
         u::Dual, p::ForwardDiff.Partials{N, Vp}
     ) where {N, Vp}
-    if Vp <: Dual && typeof(u) !== Vp
+    if Vp <: Dual && !(Vp isa DataType)
+        return ForwardDiff.Partials{N, Real}(Tuple(p))
+    elseif Vp isa DataType && Vp <: Dual && typeof(u) !== Vp
         P = _safe_promote_type_or_unord(typeof(u), Vp)
-        if P !== _UnorderableDual && P <: Dual && P !== Vp
+        if P !== _UnorderableDual && P isa DataType && P <: Dual && P !== Vp
             return _make_partials(P, _convert_partial_tuple(P, Tuple(p)))
         end
     elseif isconcretetype(Vp) && Vp <: Real && !_is_concrete_num_type(typeof(u))
         return _make_partials(typeof(u), _convert_partial_tuple(typeof(u), Tuple(p)))
+    end
+    return p
+end
+@inline function _widen_partials_for_dual_wrap(
+        _, p::ForwardDiff.Partials{N, Vp}
+    ) where {N, Vp}
+    if Vp <: Dual && !(Vp isa DataType)
+        return ForwardDiff.Partials{N, Real}(Tuple(p))
     end
     return p
 end

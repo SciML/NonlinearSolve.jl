@@ -371,7 +371,7 @@ end
 _partials_from_matrix(z, ::Val{0}) = fill(ForwardDiff.Partials{0, eltype(z)}(()), size(z, 1))
 function _partials_from_matrix(z, ::Val{N}) where {N}
     col(j) = ArrayInterface.can_setindex(z) ? view(z, :, j) : z[:, j]
-    return map((zs...) -> -_make_partials(eltype(z), zs), ntuple(col, Val(N))...)
+    return map((zs...) -> _make_partials(eltype(z), map(-, zs)), ntuple(col, Val(N))...)
 end
 
 function _implicit_partials(

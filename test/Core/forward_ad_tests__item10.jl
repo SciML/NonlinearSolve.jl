@@ -3626,3 +3626,161 @@ Base.map(f, v::_R62ROVec) = _R62ROVec(map(f, v.data))
     @test eltype(l6_d[:b]) === Df6_62
     @test ForwardDiff.value(l6_d[:b][1]) == 9.0
 end
+
+
+struct _R63TagA end
+struct _R63TagB end
+struct _R63TagC end
+
+@testset "R63 regressions" begin
+    FDExt_r63 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    R63Ta = typeof(ForwardDiff.Tag(_R63TagA(), Float64))
+    R63Tb = typeof(ForwardDiff.Tag(_R63TagB(), Float64))
+    R63Tc = typeof(ForwardDiff.Tag(_R63TagC(), Float64))
+    R63T1, R63T2, R63T3 = sort(
+        [R63Ta, R63Tb, R63Tc];
+        lt = (a, b) -> promote_type(
+            ForwardDiff.Dual{a, Float64, 1}, ForwardDiff.Dual{b, Float64, 1}
+        ) <: ForwardDiff.Dual{b},
+    )
+
+    # P0-1: _make_partials / _WidenInnerDual / _SafeDualPair on UnionAll <: Dual
+    Do63 = ForwardDiff.Dual{:r63_o, Float64, 2}
+    Da63 = ForwardDiff.Dual{:r63_a, Float64, 1}
+    Db63 = ForwardDiff.Dual{:r63_b, Float64, 1}
+    p63 = Do63(4.0, ForwardDiff.Partials((1.0, 2.0)))
+    f63(u, p) = p isa ForwardDiff.Dual ?
+        ForwardDiff.Dual{typeof(p).parameters[1], Real, 2}(
+            u^2 - ForwardDiff.value(p),
+            ForwardDiff.Partials{2, Real}(
+                (
+                    Da63(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),
+                    Db63(-ForwardDiff.partials(p, 2), ForwardDiff.Partials((0.25,))),
+                )
+            ),
+        ) : u^2 - p
+    s63_1a = solve(NonlinearProblem{false}(f63, 1.5, p63), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s63_1a)
+    @test ForwardDiff.value(s63_1a.u) ≈ 2.0 atol = 1.0e-10
+    p63_1 = ForwardDiff.partials(s63_1a.u, 1)
+    p63_2 = ForwardDiff.partials(s63_1a.u, 2)
+    @test p63_1 isa Da63
+    @test ForwardDiff.value(p63_1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(p63_1, 1) ≈ -0.125 atol = 1.0e-10
+    @test p63_2 isa Db63
+    @test ForwardDiff.value(p63_2) ≈ 0.5 atol = 1.0e-10
+    @test ForwardDiff.partials(p63_2, 1) ≈ -0.0625 atol = 1.0e-10
+
+    x63_b = ForwardDiff.Dual{R63T3, Real, 2}(
+        4.0,
+        ForwardDiff.Partials{2, Real}(
+            (
+                ForwardDiff.Dual{R63T2, Float64, 1}(1.0, ForwardDiff.Partials((0.5,))),
+                ForwardDiff.Dual{R63T2, Float64, 2}(2.0, ForwardDiff.Partials((0.25, 0.75))),
+            )
+        ),
+    )
+    xs63_b = FDExt_r63._strip_tag_type(Val(R63T1), x63_b)
+    @test ForwardDiff.value(xs63_b) == 4.0
+    @test ForwardDiff.partials(ForwardDiff.partials(xs63_b, 1), 1) == 0.5
+    @test ForwardDiff.partials(ForwardDiff.partials(xs63_b, 2), 2) == 0.75
+
+    d63_c = ForwardDiff.Dual{:r63_out, Real, 2}(
+        4.0,
+        ForwardDiff.Partials{2, Real}(
+            (
+                ForwardDiff.Dual{:r63_in, Float64, 1}(1.0, ForwardDiff.Partials((0.5,))),
+                ForwardDiff.Dual{:r63_in, Float64, 2}(2.0, ForwardDiff.Partials((0.25, 0.75))),
+            )
+        ),
+    )
+    ds63_c = FDExt_r63._build_sanitizer(d63_c)(d63_c)
+    @test ForwardDiff.value(ds63_c) == 4.0
+    @test ForwardDiff.partials(ForwardDiff.partials(ds63_c, 2), 1) == 0.25
+
+    ps_ua63 = ForwardDiff.Partials{2, ForwardDiff.Dual{R63T2, Float64}}(
+        (
+            ForwardDiff.Dual{R63T2, Float64, 1}(1.0, ForwardDiff.Partials((0.5,))),
+            ForwardDiff.Dual{R63T2, Float64, 2}(2.0, ForwardDiff.Partials((0.25, 0.75))),
+        )
+    )
+    sd63 = FDExt_r63._SafeDualPair{R63T3}()(2.0, ps_ua63)
+    @test ForwardDiff.value(sd63) == 2.0
+    @test ForwardDiff.partials(ForwardDiff.partials(sd63, 1), 1) == 0.5
+
+    # P0-2: interval.jl non-concrete Dual heterogeneous N>=2 and Union N=1 InitialFailure
+    U63 = Union{Float32, Float64}
+    DU2_63 = ForwardDiff.Dual{R63T1, U63, 2}
+    s63_2a = let c = DU2_63(4.0, ForwardDiff.Partials{2, U63}((1.0f0, 2.0)))
+        solve(
+            IntervalNonlinearProblem{false}(
+                (u, _) -> DU2_63(u^2 - ForwardDiff.value(c), ForwardDiff.Partials{2, U63}((-1.0f0, -2.0))),
+                (0.0, 5.0),
+            ),
+            ITP(),
+        )
+    end
+    @test SciMLBase.successful_retcode(s63_2a)
+    @test ForwardDiff.value(s63_2a.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s63_2a.u, 1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(s63_2a.u, 2) ≈ 0.5 atol = 1.0e-10
+
+    DU1_63 = ForwardDiff.Dual{R63T1, U63, 1}
+    s63_2b = let c = DU1_63(4.0, ForwardDiff.Partials{1, U63}((1.0f0,)))
+        solve(
+            IntervalNonlinearProblem{false}(
+                (u, _) -> DU1_63(u^2 + ForwardDiff.value(c), ForwardDiff.Partials{1, U63}((1.0f0,))),
+                (0.0, 5.0),
+            ),
+            ITP(),
+        )
+    end
+    @test s63_2b.retcode == SciMLBase.ReturnCode.InitialFailure
+    @test iszero(ForwardDiff.partials(s63_2b.u, 1))
+
+    # P1-1: _partials_from_matrix on heterogeneous distinct Symbol-tag Duals
+    da63_m = Da63(1.0, ForwardDiff.Partials((0.5,)))
+    db63_m = Db63(2.0, ForwardDiff.Partials((0.25,)))
+    pm63 = FDExt_r63._partials_from_matrix(Any[da63_m db63_m], Val(2))
+    @test length(pm63) == 1
+    @test pm63[1] isa ForwardDiff.Partials{2, Real}
+    @test pm63[1][1] == -da63_m
+    @test pm63[1][2] == -db63_m
+
+    # P1-2: _lift_dict_val / _lift_array_elem with concrete containers of Any
+    Df63_4 = ForwardDiff.Dual{R63T1, Float64, 1}
+    t63_d = Dict{Symbol, Vector{Any}}(:a => Any[Df63_4(4.0, ForwardDiff.Partials((1.0,)))])
+    c63_d = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - first(values(p))[1]], [1.5], t63_d),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(solve!(c63_d))
+    reinit!(c63_d, [2.5]; p = Dict{Symbol, Vector{Any}}(:b => Any[9.0]))
+    @test c63_d.p[:b][1] isa Df63_4
+    @test ForwardDiff.value(solve!(c63_d).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    tv63 = Vector{Any}[Any[Df63_4(4.0, ForwardDiff.Partials((1.0,)))]]
+    pv63 = Vector{Any}[Any[9.0], Any[16.0]]
+    lv63 = FDExt_r63._lift_to_dual_p(tv63, pv63)
+    @test lv63[1][1] isa Df63_4
+    @test lv63[2][1] isa Df63_4
+
+    # P1-3: _convert_dual_leaf throws ArgumentError (not MethodError) on incompatible nested Dual
+    EU63 = ForwardDiff.Dual{R63T2, U63, 1}
+    Di63 = ForwardDiff.Dual{R63T1, Float64, 1}
+    p0_63 = (
+        a = EU63[],
+        b = ForwardDiff.Dual{R63T2, Di63, 1}(
+            Di63(4.0, ForwardDiff.Partials((1.0,))),
+            ForwardDiff.Partials((Di63(1.0, ForwardDiff.Partials((0.0,))),)),
+        ),
+    )
+    c63_5 = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - p.b], [1.5], p0_63), NewtonRaphson())
+    @test SciMLBase.successful_retcode(solve!(c63_5))
+    bad0_63 = ForwardDiff.Dual{R63T2, Di63, 0}(
+        Di63(9.0, ForwardDiff.Partials((1.0,))), ForwardDiff.Partials{0, Di63}(())
+    )
+    @test_throws ArgumentError reinit!(c63_5, [2.5]; p = (a = Any[bad0_63], b = p0_63.b))
+    @test_throws ArgumentError FDExt_r63._convert_dual_leaf(EU63, bad0_63)
+    @test_throws ArgumentError FDExt_r63._convert_dual_leaf(EU63, Di63(1.0, ForwardDiff.Partials((0.0,))))
+end
