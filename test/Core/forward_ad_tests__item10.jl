@@ -3784,3 +3784,236 @@ struct _R63TagC end
     @test_throws ArgumentError FDExt_r63._convert_dual_leaf(EU63, bad0_63)
     @test_throws ArgumentError FDExt_r63._convert_dual_leaf(EU63, Di63(1.0, ForwardDiff.Partials((0.0,))))
 end
+
+mutable struct _SciMLAnyR64{A}
+    tunable::A
+end
+SciMLStructures.isscimlstructure(::_SciMLAnyR64) = true
+SciMLStructures.ismutablescimlstructure(::_SciMLAnyR64) = true
+SciMLStructures.hasportion(::SciMLStructures.Tunable, ::_SciMLAnyR64) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::_SciMLAnyR64) = (
+    s.tunable, v -> (s.tunable = v; s), false,
+)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::_SciMLAnyR64, v) = _SciMLAnyR64(v)
+
+@testset "R64 regressions" begin
+    FDExt_r64 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    R64T1 = typeof(ForwardDiff.Tag(sin, Float64))
+    R64T2 = typeof(ForwardDiff.Tag(cos, ForwardDiff.Dual{R64T1, Float64, 1}))
+
+    # P0-1: 3+ element heterogeneous partials with unorderable or mismatched-arity Duals + non-Dual
+    Da64 = ForwardDiff.Dual{:r64_a3, Float64, 1}
+    Db64 = ForwardDiff.Dual{:r64_b3, Float64, 1}
+    Do64 = ForwardDiff.Dual{:r64_o3, Float64, 3}
+    Dc64 = ForwardDiff.Dual{:r64_c3, Float64, 1}
+    D2_64 = ForwardDiff.Dual{:r64_a3, Float64, 2}
+    da64 = Da64(1.0, ForwardDiff.Partials((0.5,)))
+    db64 = Db64(2.0, ForwardDiff.Partials((0.25,)))
+    dc64 = Dc64(3.0, ForwardDiff.Partials((0.125,)))
+    d2_64 = D2_64(2.0, ForwardDiff.Partials((0.25, 0.75)))
+
+    mp64_1 = FDExt_r64._make_partials(Float64, (da64, db64, 3.0))
+    @test mp64_1 isa ForwardDiff.Partials{3, Real}
+    @test mp64_1[1] == da64 && mp64_1[2] == db64 && mp64_1[3] == 3.0
+
+    mp64_2 = FDExt_r64._make_partials(Float64, (da64, d2_64, 3.0))
+    @test mp64_2 isa ForwardDiff.Partials{3, Real}
+    @test mp64_2[1] == da64 && mp64_2[2] == d2_64 && mp64_2[3] == 3.0
+
+    mp64_3 = FDExt_r64._make_partials(Float64, (da64, db64, dc64))
+    @test mp64_3 isa ForwardDiff.Partials{3, Real}
+    @test mp64_3[1] == da64 && mp64_3[2] == db64 && mp64_3[3] == dc64
+
+    pm64 = FDExt_r64._partials_from_matrix(Any[da64 db64 3.0], Val(3))
+    @test length(pm64) == 1 && pm64[1] isa ForwardDiff.Partials{3, Real}
+    @test pm64[1][1] == -da64 && pm64[1][2] == -db64 && pm64[1][3] == -3.0
+
+    p0_64 = Do64(4.0, ForwardDiff.Partials((1.0, 2.0, 3.0)))
+    f64_3(u, p) = p isa ForwardDiff.Dual ?
+        ForwardDiff.Dual{typeof(p).parameters[1], Real, 3}(
+            u^2 - ForwardDiff.value(p),
+            ForwardDiff.Partials{3, Real}(
+                (
+                    Da64(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),
+                    Db64(-ForwardDiff.partials(p, 2), ForwardDiff.Partials((0.25,))),
+                    -ForwardDiff.partials(p, 3),
+                )
+            ),
+        ) : u^2 - p
+    s64_1 = solve(NonlinearProblem{false}(f64_3, 1.5, p0_64), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s64_1)
+    @test ForwardDiff.value(s64_1.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s64_1.u, 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s64_1.u, 1), 1) ≈ -0.125 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s64_1.u, 2)) ≈ 0.5 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s64_1.u, 2), 1) ≈ -0.0625 atol = 1.0e-10
+    @test ForwardDiff.partials(s64_1.u, 3) ≈ 0.75 atol = 1.0e-10
+
+    # Pass p0_64 so interval.jl intercepts (without a Dual parameter, BracketingNonlinearSolve
+    # hits ForwardDiff.sub_tuples on heterogeneous Partials{3, Real}).
+    f64_iv3(u, p) = p isa ForwardDiff.Dual ?
+        ForwardDiff.Dual{typeof(p).parameters[1], Real, 3}(
+            u^2 - ForwardDiff.value(p),
+            ForwardDiff.Partials{3, Real}(
+                (
+                    Da64(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),
+                    Db64(-ForwardDiff.partials(p, 2), ForwardDiff.Partials((0.25,))),
+                    -ForwardDiff.partials(p, 3),
+                )
+            ),
+        ) : u^2 - p
+    s64_iv = solve(IntervalNonlinearProblem{false}(f64_iv3, (0.0, 5.0), p0_64), ITP())
+    @test SciMLBase.successful_retcode(s64_iv)
+    @test ForwardDiff.value(s64_iv.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s64_iv.u, 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s64_iv.u, 2)) ≈ 0.5 atol = 1.0e-10
+    @test ForwardDiff.partials(s64_iv.u, 3) ≈ 0.75 atol = 1.0e-10
+
+    # P0-2: _SafeDualPair / _strip_tag_type / _SanitizeSymbolTags with Dual value + unorderable/mismatched Dual partial
+    sd64_u = FDExt_r64._SafeDualPair{:r64_outer}()(
+        da64, ForwardDiff.Partials{1, Db64}((db64,))
+    )
+    @test sd64_u isa ForwardDiff.Dual{:r64_outer, Real, 1}
+    @test ForwardDiff.value(sd64_u) == da64
+    @test ForwardDiff.partials(sd64_u, 1) == db64
+
+    sd64_m = FDExt_r64._SafeDualPair{:r64_outer}()(
+        da64, ForwardDiff.Partials{1, D2_64}((d2_64,))
+    )
+    @test sd64_m isa ForwardDiff.Dual{:r64_outer, Real, 1}
+    @test ForwardDiff.value(sd64_m) == da64
+    @test ForwardDiff.partials(sd64_m, 1) == d2_64
+
+    D1_r64 = ForwardDiff.Dual{R64T1, Float64, 1}
+    d1_r64 = D1_r64(1.0, ForwardDiff.Partials((1.0,)))
+    x_strip64 = ForwardDiff.Dual{R64T2, Real, 1}(da64, ForwardDiff.Partials{1, Real}((d2_64,)))
+    xs64 = FDExt_r64._strip_tag_type(Val(R64T1), x_strip64)
+    @test xs64 isa ForwardDiff.Dual{R64T2, Real, 1}
+    @test ForwardDiff.value(xs64) == da64
+    @test ForwardDiff.partials(xs64, 1) == d2_64
+
+    x_san64 = ForwardDiff.Dual{:r64_san_o, Real, 1}(da64, ForwardDiff.Partials{1, Real}((d2_64,)))
+    xsn64 = FDExt_r64._build_sanitizer(x_san64)(x_san64)
+    @test ForwardDiff.value(xsn64) isa ForwardDiff.Dual
+    @test ForwardDiff.partials(ForwardDiff.partials(xsn64, 1), 1) == 0.25
+
+    # Direct check of _SafeDualPair with nested Dual{:sa1} value and Partials{1, Real} containing Dual{:sb1}
+    # (in end-to-end solve, Jᵤ::Dual{_SafeTag{:sa1}} \ Dual{:sb1} hits ForwardDiff's own DualMismatchError).
+    Da_s64 = ForwardDiff.Dual{:r64_sa1, Float64, 1}
+    Db_s64 = ForwardDiff.Dual{:r64_sb1, Float64, 1}
+    sd64_p = FDExt_r64._SafeDualPair{:r64_so1}()(
+        Da_s64(4.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials{1, Real}((Db_s64(1.0, ForwardDiff.Partials((-0.25,))),)),
+    )
+    @test sd64_p isa ForwardDiff.Dual{:r64_so1, Real, 1}
+    @test ForwardDiff.value(ForwardDiff.value(sd64_p)) == 4.0
+    @test ForwardDiff.partials(ForwardDiff.partials(sd64_p, 1), 1) == -0.25
+
+    # P0-3: vector _implicit_partials with unorderable Symbol tags and mismatched-arity ForwardDiff.Tag
+    Do_v64 = ForwardDiff.Dual{:r64_o2v, Float64, 2}
+    Da_v64 = ForwardDiff.Dual{:r64_a2v, Float64, 1}
+    Db_v64 = ForwardDiff.Dual{:r64_b2v, Float64, 1}
+    p0_v64 = Do_v64(4.0, ForwardDiff.Partials((1.0, 2.0)))
+    f64_vec(u, p) = p isa ForwardDiff.Dual ?
+        [
+            ForwardDiff.Dual{typeof(p).parameters[1], Real, 2}(
+                u[1]^2 - ForwardDiff.value(p),
+                ForwardDiff.Partials{2, Real}(
+                    (
+                        Da_v64(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),
+                        Db_v64(-ForwardDiff.partials(p, 2), ForwardDiff.Partials((0.25,))),
+                    )
+                ),
+            ),
+        ] : [u[1]^2 - p]
+    s64_v1 = solve(NonlinearProblem{false}(f64_vec, [1.5], p0_v64), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s64_v1)
+    @test ForwardDiff.value(s64_v1.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s64_v1.u[1], 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s64_v1.u[1], 1), 1) ≈ -0.125 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s64_v1.u[1], 2)) ≈ 0.5 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s64_v1.u[1], 2), 1) ≈ -0.0625 atol = 1.0e-10
+
+    Do_v64_2 = ForwardDiff.Dual{R64T2, Float64, 2}
+    D2_r64 = ForwardDiff.Dual{R64T1, Float64, 2}
+    p0_v64_2 = Do_v64_2(4.0, ForwardDiff.Partials((1.0, 2.0)))
+    f64_vec2(u, p) = p isa ForwardDiff.Dual ?
+        [
+            ForwardDiff.Dual{typeof(p).parameters[1], Real, 2}(
+                u[1]^2 - ForwardDiff.value(p),
+                ForwardDiff.Partials{2, Real}(
+                    (
+                        D1_r64(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),
+                        D2_r64(-ForwardDiff.partials(p, 2), ForwardDiff.Partials((0.25, 0.75))),
+                    )
+                ),
+            ),
+        ] : [u[1]^2 - p]
+    s64_v2 = solve(NonlinearProblem{false}(f64_vec2, [1.5], p0_v64_2), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s64_v2)
+    @test ForwardDiff.value(s64_v2.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s64_v2.u[1], 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s64_v2.u[1], 1), 1) ≈ -0.125 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s64_v2.u[1], 2)) ≈ 0.5 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s64_v2.u[1], 2), 1) ≈ -0.0625 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s64_v2.u[1], 2), 2) ≈ -0.1875 atol = 1.0e-10
+
+    # P1-1: incompatible Dual lifts throw ArgumentError (not MethodError)
+    d_ti64 = D1_r64(2.0, ForwardDiff.Partials((1.0,)))
+    d_nest64 = ForwardDiff.Dual{R64T2}(d_ti64, ForwardDiff.Partials((D1_r64(1.0, ForwardDiff.Partials((0.0,))),)))
+    for empty_b in (ForwardDiff.Dual{R64T2, Float64, 1}[], Float64[], Union{Float32, Float64}[])
+        p_e = (; a = [d_nest64], b = empty_b)
+        c_e = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a[1]], [1.5], p_e), NewtonRaphson())
+        @test_throws ArgumentError reinit!(c_e; p = (; a = [d_nest64], b = [d_ti64]))
+    end
+    p_sc64 = (; a = d_nest64, b = ForwardDiff.Dual{R64T2}(1.0, 0.0))
+    c_sc64 = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.5], p_sc64), NewtonRaphson())
+    @test_throws ArgumentError reinit!(c_sc64; p = (; a = d_nest64, b = d_ti64))
+    p_csc64 = (; a = d_nest64, b = Complex(ForwardDiff.Dual{R64T2}(1.0, 0.0), ForwardDiff.Dual{R64T2}(0.0, 0.0)))
+    c_csc64 = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.5], p_csc64), NewtonRaphson())
+    @test_throws ArgumentError reinit!(c_csc64; p = (; a = d_nest64, b = d_ti64))
+    @test_throws ArgumentError FDExt_r64._convert_dual_leaf(Float64, ForwardDiff.Dual{R64T1}(1.0))
+    @test_throws ArgumentError FDExt_r64._convert_dual_leaf(
+        Union{Float32, Float64}, ForwardDiff.Dual{R64T1}(1.0)
+    )
+    @test_throws ArgumentError FDExt_r64._convert_dual_leaf(
+        ForwardDiff.Dual{:r64_la, Union{Float32, Float64}, 1},
+        ForwardDiff.Dual{:r64_lb}(1.0, 1.0),
+    )
+    # Valid same-tag Float32 -> Float64 widening still succeeds
+    dw64 = FDExt_r64._convert_dual_leaf(
+        ForwardDiff.Dual{R64T1, Float64, 1}, ForwardDiff.Dual{R64T1}(1.0f0, 2.0f0)
+    )
+    @test dw64 isa ForwardDiff.Dual{R64T1, Float64, 1}
+    @test ForwardDiff.value(dw64) == 1.0 && ForwardDiff.partials(dw64, 1) == 2.0
+
+    # P1-2: _lift_portion and _lift_dict_val preserve Duals in non-fixed Vector{Any} containers
+    d_any64 = ForwardDiff.Dual{:r64_sa_any}(4.0, 1.0)
+    prob_a1 = NonlinearProblem{false}((u, p) -> [u[1]^2 - p.tunable[1]], [1.5], _SciMLAnyR64(Any[d_any64]))
+    c_a1 = init(prob_a1, NewtonRaphson())
+    @test SciMLBase.successful_retcode(solve!(c_a1))
+    reinit!(c_a1, [2.5]; p = _SciMLAnyR64(Any[9.0]))
+    @test c_a1.p.tunable[1] isa typeof(d_any64)
+    reinit!(c_a1, [3.5]; p = _SciMLAnyR64([ForwardDiff.Dual{:r64_sa_any}(16.0, 1.0)]))
+    s_a1 = solve!(c_a1)
+    @test SciMLBase.successful_retcode(s_a1)
+    @test ForwardDiff.value(s_a1.u[1]) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_a1.u[1], 1) ≈ 0.125 atol = 1.0e-10
+
+    D_u64 = ForwardDiff.Dual{:r64_du1, Float64, 1}
+    p_u64 = Dict{Symbol, Union{Vector{Any}, String}}(
+        :a => Any[D_u64(4.0, ForwardDiff.Partials((1.0,)))], :s => "hi"
+    )
+    prob_a2 = NonlinearProblem{false}(
+        (u, p) -> [u[1]^2 - (haskey(p, :b) ? p[:b][1] : p[:a][1])], [1.5], p_u64
+    )
+    c_a2 = init(prob_a2, NewtonRaphson())
+    @test SciMLBase.successful_retcode(solve!(c_a2))
+    reinit!(c_a2, [2.5]; p = Dict{Symbol, Union{Vector{Any}, String}}(:b => Any[9.0]))
+    @test c_a2.p[:b][1] isa D_u64
+    reinit!(c_a2, [3.5]; p = Dict{Symbol, Vector{Any}}(:b => Any[D_u64(16.0, ForwardDiff.Partials((1.0,)))]))
+    s_a2 = solve!(c_a2)
+    @test SciMLBase.successful_retcode(s_a2)
+    @test ForwardDiff.value(s_a2.u[1]) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_a2.u[1], 1) ≈ 0.125 atol = 1.0e-10
+end

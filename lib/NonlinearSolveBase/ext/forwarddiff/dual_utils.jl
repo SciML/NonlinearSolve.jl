@@ -189,8 +189,15 @@ _StrippedIntervalF{T, N}(f::F, p::P) where {T, N, F, P} =
 function _make_partials(::Type{V}, t::Tuple) where {V}
     P = foldl(
         (acc, x) -> begin
+            if acc === Real && x isa Real
+                return Real
+            end
             R = _safe_promote_type_or_unord(acc, typeof(x))
-            R === _UnorderableDual ? typejoin(acc, typeof(x)) : R
+            if R === _UnorderableDual
+                J = typejoin(acc, typeof(x))
+                return (J <: Dual && !(J isa DataType)) ? Real : J
+            end
+            return R
         end,
         Base.tail(t); init = typeof(first(t)),
     )
@@ -249,7 +256,9 @@ end
         return ForwardDiff.Partials{N, Real}(Tuple(p))
     elseif Vp isa DataType && Vp <: Dual && typeof(u) !== Vp
         P = _safe_promote_type_or_unord(typeof(u), Vp)
-        if P !== _UnorderableDual && P isa DataType && P <: Dual && P !== Vp
+        if P === _UnorderableDual || !(P isa DataType)
+            return ForwardDiff.Partials{N, Real}(Tuple(p))
+        elseif P <: Dual && P !== Vp
             return _make_partials(P, _convert_partial_tuple(P, Tuple(p)))
         end
     elseif isconcretetype(Vp) && Vp <: Real && !_is_concrete_num_type(typeof(u))
@@ -293,8 +302,9 @@ function _promote_nondual_with_dual(
         ::Type{R}, ::Type{Dual{T, V, N}}
     ) where {R, T, V, N}
     Vp = V <: Dual ? _promote_nondual_with_dual(R, V) : promote_type(R, V)
-    return Dual{T, Vp, N}
+    return Vp === _UnorderableDual ? _UnorderableDual : Dual{T, Vp, N}
 end
+_promote_nondual_with_dual(::Type{R}, ::Type{D}) where {R, D <: Dual} = _UnorderableDual
 
 function _safe_promote_dual(
         ::Type{D1}, ::Type{D2}
@@ -344,6 +354,10 @@ function _safe_promote_dual(::Type{D1}, ::Type{D2}) where {D1 <: Dual, D2 <: Dua
 end
 
 @inline function _safe_promote_type_or_unord(::Type{A}, ::Type{B}) where {A, B}
+    if (A <: Dual && !(A isa DataType)) || (B <: Dual && !(B isa DataType)) ||
+            (A <: Complex && !(A isa DataType)) || (B <: Complex && !(B isa DataType))
+        return _UnorderableDual
+    end
     if A <: Complex || B <: Complex
         Pr = _safe_promote_type_or_unord(real(A), real(B))
         return Pr === _UnorderableDual ? _UnorderableDual : Complex{Pr}

@@ -1745,9 +1745,20 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
         end
     elseif E <: Complex{<:Dual} && x isa Number
         RE = real(E)
-        if (x isa Complex && (real(x) isa Dual || imag(x) isa Dual)) ||
+        if x isa Dual || (x isa Complex && (real(x) isa Dual || imag(x) isa Dual)) ||
                 !_is_concrete_dual_type(RE)
             return Complex(_convert_dual_leaf(RE, real(x)), _convert_dual_leaf(RE, imag(x)))
+        end
+    end
+    if (x isa Dual || x isa Complex{<:Dual}) && !(x isa E)
+        if !(
+                E isa DataType && E <: Dual && x isa Dual &&
+                    _is_concrete_dual_type(E) && !(E.parameters[2] <: Dual) &&
+                    typeof(x).parameters[1] === E.parameters[1] &&
+                    _dual_npartials(x) == E.parameters[3] &&
+                    !(typeof(x).parameters[2] <: Dual)
+            )
+            throw(ArgumentError(lazy"cannot lift Dual of type $(typeof(x)) into type $(E)"))
         end
     end
     return convert(E, x)
@@ -1790,7 +1801,7 @@ function _convert_leaf_target(::Type{V}, v) where {V}
 end
 
 function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
-    if v isa V && V isa Union && !(v isa Number) &&
+    if v isa V && V isa Union && !(v isa Number) && _is_fixed_lift_type(typeof(v)) &&
             !(haskey(template, k) && typeof(v).name.wrapper === typeof(template[k]).name.wrapper)
         return v
     end
@@ -2448,9 +2459,9 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 )
             end
         end
-        return _is_concrete_dual_type(T) ? convert(T, p) : _convert_dual_leaf(T, p)
+        return (p isa Dual || !_is_concrete_dual_type(T)) ? _convert_dual_leaf(T, p) : convert(T, p)
     elseif template isa Complex{<:Dual} && p isa Number
-        if (p isa Complex && (real(p) isa Dual || imag(p) isa Dual)) ||
+        if p isa Dual || (p isa Complex && (real(p) isa Dual || imag(p) isa Dual)) ||
                 !_is_concrete_dual_type(real(T))
             return Complex(
                 _lift_to_dual_p(real(template), real(p), st),
@@ -2904,7 +2915,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                         _has_union_sparse_or_la_parent(p)
                 )
                 _safe_convert_array(_safe_materialize_array(p), eltype(T))
-            elseif p isa AbstractArray && eltype(T) <: Union{Dual, Complex{<:Dual}} &&
+            elseif p isa AbstractArray &&
                     eltype(p) !== eltype(T) &&
                     (eltype(p) <: Union{Dual, Complex{<:Dual}} || !isconcretetype(eltype(p)))
                 mapped = _safe_map_convert(eltype(T), p)
@@ -3102,7 +3113,7 @@ function _lift_portion(template, p, portion::S, st::_LiftState) where {S}
             _is_self_aliasing_array_buf(p, pbuf) ||
             (tbuf === template && pbuf === p && !(ismutable(p) && (typeof(template), p) in st.active))
     ) && return p
-    typeof(pbuf) === typeof(tbuf) && return p
+    (pbuf === tbuf || (typeof(pbuf) === typeof(tbuf) && _is_fixed_lift_type(typeof(tbuf)))) && return p
     _has_duals(tbuf) || return p
     lifted = _lift_to_dual_p(tbuf, pbuf, st)
     if hasmethod(SciMLStructures.replace, Tuple{S, typeof(p), typeof(lifted)})
