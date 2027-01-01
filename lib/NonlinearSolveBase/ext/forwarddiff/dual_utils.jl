@@ -878,6 +878,38 @@ end
     return coords
 end
 
+function _visit_wrapped_custom_fields(visit::F, x) where {F}
+    if x isa Union{
+            SubArray, _TriSymHessWrapper,
+            LinearAlgebra.Transpose, LinearAlgebra.Adjoint,
+            Base.ReshapedArray, PermutedDimsArray,
+        }
+        return _visit_wrapped_custom_fields(visit, parent(x))
+    elseif x isa LinearAlgebra.Diagonal
+        return _visit_wrapped_custom_fields(visit, x.diag)
+    elseif x isa Union{LinearAlgebra.Bidiagonal, LinearAlgebra.SymTridiagonal}
+        return _visit_wrapped_custom_fields(visit, x.dv) ||
+            _visit_wrapped_custom_fields(visit, x.ev)
+    elseif x isa LinearAlgebra.Tridiagonal
+        return _visit_wrapped_custom_fields(visit, x.dl) ||
+            _visit_wrapped_custom_fields(visit, x.d) ||
+            _visit_wrapped_custom_fields(visit, x.du)
+    elseif _is_banded_matrix(x)
+        return _visit_wrapped_custom_fields(visit, getfield(x, :data))
+    elseif (x isa AbstractMatrix && _is_sparse_csc(x)) ||
+            (x isa AbstractVector && _is_sparse_vec(x))
+        return _visit_wrapped_custom_fields(visit, getfield(x, :nzval))
+    elseif nameof(typeof(x)) === :OffsetArray && hasfield(typeof(x), :parent)
+        return _visit_wrapped_custom_fields(visit, getfield(x, :parent))
+    elseif x isa AbstractArray && !_is_builtin_array(x) && !_is_structured_array(x)
+        for k in 1:fieldcount(typeof(x))
+            isdefined(x, k) || continue
+            visit(getfield(x, k)) && return true
+        end
+    end
+    return false
+end
+
 function _visit_la_subarray(visit::F, x::SubArray) where {F}
     p = parent(x)
     m, n = ndims(p) >= 2 ? (size(p, 1), size(p, 2)) : (length(p), 1)
@@ -893,7 +925,7 @@ function _visit_la_subarray(visit::F, x::SubArray) where {F}
                 st_e, val = _safe_stored_1d(d, i)
                 st_e == Int8(2) && (visit(val) && return true)
             end
-            return false
+            return _visit_wrapped_custom_fields(visit, p)
         elseif p isa LinearAlgebra.Bidiagonal
             dv, ev = p.dv, p.ev
             for i in 1:min(m, n)
@@ -910,7 +942,7 @@ function _visit_la_subarray(visit::F, x::SubArray) where {F}
                     st_e == Int8(2) && (visit(val) && return true)
                 end
             end
-            return false
+            return _visit_wrapped_custom_fields(visit, p)
         elseif p isa LinearAlgebra.Tridiagonal
             dl, d, du = p.dl, p.d, p.du
             for i in eachindex(d)
@@ -931,7 +963,7 @@ function _visit_la_subarray(visit::F, x::SubArray) where {F}
                     st_e == Int8(2) && (visit(val) && return true)
                 end
             end
-            return false
+            return _visit_wrapped_custom_fields(visit, p)
         elseif p isa LinearAlgebra.SymTridiagonal
             dv, ev = p.dv, p.ev
             for i in eachindex(dv)
@@ -947,21 +979,21 @@ function _visit_la_subarray(visit::F, x::SubArray) where {F}
                     st_e == Int8(2) && (visit(val) && return true)
                 end
             end
-            return false
+            return _visit_wrapped_custom_fields(visit, p)
         end
         rows = ridx isa Integer ? (ridx:ridx) : (ridx isa Colon ? (1:m) : ridx)
         cols = cidx isa Integer ? (cidx:cidx) : (cidx isa Colon ? (1:n) : cidx)
         for j in cols, i in rows
             _visit_la_stored_ij(visit, p, i, j) && return true
         end
-        return false
+        return _visit_wrapped_custom_fields(visit, p)
     end
     for I in CartesianIndices(axes(x))
         coords = _subarray_parent_coords(inds, Tuple(I))
         st_e, v = _safe_stored_coords(p, coords)
         st_e == Int8(2) && (visit(v) && return true)
     end
-    return false
+    return _visit_wrapped_custom_fields(visit, p)
 end
 
 @inline function _scalar_proto_type(::Type{D}) where {D}
@@ -983,7 +1015,7 @@ function _visit_tri_sym_hess(visit::F, x::_TriSymHessWrapper) where {F}
                 visit(nz[ptr]) && return true
             end
         end
-        return false
+        return _visit_wrapped_custom_fields(visit, p)
     elseif _is_banded_matrix(p)
         m, n = size(p)
         l = getfield(p, :l)
@@ -997,14 +1029,14 @@ function _visit_tri_sym_hess(visit::F, x::_TriSymHessWrapper) where {F}
                 visit(data[dr, j]) && return true
             end
         end
-        return false
+        return _visit_wrapped_custom_fields(visit, p)
     elseif p isa _AnyWrappedArray
         m, n = size(p)
         for j in 1:n, i in 1:m
             _is_active_entry(x, i, j) || continue
             _visit_la_stored_ij(visit, p, i, j) && return true
         end
-        return false
+        return _visit_wrapped_custom_fields(visit, p)
     elseif !_is_dense_indexable(p) && fieldcount(typeof(p)) > 0
         for k in 1:fieldcount(typeof(p))
             isdefined(p, k) || continue
@@ -1067,6 +1099,11 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
                 acc isa _UnorderableDual && return acc
             end
         end
+        _visit_wrapped_custom_fields(sp) do v
+            acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
+            return acc isa _UnorderableDual
+        end
+        acc isa _UnorderableDual && return acc
     elseif x isa SubArray && _is_1d_sparse_vec_view(x)
         sv = parent(x)
         idx = x.indices[1]
@@ -1079,6 +1116,11 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
             acc = _combine_dual(acc, _dual_zero_runtime(nz[ptr], seen, imm_seen, slot, intern))
             acc isa _UnorderableDual && return acc
         end
+        _visit_wrapped_custom_fields(sv) do v
+            acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
+            return acc isa _UnorderableDual
+        end
+        acc isa _UnorderableDual && return acc
     elseif x isa _TriSymHessWrapper
         _visit_tri_sym_hess(x) do v
             acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
@@ -1098,6 +1140,11 @@ function _dual_zero_runtime(x, seen, imm_seen, slot, intern)
                 acc isa _UnorderableDual && return acc
             end
         end
+        _visit_wrapped_custom_fields(data) do v
+            acc = _combine_dual(acc, _dual_zero_runtime(v, seen, imm_seen, slot, intern))
+            return acc isa _UnorderableDual
+        end
+        acc isa _UnorderableDual && return acc
     elseif x isa SubArray && (
             parent(x) isa _LAStructuredParent || _is_banded_matrix(parent(x)) ||
                 _has_union_sparse_or_la_parent(parent(x))

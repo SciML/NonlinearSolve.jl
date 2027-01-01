@@ -2109,3 +2109,164 @@ Base.map(f, v::_R54MetaVec) = _R54MetaVec(map(f, v.data), v.meta)
     @test FDExt_r54._dual_zero(UpperTriangular(sp54)) isa D1
     @test FDExt_r54._dual_zero(view(sv54, 1:2)) isa D1
 end
+
+struct _R55MetaMat{T, M} <: AbstractMatrix{T}
+    data::Matrix{T}
+    meta::M
+end
+Base.size(m::_R55MetaMat) = size(m.data)
+Base.getindex(m::_R55MetaMat, i::Int, j::Int) = m.data[i, j]
+Base.map(f, m::_R55MetaMat) = _R55MetaMat(map(f, m.data), m.meta)
+
+struct _R55TagEarly end
+struct _R55TagLate end
+struct _R55UnstripBox{X}
+    x::X
+end
+
+@testset "R55 regressions" begin
+    FDExt_r55 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+
+    # P0-1a & P0-1b: _has_unstripped_tag checks custom AbstractArray metadata under
+    # SubArray and _TriSymHessWrapper (when ps !== po)
+    T55 = typeof(ForwardDiff.Tag(sin, Float64))
+    D1_55 = ForwardDiff.Dual{T55, Float64, 1}
+    D2_55 = ForwardDiff.Dual{T55, D1_55, 1}
+    d1_55 = D1_55(5.0, ForwardDiff.Partials((7.0,)))
+    d2_55 = D2_55(
+        D1_55(2.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((D1_55(3.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    z2_55 = D2_55(
+        D1_55(0.0, ForwardDiff.Partials((0.0,))),
+        ForwardDiff.Partials((D1_55(0.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    o2_55 = D2_55(
+        D1_55(1.0, ForwardDiff.Partials((0.0,))),
+        ForwardDiff.Partials((D1_55(0.0, ForwardDiff.Partials((0.0,))),)),
+    )
+
+    p_sub_55 = (a = d2_55, b = view(_R55MetaMat([1.0 2.0; 3.0 4.0], d1_55), 1:2, 1:2))
+    @test !FDExt_r55._is_stripped(p_sub_55, FDExt_r55._strip_duals(p_sub_55))
+    sol_sub_55 = solve(
+        NonlinearProblem(
+            (u, p) -> u^2 - (p.a + parent(p.b).meta + p.b[1, 1]), 2.5, p_sub_55
+        ),
+        NewtonRaphson(),
+    )
+    ref_sub_55 = sqrt(d2_55 + d1_55 + 1.0)
+    @test ForwardDiff.value(ForwardDiff.value(sol_sub_55.u)) ≈
+        ForwardDiff.value(ForwardDiff.value(ref_sub_55)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(sol_sub_55.u), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ref_sub_55), 1) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(sol_sub_55.u, 1)) ≈
+        ForwardDiff.value(ForwardDiff.partials(ref_sub_55, 1)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(sol_sub_55.u, 1), 1) ≈
+        ForwardDiff.partials(ForwardDiff.partials(ref_sub_55, 1), 1) atol = 1.0e-10
+
+    p_ut_55 = UpperTriangular(_R55MetaMat([d2_55 z2_55; z2_55 o2_55], d1_55))
+    @test !FDExt_r55._is_stripped(p_ut_55, FDExt_r55._strip_duals(p_ut_55))
+    sol_ut_55 = solve(
+        NonlinearProblem((u, p) -> u^2 - (p[1, 1] + parent(p).meta), 2.5, p_ut_55),
+        NewtonRaphson(),
+    )
+    ref_ut_55 = sqrt(d2_55 + d1_55)
+    @test ForwardDiff.value(ForwardDiff.value(sol_ut_55.u)) ≈
+        ForwardDiff.value(ForwardDiff.value(ref_ut_55)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(sol_ut_55.u), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ref_ut_55), 1) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(sol_ut_55.u, 1)) ≈
+        ForwardDiff.value(ForwardDiff.partials(ref_ut_55, 1)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(sol_ut_55.u, 1), 1) ≈
+        ForwardDiff.partials(ForwardDiff.partials(ref_ut_55, 1), 1) atol = 1.0e-10
+
+    # P0-2: StripDual must not strip inner Td nested inside Dual{Ti, Dual{To}} (Ti ≺ To)
+    Te55 = typeof(ForwardDiff.Tag(_R55TagEarly(), Float64))
+    Tl55 = typeof(ForwardDiff.Tag(_R55TagLate(), Float64))
+    Dp55 = promote_type(ForwardDiff.Dual{Te55, Float64, 1}, ForwardDiff.Dual{Tl55, Float64, 1})
+    To55 = Dp55.parameters[1]
+    Ti55 = To55 === Tl55 ? Te55 : Tl55
+    Do55 = ForwardDiff.Dual{To55, Float64, 1}
+    Di_o55 = ForwardDiff.Dual{Ti55, Do55, 1}
+    Doo55 = ForwardDiff.Dual{To55, Do55, 1}
+
+    a_55 = Do55(2.0, ForwardDiff.Partials((1.0,)))
+    b_55 = Di_o55(
+        Do55(5.0, ForwardDiff.Partials((7.0,))),
+        ForwardDiff.Partials((Do55(0.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    p_inv_55 = (a = a_55, b = b_55)
+    sol_inv_55 = solve(
+        NonlinearProblem((u, p) -> u^2 - (p.a + p.b), 2.5, p_inv_55), NewtonRaphson()
+    )
+    ref_inv_55 = sqrt(a_55 + b_55)
+    @test ForwardDiff.partials(ForwardDiff.value(ForwardDiff.value(sol_inv_55.u)), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ForwardDiff.value(ref_inv_55)), 1) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(ForwardDiff.partials(sol_inv_55.u, 1)), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ForwardDiff.partials(ref_inv_55, 1)), 1) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.partials(sol_inv_55.u, 1))) ≈
+        ForwardDiff.value(ForwardDiff.value(ForwardDiff.partials(ref_inv_55, 1))) atol = 1.0e-10
+
+    c_inv_55 = init(
+        NonlinearProblem((u, p) -> u^2 - (p.a + p.b), 2.5, p_inv_55), NewtonRaphson()
+    )
+    a_55b = Do55(3.0, ForwardDiff.Partials((2.0,)))
+    b_55b = Di_o55(
+        Do55(6.0, ForwardDiff.Partials((5.0,))),
+        ForwardDiff.Partials((Do55(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    reinit!(c_inv_55; p = (a = a_55b, b = b_55b))
+    sol_inv_55b = solve!(c_inv_55)
+    ref_inv_55b = sqrt(a_55b + b_55b)
+    @test ForwardDiff.partials(ForwardDiff.value(ForwardDiff.value(sol_inv_55b.u)), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ForwardDiff.value(ref_inv_55b)), 1) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(ForwardDiff.partials(sol_inv_55b.u, 1)), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ForwardDiff.partials(ref_inv_55b, 1)), 1) atol = 1.0e-10
+
+    d_oo_55 = Doo55(
+        Do55(2.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((Do55(3.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    p_box_55 = (a = d_oo_55, box = _R55UnstripBox(b_55))
+    sol_box_55 = solve(
+        NonlinearProblem((u, p) -> u^2 - (p.a + p.box.x), 2.5, p_box_55), NewtonRaphson()
+    )
+    ref_box_55 = sqrt(d_oo_55 + b_55)
+    @test ForwardDiff.partials(ForwardDiff.value(ForwardDiff.value(sol_box_55.u)), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ForwardDiff.value(ref_box_55)), 1) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.partials(sol_box_55.u, 1))) ≈
+        ForwardDiff.value(ForwardDiff.value(ForwardDiff.partials(ref_box_55, 1))) atol = 1.0e-10
+
+    # P0-3: _dual_zero_runtime and _collect_dual_types! inspect custom AbstractArray
+    # metadata under wrapped LA arrays
+    Tc55 = typeof(ForwardDiff.Tag(cos, Float64))
+    Dc1_55 = ForwardDiff.Dual{Tc55, Float64, 1}
+    dc1_55 = Dc1_55(5.0, ForwardDiff.Partials((7.0,)))
+    mm_any_55 = _R55MetaMat{Float64, Any}([1.0 2.0; 3.0 4.0], dc1_55)
+    u_t_55 = UpperTriangular(Transpose(mm_any_55))
+    v_u_55 = view(UpperTriangular(mm_any_55), 1:2, 1:2)
+    @test FDExt_r55._dual_zero(u_t_55) isa Dc1_55
+    @test FDExt_r55._dual_zero(v_u_55) isa Dc1_55
+    sol_iv_55 = solve(
+        IntervalNonlinearProblem(
+            (t, p) -> t^2 - (p[1, 2] + parent(parent(p)).meta), (0.5, 5.0), u_t_55
+        ),
+        Brent(),
+    )
+    ref_iv_55 = sqrt(3.0 + dc1_55)
+    @test ForwardDiff.value(sol_iv_55.u) ≈ ForwardDiff.value(ref_iv_55) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_iv_55.u, 1) ≈
+        ForwardDiff.partials(ref_iv_55, 1) atol = 1.0e-10
+
+    p_tup_55 = (a = Dc1_55(1.0, ForwardDiff.Partials((0.0,))), b = u_t_55)
+    sol_tup_55 = solve(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - (p.a + p.b[1, 2] + parent(parent(p.b)).meta)], [2.5], p_tup_55
+        ),
+        NewtonRaphson(),
+    )
+    ref_tup_55 = sqrt(p_tup_55.a + 3.0 + dc1_55)
+    @test ForwardDiff.value(sol_tup_55.u[1]) ≈ ForwardDiff.value(ref_tup_55) atol = 1.0e-10
+    @test ForwardDiff.partials(sol_tup_55.u[1], 1) ≈
+        ForwardDiff.partials(ref_tup_55, 1) atol = 1.0e-10
+end

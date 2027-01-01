@@ -80,14 +80,20 @@ function InternalAPI.reinit!(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from u0 of type $(typeof(u0_state))")
     )
     if u0_d isa Dual && _same_tag(u0_d, cache.dual)
-        nu = _dual_npartials(u0_d)
-        nc = _dual_npartials(cache.dual)
-        if nu != 0 && nu != nc
-            throw(
-                ArgumentError(
-                    lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) ($nc partials) using u0 of type $(typeof(u0_state)) ($nu partials)"
+        d_chk_c = cache.dual
+        d_chk_u = u0_d
+        while d_chk_c isa Dual && d_chk_u isa Dual && _same_tag(d_chk_c, d_chk_u)
+            nu = _dual_npartials(d_chk_u)
+            nc = _dual_npartials(d_chk_c)
+            if nu != 0 && nu != nc
+                throw(
+                    ArgumentError(
+                        lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) ($nc partials) using u0 of type $(typeof(u0_state)) ($nu partials)"
+                    )
                 )
-            )
+            end
+            d_chk_c = ForwardDiff.value(d_chk_c)
+            d_chk_u = ForwardDiff.value(d_chk_u)
         end
     end
     a = _primal_tol(abstol)

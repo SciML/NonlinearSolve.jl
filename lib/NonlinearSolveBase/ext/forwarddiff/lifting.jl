@@ -150,7 +150,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     if pt isa Array && !(isconcretetype(eltype(pt)) && eltype(pt) <: Number)
         collapsed_p = _collapse_ci0_output(template, p, parent_dims)
         out_parent = Array{eltype(pt)}(undef, parent_dims...)
-        use_arr_inds = any(idx -> any(ax -> first(ax) != 1, axes(idx)), template.indices) ?
+        use_arr_inds = any(idx -> idx isa AbstractArray && _has_non_oneto_axes(idx), template.indices) ?
             _match_offset_view_inds(template, out_parent, p) : new_inds
         out = view(out_parent, use_arr_inds...)
         if ismutable(p)
@@ -251,7 +251,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     mat_p = _safe_materialize_array(p)
     pt_has_offset = any(ax -> first(ax) != 1, axes(pt))
     p_has_offset = any(ax -> first(ax) != 1, axes(mat_p))
-    tind_has_offset = any(idx -> any(ax -> first(ax) != 1, axes(idx)), template.indices)
+    tind_has_offset = any(idx -> idx isa AbstractArray && _has_non_oneto_axes(idx), template.indices)
     orig_mat_p = mat_p
     mat_p = _collapse_ci0_output(template, mat_p, parent_dims)
     if pt_has_offset && !(pt isa _LAStructuredParent) && ArrayInterface.can_setindex(pt)
@@ -294,7 +294,9 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
                     (ismutable(p) || !isbitstype(typeof(p)))
                 empty_pt = _alloc_empty_container_like(pt, size(arr))
                 if empty_pt !== nothing
-                    placeholder = view(empty_pt, new_inds...)
+                    ph_inds = tind_has_offset ?
+                        _match_offset_view_inds(template, empty_pt, orig_mat_p) : new_inds
+                    placeholder = view(empty_pt, ph_inds...)
                     if placeholder isa typeof(template)
                         _register_cyclic_lift_placeholder!(typeof(template), p, placeholder, st)
                         lifted_arr = _safe_lift_la_array(pt, arr, st)
@@ -306,13 +308,15 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
             end
             lifted_arr = _safe_lift_la_array(pt, arr, st)
             wrapped = _rewrap_lifted_parent(pt, lifted_arr, st)
-            return view(wrapped, new_inds...)
+            wrap_inds = tind_has_offset ?
+                _match_offset_view_inds(template, wrapped, orig_mat_p) : new_inds
+            return view(wrapped, wrap_inds...)
         end
         E_t = eltype(pt)
         lifted_arr = (isconcretetype(E_t) && E_t <: Number) ?
             _safe_convert_array(arr, E_t) : arr
         if any(ax -> first(ax) != 1, axes(lifted_arr)) || tind_has_offset
-            return view(lifted_arr, _match_offset_view_inds(template, lifted_arr, mat_p)...)
+            return view(lifted_arr, _match_offset_view_inds(template, lifted_arr, orig_mat_p)...)
         end
         return view(lifted_arr, new_inds...)
     end
@@ -321,7 +325,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         empty_pt = _alloc_empty_container_like(pt, size(arr))
         if empty_pt !== nothing
             ph_inds = (any(ax -> first(ax) != 1, axes(empty_pt)) || tind_has_offset) ?
-                _match_offset_view_inds(template, empty_pt, mat_p) : new_inds
+                _match_offset_view_inds(template, empty_pt, orig_mat_p) : new_inds
             placeholder = view(empty_pt, ph_inds...)
             if placeholder isa typeof(template)
                 _register_cyclic_lift_placeholder!(typeof(template), p, placeholder, st)
@@ -339,13 +343,13 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
             delete!(st.active, wkey)
         end
         if any(ax -> first(ax) != 1, axes(lifted_parent)) || tind_has_offset
-            return view(lifted_parent, _match_offset_view_inds(template, lifted_parent, mat_p)...)
+            return view(lifted_parent, _match_offset_view_inds(template, lifted_parent, orig_mat_p)...)
         end
         return view(lifted_parent, new_inds...)
     end
     lifted_parent = _lift_to_dual_p(pt, arr, st)
     if any(ax -> first(ax) != 1, axes(lifted_parent)) || tind_has_offset
-        return view(lifted_parent, _match_offset_view_inds(template, lifted_parent, mat_p)...)
+        return view(lifted_parent, _match_offset_view_inds(template, lifted_parent, orig_mat_p)...)
     end
     return view(lifted_parent, new_inds...)
 end
@@ -585,6 +589,21 @@ function _offset_target_axes(
     return Tuple(target)
 end
 
+_has_non_oneto_axes(a) = any(ax -> !(ax isa Base.OneTo), axes(a))
+
+function _match_idx_axis(i_ax, p_ax)
+    if nameof(typeof(i_ax)) === :IdOffsetRange
+        off = first(p_ax) == 1 ? (first(i_ax) - 1) : (first(p_ax) - 1)
+        return typeof(i_ax).parameters[2] <: Base.OneTo ?
+            typeof(i_ax)(Base.OneTo(length(p_ax)), off) :
+            typeof(i_ax)(1:length(p_ax), off)
+    elseif first(i_ax) != 1 && first(p_ax) == 1
+        return first(i_ax):(first(i_ax) + length(p_ax) - 1)
+    else
+        return i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax
+    end
+end
+
 function _match_offset_view_inds(
         template::SubArray, lifted_parent::AbstractArray, p::AbstractArray
     )
@@ -595,7 +614,8 @@ function _match_offset_view_inds(
     pd = 1
     for d in 1:N
         idx = tinds[d]
-        ax = axes(lifted_parent, min(pd, ndims(lifted_parent)))
+        ax = ndims(lifted_parent) == 0 ? Base.OneTo(1) :
+            axes(lifted_parent, min(pd, ndims(lifted_parent)))
         if idx isa Int
             matched[d] = first(ax)
             pd += 1
@@ -630,7 +650,7 @@ function _match_offset_view_inds(
             p_ax = k <= ndims(p) ? axes(p, k) : i_ax
             k += 1
             if ArrayInterface.can_setindex(idx)
-                t_ax = i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax
+                t_ax = _match_idx_axis(i_ax, p_ax)
                 out_idx = similar(idx, (t_ax,))
                 for (di, v) in zip(eachindex(out_idx), ax)
                     out_idx[di] = v
@@ -655,9 +675,7 @@ function _match_offset_view_inds(
                     target_idx_axes = ntuple(idx_ndims) do j
                         i_ax = axes(idx, j)
                         p_ax = p_axes_slice[j]
-                        (first(i_ax) != 1 && first(p_ax) == 1) ?
-                            (first(i_ax):(first(i_ax) + length(p_ax) - 1)) :
-                            (i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax)
+                        _match_idx_axis(i_ax, p_ax)
                     end
                     out_idx = similar(idx, target_idx_axes)
                     fill!(out_idx, CartesianIndex())
@@ -669,16 +687,14 @@ function _match_offset_view_inds(
                 end
             else
                 tail_coords = ntuple(
-                    j -> first(axes(lifted_parent, min(pd + j, ndims(lifted_parent)))),
+                    j -> ndims(lifted_parent) == 0 ? 1 : first(axes(lifted_parent, min(pd + j, ndims(lifted_parent)))),
                     max(ci_N - 1, 0),
                 )
                 if ArrayInterface.can_setindex(idx)
                     target_idx_axes = ntuple(idx_ndims) do j
                         i_ax = axes(idx, j)
                         p_ax = p_axes_slice[j]
-                        (first(i_ax) != 1 && first(p_ax) == 1) ?
-                            (first(i_ax):(first(i_ax) + length(p_ax) - 1)) :
-                            (i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax)
+                        _match_idx_axis(i_ax, p_ax)
                     end
                     out_idx = similar(idx, target_idx_axes)
                     for (di, v) in zip(eachindex(out_idx), ax)
@@ -706,7 +722,7 @@ function _match_offset_view_inds(
                 target_idx_axes = ntuple(idx_ndims) do j
                     i_ax = axes(idx, j)
                     p_ax = p_axes_slice[j]
-                    i_ax isa Base.OneTo ? Base.OneTo(length(p_ax)) : p_ax
+                    _match_idx_axis(i_ax, p_ax)
                 end
                 out_idx = similar(idx, target_idx_axes)
                 for (di, v) in zip(eachindex(out_idx), ax)
@@ -2128,6 +2144,31 @@ function _lift_tri_sym_hess_parent(
     return _rewrap_lifted_parent(pt, out, st)
 end
 
+function _alloc_banded_like(
+        template::T, m::Int, n::Int, l::Int, u::Int, ::Type{E_t}
+    ) where {T, E_t}
+    tdata = getfield(template, :data)
+    h_out = max(0, l + u + 1)
+    if !(tdata isa SubArray)
+        if size(template) == (m, n) && l == getfield(template, :l) && u == getfield(template, :u) &&
+                isconcretetype(E_t) && E_t <: Number
+            out_sim = similar(template, E_t)
+            out_sim isa T && return out_sim
+        end
+        data_new = similar(tdata, E_t, (h_out, n))
+        return parentmodule(T)._BandedMatrix(data_new, m, l, u)
+    end
+    parent_dims, new_inds = _subarray_shape(tdata, (h_out, n))
+    backing = similar(parent(tdata), E_t, Tuple(parent_dims))
+    base_view = view(backing, new_inds...)
+    has_off = any(idx -> idx isa AbstractArray && _has_non_oneto_axes(idx), tdata.indices) ||
+        any(ax -> first(ax) != 1, axes(backing))
+    data_new = has_off ?
+        view(backing, _match_offset_view_inds(tdata, backing, base_view)...) :
+        base_view
+    return parentmodule(T)._BandedMatrix(data_new, m, l, u)
+end
+
 function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
     if template isa Dual && p isa Real
         if p isa Dual && _same_tag(template, p)
@@ -2366,7 +2407,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         )
     elseif _is_banded_matrix(template) && _is_banded_matrix(p)
         E_t = eltype(T)
-        out = similar(p, E_t)
+        out = _alloc_banded_like(template, size(p, 1), size(p, 2), getfield(p, :l), getfield(p, :u), E_t)
         _register_cyclic_lift_placeholder!(T, p, out, st)
         tdata = getfield(template, :data)
         pdata = getfield(p, :data)
@@ -2416,21 +2457,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 u_out = max(u_out, col - row)
             end
         end
-        out = if same_sz && l_out == l_t && u_out == u_t
-            similar(template, E_t)
-        else
-            h_out = max(0, l_out + u_out + 1)
-            data_new = similar(tdata, E_t, (h_out, n_p))
-            if tdata isa SubArray && !(data_new isa typeof(tdata))
-                backing = Matrix{E_t}(undef, h_out, n_p)
-                if tdata.indices isa Tuple{UnitRange{Int}, UnitRange{Int}}
-                    data_new = view(backing, 1:h_out, 1:n_p)
-                elseif tdata.indices isa Tuple{Base.OneTo{Int}, Base.OneTo{Int}}
-                    data_new = view(backing, Base.OneTo(h_out), Base.OneTo(n_p))
-                end
-            end
-            parentmodule(T)._BandedMatrix(data_new, m_p, l_out, u_out)
-        end
+        out = _alloc_banded_like(template, m_p, n_p, l_out, u_out, E_t)
         _register_cyclic_lift_placeholder!(T, p, out, st)
         odata = getfield(out, :data)
         if isconcretetype(E_t) && E_t <: Number

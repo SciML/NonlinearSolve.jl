@@ -42,17 +42,6 @@ end
 # leaves apart.
 struct StripDual{D} end
 @inline (::StripDual{Dual{Td, Vd, N_d}})(x::Dual{Td}) where {Td, Vd, N_d} = ForwardDiff.value(x)
-@inline function (g::StripDual{Dual{Td, Vd, N_d}})(
-        x::Dual{T_t, V_t, N_t}
-    ) where {Td, Vd, N_d, T_t, V_t, N_t}
-    if V_t <: Dual && _has_dual_tag(Td, V_t)
-        v = g(ForwardDiff.value(x))
-        return Dual{T_t}(
-            v, _make_partials(typeof(v), map(g, Tuple(ForwardDiff.partials(x))))
-        )
-    end
-    return x
-end
 (::StripDual)(x) = x
 
 struct RetagDual{T, D} end
@@ -73,16 +62,9 @@ end
 (::RetagDual)(x) = x
 
 function _strip_leaf_type(
-        g::StripDual{Dual{Td, Vd, N_d}}, ::Type{Dual{T_t, V_t, N_t}},
+        ::StripDual{Dual{Td, Vd, N_d}}, ::Type{Dual{T_t, V_t, N_t}},
     ) where {Td, Vd, N_d, T_t, V_t, N_t}
-    D = Dual{Td, Vd, N_d}
-    T = Dual{T_t, V_t, N_t}
-    _safe_promote_dual(D, T) === D && return typeof(g(zero(T)))
-    T_t === Td && return V_t
-    if V_t <: Dual && _has_dual_tag(Td, V_t)
-        return Dual{T_t, _strip_leaf_type(g, V_t), N_t}
-    end
-    return T
+    return T_t === Td ? V_t : Dual{T_t, V_t, N_t}
 end
 function _retag_leaf_type(g, ::Type{D}, ::Type{T}) where {D <: Dual, T <: Dual}
     return _safe_promote_dual(D, T) === D ? typeof(g(zero(T))) : T
@@ -1071,7 +1053,21 @@ function _is_self_aliasing_array_buf(x, buf)
 end
 
 function _accept_custom_mapped(g, x, out)
-    return typeof(out).name.wrapper === typeof(x).name.wrapper && _strip_tag_cleared(g, out)
+    typeof(out).name.wrapper === typeof(x).name.wrapper || return false
+    _strip_tag_cleared(g, out) || return false
+    if g isa StripDual
+        D = typeof(g).parameters[1]
+        if D <: Dual
+            d_out = _dual_zero(out)
+            if d_out isa Dual
+                return !_has_unstripped_tag(
+                    zero(D), x, out, Base.IdSet{Any}(), Set{Tuple{Any, Any}}(), Any[],
+                    Ref{Any}(nothing), Base.IdDict{Any, Int}(),
+                )
+            end
+        end
+    end
+    return true
 end
 
 function _map_array_partition(g::G, x, state) where {G}
@@ -2137,6 +2133,87 @@ NonlinearSolveBase.nodual_value(x) = _strip_duals(x)
 
 # Whether `stripped` lost the outermost Dual level of `x`. Duals in an object that cannot
 # be rebuilt, such as a field of a user-defined struct, survive stripping.
+function _has_unstripped_wrapped_custom_fields(
+        d_x::Dual, o, s, seen::Base.IdSet{Any},
+        imm_seen::Set{Tuple{Any, Any}}, imm_roots::Vector{Any},
+        slot::Ref{Any}, intern::Base.IdDict{Any, Int},
+    )
+    if s isa Union{
+            SubArray, _TriSymHessWrapper,
+            LinearAlgebra.Transpose, LinearAlgebra.Adjoint,
+            Base.ReshapedArray, PermutedDimsArray,
+        }
+        return (typeof(o).name.wrapper === typeof(s).name.wrapper) ?
+            _has_unstripped_wrapped_custom_fields(
+                d_x, parent(o), parent(s), seen, imm_seen, imm_roots, slot, intern
+            ) : _visit_wrapped_custom_fields(v -> _has_tag_in_container(d_x, v), s)
+    elseif s isa LinearAlgebra.Diagonal
+        return (o isa LinearAlgebra.Diagonal) ?
+            _has_unstripped_wrapped_custom_fields(
+                d_x, o.diag, s.diag, seen, imm_seen, imm_roots, slot, intern
+            ) : _visit_wrapped_custom_fields(v -> _has_tag_in_container(d_x, v), s)
+    elseif s isa Union{LinearAlgebra.Bidiagonal, LinearAlgebra.SymTridiagonal}
+        return (typeof(o).name.wrapper === typeof(s).name.wrapper) ?
+            (
+                _has_unstripped_wrapped_custom_fields(
+                    d_x, o.dv, s.dv, seen, imm_seen, imm_roots, slot, intern
+                ) ||
+                _has_unstripped_wrapped_custom_fields(
+                    d_x, o.ev, s.ev, seen, imm_seen, imm_roots, slot, intern
+                )
+            ) : _visit_wrapped_custom_fields(v -> _has_tag_in_container(d_x, v), s)
+    elseif s isa LinearAlgebra.Tridiagonal
+        return (o isa LinearAlgebra.Tridiagonal) ?
+            (
+                _has_unstripped_wrapped_custom_fields(
+                    d_x, o.dl, s.dl, seen, imm_seen, imm_roots, slot, intern
+                ) ||
+                _has_unstripped_wrapped_custom_fields(
+                    d_x, o.d, s.d, seen, imm_seen, imm_roots, slot, intern
+                ) ||
+                _has_unstripped_wrapped_custom_fields(
+                    d_x, o.du, s.du, seen, imm_seen, imm_roots, slot, intern
+                )
+            ) : _visit_wrapped_custom_fields(v -> _has_tag_in_container(d_x, v), s)
+    elseif _is_banded_matrix(s)
+        return _is_banded_matrix(o) ?
+            _has_unstripped_wrapped_custom_fields(
+                d_x, getfield(o, :data), getfield(s, :data),
+                seen, imm_seen, imm_roots, slot, intern,
+            ) : _visit_wrapped_custom_fields(v -> _has_tag_in_container(d_x, v), s)
+    elseif (s isa AbstractMatrix && _is_sparse_csc(s)) ||
+            (s isa AbstractVector && _is_sparse_vec(s))
+        same_sp = (s isa AbstractMatrix && o isa AbstractMatrix && _is_sparse_csc(o)) ||
+            (s isa AbstractVector && o isa AbstractVector && _is_sparse_vec(o))
+        return same_sp ?
+            _has_unstripped_wrapped_custom_fields(
+                d_x, getfield(o, :nzval), getfield(s, :nzval),
+                seen, imm_seen, imm_roots, slot, intern,
+            ) : _visit_wrapped_custom_fields(v -> _has_tag_in_container(d_x, v), s)
+    elseif nameof(typeof(s)) === :OffsetArray && hasfield(typeof(s), :parent)
+        return (nameof(typeof(o)) === :OffsetArray && hasfield(typeof(o), :parent)) ?
+            _has_unstripped_wrapped_custom_fields(
+                d_x, getfield(o, :parent), getfield(s, :parent),
+                seen, imm_seen, imm_roots, slot, intern,
+            ) : _visit_wrapped_custom_fields(v -> _has_tag_in_container(d_x, v), s)
+    elseif s isa AbstractArray && !_is_builtin_array(s) && !_is_structured_array(s)
+        s === o && return _has_tag_in_container(d_x, s)
+        same_w = typeof(o).name.wrapper === typeof(s).name.wrapper
+        for i in 1:fieldcount(typeof(s))
+            isdefined(s, i) || continue
+            if same_w && isdefined(o, i)
+                _has_unstripped_tag(
+                    d_x, getfield(o, i), getfield(s, i),
+                    seen, imm_seen, imm_roots, slot, intern,
+                ) && return true
+            else
+                _has_tag_in_container(d_x, getfield(s, i)) && return true
+            end
+        end
+    end
+    return false
+end
+
 function _has_unstripped_tag(
         d_x::Dual, o, s, seen::Base.IdSet{Any},
         imm_seen::Set{Tuple{Any, Any}}, imm_roots::Vector{Any},
@@ -2253,7 +2330,9 @@ function _has_unstripped_tag(
                 _has_tag_in_container(d_x, vs) && return true
             end
         end
-        return false
+        return _has_unstripped_wrapped_custom_fields(
+            d_x, po, ps, seen, imm_seen, imm_roots, slot, intern
+        )
     elseif s isa AbstractMatrix && _is_sparse_csc(s)
         return (o isa AbstractMatrix && _is_sparse_csc(o)) ?
             _has_unstripped_tag(d_x, getfield(o, :nzval), getfield(s, :nzval), seen, imm_seen, imm_roots, slot, intern) :
@@ -2279,7 +2358,9 @@ function _has_unstripped_tag(
                 _has_tag_in_container(d_x, ds[drs, j]) && return true
             end
         end
-        return false
+        return _has_unstripped_wrapped_custom_fields(
+            d_x, do_, ds, seen, imm_seen, imm_roots, slot, intern
+        )
     elseif s isa SubArray
         if o isa SubArray && size(o) == size(s)
             for (io, is_) in zip(eachindex(o), eachindex(s))
@@ -2292,7 +2373,9 @@ function _has_unstripped_tag(
                     _has_tag_in_container(d_x, vs) && return true
                 end
             end
-            return false
+            return _has_unstripped_wrapped_custom_fields(
+                d_x, parent(o), parent(s), seen, imm_seen, imm_roots, slot, intern
+            )
         end
         return _has_tag_in_container(d_x, s)
     elseif s isa Union{LinearAlgebra.Diagonal, LinearAlgebra.Bidiagonal, LinearAlgebra.Tridiagonal, LinearAlgebra.SymTridiagonal, LinearAlgebra.Adjoint, LinearAlgebra.Transpose, Base.ReshapedArray, PermutedDimsArray}
@@ -2491,6 +2574,10 @@ function _collect_dual_types!(
                 _collect_dual_types!(nz[ptr], out, seen, imm_seen, imm_roots, slot, intern)
             end
         end
+        _visit_wrapped_custom_fields(sp) do v
+            _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
+            return false
+        end
     elseif x isa SubArray && _is_1d_sparse_vec_view(x)
         sv = parent(x)
         idx = x.indices[1]
@@ -2501,6 +2588,10 @@ function _collect_dual_types!(
             (idx isa Colon || row in idx) || continue
             isassigned(nz, ptr) || continue
             _collect_dual_types!(nz[ptr], out, seen, imm_seen, imm_roots, slot, intern)
+        end
+        _visit_wrapped_custom_fields(sv) do v
+            _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
+            return false
         end
     elseif x isa _TriSymHessWrapper
         _visit_tri_sym_hess(x) do v
@@ -2518,6 +2609,10 @@ function _collect_dual_types!(
                 isassigned(data, dr, j) || continue
                 _collect_dual_types!(data[dr, j], out, seen, imm_seen, imm_roots, slot, intern)
             end
+        end
+        _visit_wrapped_custom_fields(data) do v
+            _collect_dual_types!(v, out, seen, imm_seen, imm_roots, slot, intern)
+            return false
         end
     elseif x isa SubArray && (
             parent(x) isa _LAStructuredParent || _is_banded_matrix(parent(x)) ||
