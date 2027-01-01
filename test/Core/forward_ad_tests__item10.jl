@@ -1926,3 +1926,60 @@ end
     e_res = FDExt_r52._collapse_ci0_output(v_empty_ci0, Matrix{Float64}(undef, 0, 2), [1, 2])
     @test size(e_res) == (1, 2)
 end
+
+
+struct _R53UnstripBox{X}
+    x::X
+end
+
+@testset "R53 regressions" begin
+    # P0-1: same-tag nested Dual alongside shallower unstrippable struct
+    f53(u, p) = u^2 - (p.a + p.box.x)
+    Tstd53 = typeof(ForwardDiff.Tag(sin, Float64))
+    p53 = (
+        a = ForwardDiff.Dual{Tstd53}(
+            ForwardDiff.Dual{Tstd53}(2.0, 1.0), ForwardDiff.Dual{Tstd53}(3.0, 0.0)
+        ),
+        box = _R53UnstripBox(ForwardDiff.Dual{Tstd53}(5.0, 7.0)),
+    )
+    ref53 = sqrt(p53.a + p53.box.x)
+    sol53_nl = solve(NonlinearProblem(f53, 2.5, p53), NewtonRaphson())
+    @test ForwardDiff.value(ForwardDiff.value(sol53_nl.u)) ≈
+        ForwardDiff.value(ForwardDiff.value(ref53)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(sol53_nl.u), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ref53), 1) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(sol53_nl.u, 1)) ≈
+        ForwardDiff.value(ForwardDiff.partials(ref53, 1)) atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(sol53_nl.u, 1), 1) ≈
+        ForwardDiff.partials(ForwardDiff.partials(ref53, 1), 1) atol = 1.0e-10
+
+    # P0-3: repeated CI{0} SubArray over non-concrete Array rejects distinct values
+    arr_any53 = Any[ForwardDiff.Dual{:r53_ci}(4.0, 1.0)]
+    v_ci0_53 = view(arr_any53, 1:1, fill(CartesianIndex(), 2))
+    c_ci0_53 = init(
+        NonlinearProblem((u, p) -> [u[1]^2 - p[1, 1]], [1.5], v_ci0_53),
+        NewtonRaphson(),
+    )
+    @test_throws ArgumentError reinit!(c_ci0_53; p = Any[4.0 9.0])
+    reinit!(c_ci0_53; p = Any[9.0 9.0])
+    @test ForwardDiff.value(solve!(c_ci0_53).u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P1-1: _collapse_ci0_output handles #undef safely and symmetrically
+    arr_undef53 = Vector{Any}(undef, 3)
+    arr_undef53[1] = ForwardDiff.Dual{:r53_t}(4.0, 1.0)
+    arr_undef53[3] = ForwardDiff.Dual{:r53_other}(99.0, 1.0)
+    v_undef53 = view(arr_undef53, 1:2, fill(CartesianIndex(), 2))
+    s_undef53 = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p[1, 1]], [1.5], v_undef53),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(s_undef53)
+    @test ForwardDiff.value(s_undef53.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_undef53.u[1], 1) ≈ 0.25 atol = 1.0e-10
+    FDExt_r53 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    m_mix1 = Matrix{Any}(undef, 1, 2); m_mix1[1, 1] = 3.0
+    m_mix2 = Matrix{Any}(undef, 1, 2); m_mix2[1, 2] = 3.0
+    v_mix53 = view(Any[1.0], 1:1, fill(CartesianIndex(), 2))
+    @test_throws ArgumentError FDExt_r53._collapse_ci0_output(v_mix53, m_mix1, [1])
+    @test_throws ArgumentError FDExt_r53._collapse_ci0_output(v_mix53, m_mix2, [1])
+end

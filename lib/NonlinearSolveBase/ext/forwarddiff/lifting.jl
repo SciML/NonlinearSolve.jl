@@ -127,7 +127,10 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
                 (_dual_type(E_pp0) === Nothing || _dual_type(E_pp0) === _dual_type(E_pt0)) &&
                 (!(isconcretetype(E_pt0) && E_pt0 <: Number) || E_pp0 <: Real || E_pt0 <: Complex)
         ) || (same_la_wrapper && size(p) == size(pp0))
-        if (same_la_wrapper || (same_inds && !(pt0 isa _LAStructuredParent))) && pp0_safe && (
+        same_offset = any(ax -> first(ax) != 1, axes(pt0)) ==
+            any(ax -> first(ax) != 1, axes(pp0))
+        if same_offset && (same_la_wrapper || (same_inds && !(pt0 isa _LAStructuredParent))) &&
+                pp0_safe && (
                 (isconcretetype(E_pt0) && E_pt0 <: Number) || (
                     typeof(_dual_zero(pt0)) === typeof(_dual_zero(template)) &&
                         size(pp0) == size(pt0) && p.indices == template.indices
@@ -139,12 +142,13 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
                     length(p.indices) == length(template.indices) &&
                     all(map(==, p.indices, template.indices))
                 ) ? template.indices : p.indices
-            return view(lifted_p, use_inds...)
+            checkbounds(Bool, lifted_p, use_inds...) && return view(lifted_p, use_inds...)
         end
     end
     parent_dims, new_inds = _subarray_shape(template, size(p))
     pt = parent(template)
     if pt isa Array && !(isconcretetype(eltype(pt)) && eltype(pt) <: Number)
+        collapsed_p = _collapse_ci0_output(template, p, parent_dims)
         out_parent = Array{eltype(pt)}(undef, parent_dims...)
         use_arr_inds = any(idx -> any(ax -> first(ax) != 1, axes(idx)), template.indices) ?
             _match_offset_view_inds(template, out_parent, p) : new_inds
@@ -159,12 +163,24 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
                 st.imm_memo[(typeof(template), imm_key)] = out
             end
         end
-        same_size = size(template) == size(p)
-        t_iters = same_size ? eachindex(template) : Iterators.repeated(firstindex(template))
-        for (idx_t, idx_out, idx_p) in zip(t_iters, eachindex(out), eachindex(p))
-            isassigned(p, idx_p) || continue
-            has_pos = same_size && isassigned(template, idx_t)
-            out[idx_out] = _lift_array_elem(template, idx_t, has_pos, p[idx_p], eltype(pt), st)
+        if collapsed_p !== p
+            same_psize = size(pt) == size(out_parent)
+            t_iters = same_psize ? eachindex(pt) : Iterators.repeated(firstindex(pt))
+            for (idx_t, idx_d, idx_p) in zip(t_iters, eachindex(out_parent), eachindex(collapsed_p))
+                isassigned(collapsed_p, idx_p) || continue
+                has_pos = same_psize && isassigned(pt, idx_t)
+                out_parent[idx_d] = _lift_array_elem(
+                    pt, idx_t, has_pos, collapsed_p[idx_p], eltype(pt), st
+                )
+            end
+        else
+            same_size = size(template) == size(p)
+            t_iters = same_size ? eachindex(template) : Iterators.repeated(firstindex(template))
+            for (idx_t, idx_out, idx_p) in zip(t_iters, eachindex(out), eachindex(p))
+                isassigned(p, idx_p) || continue
+                has_pos = same_size && isassigned(template, idx_t)
+                out[idx_out] = _lift_array_elem(template, idx_t, has_pos, p[idx_p], eltype(pt), st)
+            end
         end
         return out
     end
@@ -2337,17 +2353,17 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         m_p, n_p = size(p)
         same_sz = size(template) == size(p)
         l_out, u_out = l_t, u_t
-        for j in 1:n_p, i in 1:m_p
+        for (col, j) in enumerate(axes(p, 2)), (row, i) in enumerate(axes(p, 1))
             st_p, pv = _safe_stored_entry(p, i, j)
             if st_p == Int8(1) || (st_p == Int8(2) && !(pv isa Number && iszero(pv)))
-                l_out = max(l_out, i - j)
-                u_out = max(u_out, j - i)
+                l_out = max(l_out, row - col)
+                u_out = max(u_out, col - row)
             end
         end
         out = if same_sz && l_out == l_t && u_out == u_t
             similar(template, E_t)
         else
-            data_new = similar(tdata, E_t, (l_out + u_out + 1, n_p))
+            data_new = similar(tdata, E_t, (max(0, l_out + u_out + 1), n_p))
             parentmodule(T)._BandedMatrix(data_new, m_p, l_out, u_out)
         end
         _register_cyclic_lift_placeholder!(T, p, out, st)
@@ -2355,24 +2371,26 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         if isconcretetype(E_t) && E_t <: Number
             fill!(odata, zero(E_t))
         end
-        for j in 1:n_p
-            for i in max(1, j - u_out):min(m_p, j + l_out)
+        p_r0 = first(axes(p, 1))
+        for (col, j) in enumerate(axes(p, 2))
+            for row in max(1, col - u_out):min(m_p, col + l_out)
+                i = p_r0 + row - 1
                 st_p, pv = _safe_stored_entry(p, i, j)
                 st_p == Int8(-1) && continue
                 pv_val = st_p == Int8(0) ? zero(Float64) : (st_p == Int8(1) ? 1 : pv)
-                dr_o = u_out + i - j + 1
-                if same_sz && max(1, j - u_t) <= i <= min(m_t, j + l_t)
-                    dr_t = u_t + i - j + 1
-                    if isassigned(tdata, dr_t, j)
-                        tv = tdata[dr_t, j]
-                        odata[dr_o, j] = (
+                dr_o = u_out + row - col + 1
+                if same_sz && max(1, col - u_t) <= row <= min(m_t, col + l_t)
+                    dr_t = u_t + row - col + 1
+                    if isassigned(tdata, dr_t, col)
+                        tv = tdata[dr_t, col]
+                        odata[dr_o, col] = (
                                 pv_val isa typeof(tv) || _lift_compatible(tv, pv_val)
                             ) ? _lift_to_dual_p(tv, pv_val, st) :
                             _convert_leaf_target(E_t, pv_val)
                         continue
                     end
                 end
-                odata[dr_o, j] = _convert_leaf_target(E_t, pv_val)
+                odata[dr_o, col] = _convert_leaf_target(E_t, pv_val)
             end
         end
         return out
