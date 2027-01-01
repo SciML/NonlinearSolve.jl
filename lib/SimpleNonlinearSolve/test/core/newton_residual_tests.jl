@@ -1,5 +1,5 @@
 using LinearAlgebra: I, norm
-using NonlinearSolveBase: AbsNormSafeBestTerminationMode, RelNormSafeBestTerminationMode
+using NonlinearSolveBase: AbsNormSafeBestTerminationMode, RelNormSafeBestTerminationMode, get_tolerance
 using SciMLBase: NonlinearFunction, NonlinearLeastSquaresProblem, NonlinearProblem, ReturnCode
 using SimpleNonlinearSolve: SimpleNewtonRaphson, solve
 using StaticArrays: SVector
@@ -194,13 +194,29 @@ end
     end
 end
 
-@testset "Complex SafeBest default tolerances" begin
-    for T in (ComplexF32, ComplexF64)
-        z, p = T(1, 2), T(2, 3)
+struct WrappedScalar <: Number
+    value::Float64
+    WrappedScalar(x::Real) = new(x)
+end
+Base.real(x::WrappedScalar) = x.value
+Base.abs(x::WrappedScalar) = abs(x.value)
+Base.:+(x::WrappedScalar, y::WrappedScalar) = WrappedScalar(x.value + y.value)
+Base.:-(x::WrappedScalar, y::WrappedScalar) = WrappedScalar(x.value - y.value)
+Base.:\(x::Union{Bool, WrappedScalar}, y::WrappedScalar) = WrappedScalar(real(x) \ y.value)
+
+@testset "Real SafeBest default tolerances" begin
+    for (z, p) in (
+            (ComplexF32(1, 2), ComplexF32(2, 3)),
+            (ComplexF64(1, 2), ComplexF64(2, 3)),
+            (WrappedScalar(1), WrappedScalar(2)),
+        )
         for (u0, root, jac, n) in (
                 (z, p, (u, p) -> one(u), abs),
                 (SVector(z), SVector(p), (u, p) -> I, Base.Fix1(maximum, abs)),
             )
+            T = eltype(u0)
+            default = eps(real(T))^real(T)(0.8)
+            @test get_tolerance(u0, nothing, T) === get_tolerance(u0, default, T) === default
             prob = NonlinearProblem(NonlinearFunction((u, p) -> u - p; jac), u0, root)
             for mode in (AbsNormSafeBestTerminationMode(n), RelNormSafeBestTerminationMode(n))
                 @testset "$(typeof(u0)) $(nameof(typeof(mode))) $tols" for tols in (
