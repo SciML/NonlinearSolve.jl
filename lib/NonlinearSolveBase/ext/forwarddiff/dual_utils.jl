@@ -277,11 +277,17 @@ end
 #   - `_UnorderableDual` if statically containing mutually unorderable Dual tags
 #   - a concrete `Dual` subtype if every instance carries that promoted Dual type
 #   - `Any` if untyped storage or a union hides the answer
+function _is_concrete_dual_type(@nospecialize(T))
+    isconcretetype(T) && T <: Dual || return false
+    V = T.parameters[2]
+    return V <: Dual ? _is_concrete_dual_type(V) : isconcretetype(V)
+end
+
 function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
     # `Union{}`, the `eltype` of some empty arrays, is a subtype of `Dual`.
     T === Union{} && return Nothing
     T === Core.SimpleVector && return Any
-    T <: Dual && return isconcretetype(T) ? T : Any
+    T <: Dual && return _is_concrete_dual_type(T) ? T : Any
     T <: Union{
         Type, Module, _StrippedIntervalF, ForwardDiff.AbstractConfig,
     } && return Nothing

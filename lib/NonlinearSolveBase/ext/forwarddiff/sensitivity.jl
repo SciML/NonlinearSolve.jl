@@ -57,7 +57,7 @@ function _nullspace_projection(Jᵤ::AbstractMatrix{<:Dual}, Jᵤ_U0, U0ₚ)
             (scale .* Ur') * Array(Jᵤ)
         end
     end
-    T = promote_type(eltype(Jr), eltype(U0ₚ))
+    T = _safe_promote_val_type(eltype(Jr), eltype(U0ₚ))
     K = zeros(T, n + r, n + r)
     for i in 1:n
         K[i, i] = one(T)
@@ -75,11 +75,23 @@ function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N
     U0ₚ = hcat(ntuple(j -> vec(map(x -> _partial_for_tag(d, x, j), u0)), Val(N))...)
     nU0 = _dual_leaf_norm(U0ₚ)
     iszero(nU0) && return z
+    E_j = eltype(Jᵤ)
+    E_u = eltype(U0ₚ)
+    if E_j !== E_u && (E_j <: Dual || E_u <: Dual)
+        E_c = _safe_promote_val_type(E_j, E_u)
+        Jᵤ = E_j === E_c ? Jᵤ : map(_ConvertEltype{E_c}(), Jᵤ)
+        U0ₚ = E_u === E_c ? U0ₚ : map(_ConvertEltype{E_c}(), U0ₚ)
+    end
     Jᵤ_U0 = Jᵤ * U0ₚ
     corr = iszero(Jᵤ_U0) ? U0ₚ : _nullspace_projection(Jᵤ, Jᵤ_U0, U0ₚ)
     corr === nothing && return z
     tol = sqrt(eps(float(real(_strip_all_duals(zero(eltype(corr)))))))
     if _dual_leaf_norm(corr) > tol * nU0
+        if eltype(z) !== eltype(corr) && (eltype(z) <: Dual || eltype(corr) <: Dual)
+            E_z = _safe_promote_val_type(eltype(z), eltype(corr))
+            z = eltype(z) === E_z ? z : map(_ConvertEltype{E_z}(), z)
+            corr = eltype(corr) === E_z ? corr : map(_ConvertEltype{E_z}(), corr)
+        end
         return z - corr
     end
     return z
@@ -140,11 +152,26 @@ _dual_tag(::Dual{T}) where {T} = T
 _dual_npartials(::Dual{T, V, N}) where {T, V, N} = N
 _dual_npartials_val(::Dual{T, V, N}) where {T, V, N} = Val(N)
 
+@inline function _safe_promote_val_type(::Type{A}, ::Type{B}) where {A, B}
+    if A <: Complex || B <: Complex
+        return Complex{_safe_promote_val_type(real(A), real(B))}
+    end
+    if A <: Dual && B <: Dual
+        P = _safe_promote_dual(A, B)
+        return P === _UnorderableDual ? promote_type(A, B) : P
+    elseif A <: Dual
+        return _promote_nondual_with_dual(B, A)
+    elseif B <: Dual
+        return _promote_nondual_with_dual(A, B)
+    end
+    return promote_type(A, B)
+end
+
 @inline function _retag_value_type(::Type{V_work}, ::Type{U_el}, d_vp, san) where {V_work, U_el}
-    V0 = U_el <: Dual ? (V_work <: Dual ? promote_type(V_work, U_el) : U_el) : V_work
+    V0 = U_el <: Dual ? (V_work <: Dual ? _safe_promote_val_type(V_work, U_el) : U_el) : V_work
     d_vp isa Dual || return V0
     d_vp_work = san === nothing ? d_vp : san(d_vp)
-    return V0 <: Dual ? promote_type(V0, typeof(d_vp_work)) : typeof(d_vp_work)
+    return V0 <: Dual ? _safe_promote_val_type(V0, typeof(d_vp_work)) : typeof(d_vp_work)
 end
 
 @inline function _zero_retag_dual(::Type{T_retag}, ::Type{V_tag}, ::Val{N}) where {T_retag, V_tag, N}
@@ -201,6 +228,9 @@ function _root_partials(
         values_p_work = values_p
     end
     V_tag = _retag_value_type(V_work, eltype(u_work), d_vp, san)
+    V_retag = need_san ? _retag_value_type(V, eltype(u), d_vp, nothing) : V_tag
+    D_retag = V_retag === V ? typeof(d) :
+        Dual{typeof(d).parameters[1], V_retag, _dual_npartials(d)}
     has_dual_bounds = has_bounds && (d_lb isa Dual || d_ub isa Dual)
     use_projected_vjp = ad_prob isa NonlinearLeastSquaresProblem || has_bounds
     if use_projected_vjp
@@ -211,7 +241,7 @@ function _root_partials(
             NonlinearLeastSquaresProblem(ad_prob.f, ad_prob.u0, ad_prob.p; lb = lb_u, ub = ub_u)
         fn_u = NonlinearSolveBase.nlls_generate_vjp_function(vjp_prob_u, sol, u_work)
         T_retag = _safe_retag_type(fn_u, V_tag)
-        retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}(san) : RetagDual{T_retag, typeof(d)}()
+        retag = need_san ? _SanitizeAndRetag{T_retag, D_retag}(san) : RetagDual{T_retag, D_retag}()
         if has_dual_bounds
             lb_raw = ad_prob.lb
             ub_raw = ad_prob.ub
@@ -234,13 +264,13 @@ function _root_partials(
         fn_u = ad_prob.f
         fn_p = ad_prob.f
         T_retag = _safe_retag_type(fn_u, V_tag)
-        retag = need_san ? _SanitizeAndRetag{T_retag, typeof(d)}(san) : RetagDual{T_retag, typeof(d)}()
+        retag = need_san ? _SanitizeAndRetag{T_retag, D_retag}(san) : RetagDual{T_retag, D_retag}()
     end
     dual = V_tag === V_work ? retag(d) :
         _zero_retag_dual(T_retag, V_tag, _dual_npartials_val(d))
     dual_p = _has_tag_in_container(d, p) ? (GC.@preserve p _map_duals(retag, p)) : values_p_work
     resid = if SciMLBase.isinplace(ad_prob)
-        du = Utils.safe_similar(u_work, promote_type(eltype(u_work), typeof(dual)))
+        du = Utils.safe_similar(u_work, _safe_promote_val_type(eltype(u_work), typeof(dual)))
         fn_p(du, u_work, dual_p)
         du
     else

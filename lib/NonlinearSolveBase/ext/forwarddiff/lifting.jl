@@ -865,7 +865,7 @@ function _alloc_empty_container_like(pt, dims::Tuple)
         arr_p = _alloc_empty_container_like(parent(pt), Tuple(parent_dims))
         arr_p === nothing && return nothing
         out = if any(ax -> first(ax) != 1, axes(arr_p)) ||
-                any(idx -> any(ax -> first(ax) != 1, axes(idx)), pt.indices)
+                any(idx -> idx isa AbstractArray && _has_non_oneto_axes(idx), pt.indices)
             try
                 view(arr_p, _match_offset_view_inds(pt, arr_p, Array{Int}(undef, dims...))...)
             catch
@@ -2433,10 +2433,22 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         )
     elseif _is_banded_matrix(template) && _is_banded_matrix(p)
         E_t = eltype(T)
-        out = _alloc_banded_like(template, size(p, 1), size(p, 2), getfield(p, :l), getfield(p, :u), E_t)
-        _register_cyclic_lift_placeholder!(T, p, out, st)
         tdata = getfield(template, :data)
         pdata = getfield(p, :data)
+        is_custom_data = !(
+            _is_builtin_array(tdata) || _is_dense_offset_array(tdata) ||
+                (tdata isa SubArray && _is_dense_subarray_parent(parent(tdata)))
+        )
+        if is_custom_data
+            lifted_data = _lift_to_dual_p(tdata, pdata, st)
+            out_c = parentmodule(T)._BandedMatrix(
+                lifted_data, size(p, 1), getfield(p, :l), getfield(p, :u)
+            )
+            _register_cyclic_lift_placeholder!(T, p, out_c, st)
+            return out_c
+        end
+        out = _alloc_banded_like(template, size(p, 1), size(p, 2), getfield(p, :l), getfield(p, :u), E_t)
+        _register_cyclic_lift_placeholder!(T, p, out, st)
         odata = getfield(out, :data)
         if isconcretetype(E_t) && E_t <: Number
             fill!(odata, zero(E_t))
@@ -2865,7 +2877,7 @@ end
 
 _convert_u0_eltype(::Type{D}, u0::Number) where {D} = _convert_dual_leaf(D, u0)
 _convert_u0_eltype(::Type{D}, u0::AbstractArray{D}) where {D} = u0
-_convert_u0_eltype(::Type{D}, u0::AbstractArray) where {D} = map(_ConvertEltype{D}(), u0)
+_convert_u0_eltype(::Type{D}, u0::AbstractArray) where {D} = _safe_map_convert(D, u0)
 _convert_u0_eltype(::Type, u0) = u0
 
 function _lift_u0_to_dual(u0, d::Dual, copy_alias::Bool = false)
@@ -2907,7 +2919,7 @@ function _coerce_prob_u0(target::T, u0) where {T}
                 eltype(u0_clean) <: Union{Dual, Complex{<:Dual}} ||
                     !isconcretetype(eltype(u0_clean))
             )
-            mapped = map(_ConvertEltype{eltype(T)}(), u0_clean)
+            mapped = _safe_map_convert(eltype(T), u0_clean)
             return mapped isa T ? mapped : convert(T, mapped)
         end
         return convert(T, u0_clean)

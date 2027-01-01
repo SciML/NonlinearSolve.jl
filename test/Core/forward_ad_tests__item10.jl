@@ -2433,3 +2433,162 @@ struct _R56TagB end
         @test ForwardDiff.value(s_sv56.u[1]) ≈ 3.0 atol = 1.0e-10
     end
 end
+
+struct _R57ImmMat{T} <: AbstractMatrix{T}
+    mat::Matrix{T}
+end
+Base.size(a::_R57ImmMat) = size(a.mat)
+Base.getindex(a::_R57ImmMat, i::Int, j::Int) = a.mat[i, j]
+Base.setindex!(a::_R57ImmMat, v, i::Int, j::Int) = (a.mat[i, j] = v)
+Base.map(f, a::_R57ImmMat) = _R57ImmMat(map(f, a.mat))
+
+mutable struct _R57MutMat{T} <: AbstractMatrix{T}
+    mat::Matrix{T}
+end
+Base.size(a::_R57MutMat) = size(a.mat)
+Base.getindex(a::_R57MutMat, i::Int, j::Int) = a.mat[i, j]
+Base.setindex!(a::_R57MutMat, v, i::Int, j::Int) = (a.mat[i, j] = v)
+Base.map(f, a::_R57MutMat) = _R57MutMat(map(f, a.mat))
+
+mutable struct _R57SciMLDict{K, V} <: AbstractDict{K, V}
+    d::Dict{K, V}
+end
+Base.iterate(x::_R57SciMLDict, s...) = iterate(x.d, s...)
+Base.length(x::_R57SciMLDict) = length(x.d)
+Base.getindex(x::_R57SciMLDict, k) = x.d[k]
+Base.setindex!(x::_R57SciMLDict, v, k) = (x.d[k] = v)
+Base.empty(::_R57SciMLDict, ::Type{K}, ::Type{V}) where {K, V} = _R57SciMLDict(Dict{K, V}())
+SciMLStructures.isscimlstructure(::_R57SciMLDict) = true
+
+struct _R57TagE end
+struct _R57TagL end
+
+@testset "R57 regressions" begin
+    FDExt_r57 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+
+    # P0-1: _map_sciml must not poison memo on speculative no-op fallback
+    Te57 = typeof(ForwardDiff.Tag(_R57TagE(), Float64))
+    Tl57 = typeof(ForwardDiff.Tag(_R57TagL(), Float64))
+    Dp57 = promote_type(ForwardDiff.Dual{Te57, Float64, 1}, ForwardDiff.Dual{Tl57, Float64, 1})
+    To57 = Dp57.parameters[1]
+    Ti57 = To57 === Tl57 ? Te57 : Tl57
+    Do1_57 = ForwardDiff.Dual{To57, Float64, 1}
+    d57 = Do1_57(4.0, ForwardDiff.Partials((1.0,)))
+
+    for (p57, f57) in (
+            ((a = _R57ImmMat(fill(d57, 1, 2)), b = 1.0), (u, p) -> [u[1]^2 - p.a[1, 1]]),
+            ((a = _R57MutMat(fill(d57, 1, 2)), b = 1.0), (u, p) -> [u[1]^2 - p.a[1, 1]]),
+            ((a = _R57SciMLDict(Dict(:x => d57)), b = 1.0), (u, p) -> [u[1]^2 - p.a[:x]]),
+        )
+        @test FDExt_r57._is_stripped(p57, FDExt_r57._strip_duals(p57))
+        s57 = solve(NonlinearProblem(f57, [2.0], p57), Broyden())
+        @test ForwardDiff.value(s57.u[1]) ≈ 2.0 atol = 1.0e-10
+        @test ForwardDiff.partials(s57.u[1], 1) ≈ 0.25 atol = 1.0e-10
+    end
+
+    # P0-3: RetagDual and _SanitizeAndRetag widen nested inner N=0 Duals
+    Di2_57 = ForwardDiff.Dual{Ti57, Float64, 2}
+    Di0_57 = ForwardDiff.Dual{Ti57, Float64, 0}
+    Do1_i2_57 = ForwardDiff.Dual{To57, Di2_57, 1}
+    Do1_i0_57 = ForwardDiff.Dual{To57, Di0_57, 1}
+    a57 = Do1_i2_57(
+        Di2_57(2.0, ForwardDiff.Partials((1.0, 2.0))),
+        ForwardDiff.Partials((Di2_57(3.0, ForwardDiff.Partials((0.5, 0.25))),)),
+    )
+    b57 = Do1_i0_57(
+        Di0_57(5.0, ForwardDiff.Partials{0, Float64}(())),
+        ForwardDiff.Partials((Di0_57(7.0, ForwardDiff.Partials{0, Float64}(())),)),
+    )
+    s_rt57 = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.a, u[2]^2 - p.b], [2.0, 2.5], (a = a57, b = b57)),
+        Broyden(),
+    )
+    @test SciMLBase.successful_retcode(s_rt57)
+    @test ForwardDiff.value(ForwardDiff.value(s_rt57.u[1])) ≈ sqrt(2.0) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.value(s_rt57.u[2])) ≈ sqrt(5.0) atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s_rt57.u[2], 1)) ≈ 7.0 / (2 * sqrt(5.0)) atol = 1.0e-10
+
+    # Symbol-tag variant (_SanitizeAndRetag)
+    Ds_i2_57 = ForwardDiff.Dual{:so57, ForwardDiff.Dual{:si57, Float64, 2}, 1}
+    Ds_i0_57 = ForwardDiff.Dual{:so57, ForwardDiff.Dual{:si57, Float64, 0}, 1}
+    as57 = Ds_i2_57(
+        ForwardDiff.Dual{:si57}(2.0, ForwardDiff.Partials((1.0, 2.0))),
+        ForwardDiff.Partials((ForwardDiff.Dual{:si57}(3.0, ForwardDiff.Partials((0.5, 0.25))),)),
+    )
+    bs57 = Ds_i0_57(
+        ForwardDiff.Dual{:si57}(5.0, ForwardDiff.Partials{0, Float64}(())),
+        ForwardDiff.Partials((ForwardDiff.Dual{:si57}(7.0, ForwardDiff.Partials{0, Float64}(())),)),
+    )
+    s_sym57 = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.a, u[2]^2 - p.b], [2.0, 2.5], (a = as57, b = bs57)),
+        Broyden(),
+    )
+    @test SciMLBase.successful_retcode(s_sym57)
+    @test ForwardDiff.value(ForwardDiff.value(s_sym57.u[2])) ≈ sqrt(5.0) atol = 1.0e-10
+
+    # P0-4: sensitivity.jl safe promote and inner N=0 widening
+    a0_57 = Do1_i0_57(
+        Di0_57(4.0, ForwardDiff.Partials{0, Float64}(())),
+        ForwardDiff.Partials((Di0_57(1.0, ForwardDiff.Partials{0, Float64}(())),)),
+    )
+    s_p04a = solve(
+        NonlinearProblem(
+            (u, p) -> [u[1]^2 - p.a],
+            [Di2_57(2.0, ForwardDiff.Partials((1.0, 0.0)))],
+            (a = a0_57,),
+        ),
+        Broyden(),
+    )
+    @test SciMLBase.successful_retcode(s_p04a)
+    @test ForwardDiff.value(ForwardDiff.value(s_p04a.u[1])) ≈ 2.0 atol = 1.0e-10
+
+    a2_57 = Do1_i2_57(
+        Di2_57(4.0, ForwardDiff.Partials((1.0, 2.0))),
+        ForwardDiff.Partials((Di2_57(1.0, ForwardDiff.Partials((0.0, 0.0))),)),
+    )
+    u0_a57 = Do1_i0_57(
+        Di0_57(2.0, ForwardDiff.Partials{0, Float64}(())),
+        ForwardDiff.Partials((Di0_57(1.0, ForwardDiff.Partials{0, Float64}(())),)),
+    )
+    u0_b57 = Do1_i0_57(
+        Di0_57(1.0, ForwardDiff.Partials{0, Float64}(())),
+        ForwardDiff.Partials((Di0_57(1.0, ForwardDiff.Partials{0, Float64}(())),)),
+    )
+    s_p04b = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.a, zero(u[2])], [u0_a57, u0_b57], (a = a2_57,)),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(s_p04b)
+    @test ForwardDiff.value(ForwardDiff.value(s_p04b.u[1])) ≈ 2.0 atol = 1.0e-10
+
+    # P1-1: _coerce_prob_u0 / _convert_u0_eltype #undef safety
+    u_any57 = Vector{Any}(undef, 2)
+    u_any57[1] = 2.0
+    cu57 = FDExt_r57._coerce_prob_u0(
+        [Do1_57(1.0, ForwardDiff.Partials((0.0,))), Do1_57(1.0, ForwardDiff.Partials((0.0,)))],
+        u_any57,
+    )
+    @test ForwardDiff.value(cu57[1]) == 2.0
+    cu57b = FDExt_r57._convert_u0_eltype(Do1_57, u_any57)
+    @test ForwardDiff.value(cu57b[1]) == 2.0
+
+    # Symmetric Jᵤ::Di0 + U0ₚ::Di2 singular solve
+    u0_2a57 = Do1_i2_57(
+        Di2_57(2.0, ForwardDiff.Partials((1.0, 0.5))),
+        ForwardDiff.Partials((Di2_57(1.0, ForwardDiff.Partials((0.0, 0.0))),)),
+    )
+    u0_2b57 = Do1_i2_57(
+        Di2_57(1.0, ForwardDiff.Partials((0.25, 0.5))),
+        ForwardDiff.Partials((Di2_57(1.0, ForwardDiff.Partials((0.0, 0.0))),)),
+    )
+    s_p04c = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.a, zero(u[2])], [u0_2a57, u0_2b57], (a = a0_57,)),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(s_p04c)
+    @test ForwardDiff.value(ForwardDiff.value(s_p04c.u[1])) ≈ 2.0 atol = 1.0e-10
+
+    # P2-2: _dual_type returns Any for non-concrete Dual value type
+    @test FDExt_r57._dual_type(ForwardDiff.Dual{To57, AbstractFloat, 1}) === Any
+    @test FDExt_r57._dual_type(ForwardDiff.Dual{To57, Signed, 1}) === Any
+end

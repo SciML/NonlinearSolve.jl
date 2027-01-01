@@ -48,11 +48,19 @@ struct RetagDual{T, D} end
 @inline function (::RetagDual{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, N_d}
     ) where {T, Td, Vd, N_d, V_x}
+    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+        d = _convert_dual_leaf(Dual{Td, Vd, N_d}, x)
+        return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
+    end
     return Dual{T}(ForwardDiff.value(x), ForwardDiff.partials(x))
 end
 @inline function (::RetagDual{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, N_d, V_x}
+    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+        d = _convert_dual_leaf(Dual{Td, Vd, N_d}, x)
+        return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
+    end
     return Dual{T}(ForwardDiff.value(x), _make_partials(V_x, ntuple(_ -> zero(V_x), Val(N_d))))
 end
 function (::RetagDual{T, D})(x::Dual) where {T, D}
@@ -1109,7 +1117,7 @@ function _map_duals(g::G, x::AbstractArray{<:Dual}, state = nothing) where {G}
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     if !_is_builtin_array(x)
         if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
-            sciml_out = _map_sciml(g, x, state)
+            sciml_out = _map_sciml(g, x, state, true)
             if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
                 return sciml_out
             end
@@ -1241,7 +1249,7 @@ function _map_duals(g::G, x::AbstractArray{Complex{D}}, state = nothing) where {
     mg = _MapComplex(g)
     if !_is_builtin_array(x)
         if !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
-            sciml_out = _map_sciml(g, x, state)
+            sciml_out = _map_sciml(g, x, state, true)
             if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
                 return sciml_out
             end
@@ -1379,7 +1387,7 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _is_array_partition(x) && return _map_array_partition(g, x, state)
     _is_structured_array(x) && return _map_structured_array(g, x, state)
     if !_is_builtin_array(x) && !_is_array_partition(x) && SciMLStructures.isscimlstructure(x)
-        sciml_out = _map_sciml(g, x, state)
+        sciml_out = _map_sciml(g, x, state, true)
         if sciml_out !== x && _strip_tag_cleared(g, sciml_out)
             return sciml_out
         end
@@ -1856,7 +1864,7 @@ function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     if !_is_builtin_dict(x)
         if SciMLStructures.isscimlstructure(x)
-            sciml_out = _map_sciml(g, x, state)
+            sciml_out = _map_sciml(g, x, state, true)
             if sciml_out !== x
                 return _strip_tag_cleared(g, sciml_out) ? sciml_out : x
             end
@@ -1997,7 +2005,7 @@ function _copy_const_field!(dst, src)
     return false
 end
 
-function _finish_mutable_sciml!(x, out, st::_MapState)
+function _finish_mutable_sciml!(g, x, out, st::_MapState, speculative::Bool = false)
     if haskey(st.memo, x)
         shell = st.memo[x]
         if typeof(shell) === typeof(out) && ismutable(shell) && shell !== out
@@ -2021,17 +2029,22 @@ function _finish_mutable_sciml!(x, out, st::_MapState)
                 end
             end
             ok && return shell::typeof(out)
-            st.memo[x] = x
+            speculative || (st.memo[x] = x)
             return x
         end
-        st.memo[x] = x
+        speculative || (st.memo[x] = x)
+        return x
+    end
+    if speculative && (out === x || !_accept_custom_mapped(g, x, out))
         return x
     end
     st.memo[x] = out
     return out
 end
 
-function _map_imm_sciml(g::G, x, st::_MapState, ::Val{top}) where {G, top}
+function _map_imm_sciml(
+        g::G, x, st::_MapState, ::Val{top}, speculative::Bool = false
+    ) where {G, top}
     imm_key = _imm_key!(st.slot, x, st.intern)
     if imm_key !== nothing
         if !top
@@ -2059,6 +2072,9 @@ function _map_imm_sciml(g::G, x, st::_MapState, ::Val{top}) where {G, top}
     end
     changed = st.changes != c0 || out !== x
     changed && st.changes == c0 && (st.changes += 1)
+    if speculative && (out === x || !_accept_custom_mapped(g, x, out))
+        return x
+    end
     if !top && imm_key !== nothing
         st.imm_memo[imm_key] = (out, changed)
     end
@@ -2072,7 +2088,7 @@ end
 
 _map_duals(g::G, x, state = nothing) where {G} = _map_sciml(g, x, state)
 
-function _map_sciml(g::G, x, state) where {G}
+function _map_sciml(g::G, x, state, speculative::Bool = false) where {G}
     SciMLStructures.isscimlstructure(x) && _has_duals(x) || return x
     # Keep `isbits` `SciMLStructures` (e.g. scalar/SVector structs) allocation-free.
     isbitstype(typeof(x)) && return _map_portions(g, x, FD_PORTIONS, state)
@@ -2087,7 +2103,7 @@ function _map_sciml(g::G, x, state) where {G}
         finally
             delete!(st.active, x)
         end
-        return _finish_mutable_sciml!(x, out, st)
+        return _finish_mutable_sciml!(g, x, out, st)
     end
     if ismutable(x)
         if haskey(state.memo, x)
@@ -2107,9 +2123,9 @@ function _map_sciml(g::G, x, state) where {G}
         finally
             delete!(state.active, x)
         end
-        return _finish_mutable_sciml!(x, out_mut, state)
+        return _finish_mutable_sciml!(g, x, out_mut, state, speculative)
     end
-    return _map_imm_sciml(g, x, state, Val(false))
+    return _map_imm_sciml(g, x, state, Val(false), speculative)
 end
 
 _map_portions(::G, x, ::Tuple{}, state) where {G} = x
@@ -2765,6 +2781,10 @@ _SanitizeAndRetag{T, D}(san::S) where {T, D, S <: _SanitizeSymbolTags} =
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, N_d}
     ) where {T, Td, Vd, N_d, V_x}
+    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+        d = r.san(_convert_dual_leaf(Dual{Td, Vd, N_d}, x))
+        return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
+    end
     v = r.san(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(r.san, Tuple(ForwardDiff.partials(x))))
     return Dual{T}(v, ps)
@@ -2772,6 +2792,10 @@ end
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, N_d, V_x}
+    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+        d = r.san(_convert_dual_leaf(Dual{Td, Vd, N_d}, x))
+        return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
+    end
     v = r.san(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), ntuple(_ -> zero(v), Val(N_d)))
     return Dual{T}(v, ps)
@@ -2779,6 +2803,10 @@ end
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, 0}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, V_x}
+    if Vd <: Dual && V_x <: Dual && V_x !== Vd
+        d = r.san(_convert_dual_leaf(Dual{Td, Vd, 0}, x))
+        return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
+    end
     v = r.san(ForwardDiff.value(x))
     return Dual{T}(v, _make_partials(typeof(v), ()))
 end
