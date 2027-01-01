@@ -40,6 +40,19 @@ struct AutoSpecializeCallable{FW}
     orig::Any  # type-erased: all wrapped functions share the same Julia type
 end
 
+"""
+    ParameterDespecializationWrapper(f)
+
+Calls `f` with the same positional arguments, unwrapping a
+`SciMLBase.DespecializedParameters` among them. All wrapped functions share this type, and
+wrapping one again returns it unchanged.
+
+[`get_concrete_problem`](@ref) wraps the callbacks of an `AutoDespecialize` problem, such as
+`jac`, and usually its in-place residual. A package that builds many such problems can wrap
+each residual before it makes the `NonlinearFunction`, so that a new residual type alone
+doesn't make the constructors and `remake` compile again. A direct call is a dynamic
+dispatch, can allocate and may need runtime activity in Enzyme's reverse mode.
+"""
 struct ParameterDespecializationWrapper
     f::Any
 end
@@ -48,6 +61,7 @@ function (f::ParameterDespecializationWrapper)(args...)
     return SciMLBase.invoke_with_despecialized_parameters(f.f, args)
 end
 
+ParameterDespecializationWrapper(f::ParameterDespecializationWrapper) = f
 SciMLBase.unwrapped_f(f::ParameterDespecializationWrapper) = SciMLBase.unwrapped_f(f.f)
 
 # Both wrappers forward through a single `(args...)` method, which `SciMLBase.numargs`
@@ -59,7 +73,6 @@ SciMLBase.numargs(f::ParameterDespecializationWrapper) = SciMLBase.numargs(f.f)
 SciMLBase.numargs(f::AutoSpecializeCallable) = SciMLBase.numargs(f.orig)
 
 _wrap_parameter_callback(::Nothing) = nothing
-_wrap_parameter_callback(f::ParameterDespecializationWrapper) = f
 _wrap_parameter_callback(f) = ParameterDespecializationWrapper(f)
 
 _unwrap_parameter_callback(f::ParameterDespecializationWrapper) = f.f

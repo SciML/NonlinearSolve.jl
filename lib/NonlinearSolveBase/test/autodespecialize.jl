@@ -165,6 +165,7 @@ end
     prob = NonlinearSolveBase.get_concrete_problem(dynamic_problem(DynamicParameters(2.0)))
     @test prob.f.f isa NonlinearSolveBase.AutoSpecializeCallable
     @test prob.f.jac isa NonlinearSolveBase.ParameterDespecializationWrapper
+    @test NonlinearSolveBase.ParameterDespecializationWrapper(prob.f.jac) === prob.f.jac
     @test SciMLBase.numargs(prob.f.f) == SciMLBase.numargs(dynamic_residual!)
     @test SciMLBase.numargs(prob.f.jac) == SciMLBase.numargs(dynamic_jacobian!)
     @test SciMLBase.isinplace(prob.f.jac, 3, "jac", true)

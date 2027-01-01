@@ -16,6 +16,7 @@ NonlinearSolveBase.InternalAPI
 ```@docs
 NonlinearSolveBase.get_concrete_problem
 NonlinearSolveBase.prepare_autospecialized_problem
+NonlinearSolveBase.ParameterDespecializationWrapper
 ```
 
 ## SCC Interface
