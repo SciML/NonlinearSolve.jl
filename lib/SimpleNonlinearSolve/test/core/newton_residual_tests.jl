@@ -1,5 +1,5 @@
-using NonlinearSolveBase: AbsNormSafeBestTerminationMode
-using SciMLBase: NonlinearProblem, ReturnCode
+using NonlinearSolveBase: AbsNormSafeBestTerminationMode, RelNormSafeBestTerminationMode
+using SciMLBase: NonlinearFunction, NonlinearProblem, ReturnCode
 using SimpleNonlinearSolve: SimpleNewtonRaphson, solve
 using Test
 
@@ -30,6 +30,66 @@ end
             @test sol.retcode == retcode
             @test sol.u == T[1 // 2]
             @test sol.resid == T[-1 // 8]
+        end
+    end
+end
+
+@testset "SafeBest Newton warm starts" begin
+    s = 2.0^-30
+    f(x, p) = p * (log(x) + 2)
+    jac_calls = Ref(0)
+    jac(x, p) = (jac_calls[] += 1; p / x)
+    prob = NonlinearProblem(NonlinearFunction(f; jac), 1.0, s)
+    # At x = 1 the full step would evaluate log(-1).
+    @testset "Initial criterion ($(nameof(typeof(mode))))" for (mode, abstol, reltol) in (
+            (AbsNormSafeBestTerminationMode(abs), 2s, 0.0),
+            (RelNormSafeBestTerminationMode(abs), 0.0, 2s / (1 + 2s + eps(Float64))),
+        )
+        sol = solve(
+            prob, SimpleNewtonRaphson(); abstol, reltol, termination_condition = mode
+        )
+        @test sol.retcode == ReturnCode.Success
+        @test sol.u == 1.0
+        @test sol.resid == f(sol.u, s) == 2s
+        @test iszero(jac_calls[])
+    end
+
+    @testset "Iteration budget" begin
+        g(x, p) = p * (x + 16 * (x - 1)^2)
+        poly = NonlinearProblem(g, 1.0, s)
+        termination_condition = AbsNormSafeBestTerminationMode(abs)
+        for (maxiters, abstol, retcode, x) in (
+                (0, 4s, ReturnCode.MaxIters, 1.0),
+                (1, 4s, ReturnCode.Success, 1.0),
+                (1, s / 2, ReturnCode.MaxIters, 0.0),
+            )
+            sol = solve(poly, SimpleNewtonRaphson(); maxiters, abstol, termination_condition)
+            @test sol.retcode == retcode
+            @test sol.u == x
+            @test sol.resid == g(x, s)
+        end
+    end
+
+    @testset "In-place history and rollback" begin
+        f!(out, x, _) = (out[1] = 1 - x[1] + x[1]^3 / 2; nothing)
+        jac!(J, x, _) = (J[1, 1] = -1 + 3x[1]^2 / 2; nothing)
+        u0 = [0.0]
+        prob = NonlinearProblem(NonlinearFunction(f!; jac = jac!), u0)
+        norm = Base.Fix1(maximum, abs)
+        impatient = AbsNormSafeBestTerminationMode(norm; patience_steps = 1)
+        protective = AbsNormSafeBestTerminationMode(norm; protective_threshold = 0.75)
+        # Newton visits 0, 1, 0. Only actual steps count toward patience.
+        for (maxiters, abstol, mode, retcode) in (
+                (1, 0.25, impatient, ReturnCode.MaxIters),
+                (2, 0.01, protective, ReturnCode.Unstable),
+            )
+            sol = solve(
+                prob, SimpleNewtonRaphson(); maxiters, abstol, termination_condition = mode
+            )
+            @test sol.retcode == retcode
+            @test sol.u == [1.0]
+            @test sol.resid == [0.5]
+            @test u0 == [0.0]
         end
     end
 end

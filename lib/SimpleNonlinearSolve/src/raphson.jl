@@ -70,6 +70,17 @@ function SciMLBase.__solve(
         prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
     )
 
+    # Check the retained seed without recording a step in the stall history.
+    abs_best = termination_condition isa NonlinearSolveBase.AbsNormSafeBestTerminationMode
+    rel_best = termination_condition isa NonlinearSolveBase.RelNormSafeBestTerminationMode
+    if (abs_best || rel_best) && maxiters > 0
+        tol = abs_best ? abstol : reltol
+        objective = tc_cache.initial_objective
+        if isfinite(objective) && objective ≤ tol
+            return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)
+        end
+    end
+
     @bb xo = similar(x)
     fx_cache = Utils.should_cache_fx(prob, prob.f) ?
         NLBUtils.safe_similar(fx) : fx
