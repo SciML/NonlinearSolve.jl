@@ -128,7 +128,13 @@ function _strip_leaf_type(
     return T_t === Td ? V_t : Dual{T_t, V_t, N_t}
 end
 function _retag_leaf_type(g, ::Type{D}, ::Type{T}) where {D <: Dual, T <: Dual}
-    return _safe_promote_dual(D, T) === D ? typeof(g(zero(T))) : T
+    matches = _safe_promote_dual(D, T) === D || (
+        T isa DataType && D isa DataType &&
+            T.parameters[1] === D.parameters[1] &&
+            (T.parameters[3] == 0 || T.parameters[3] == D.parameters[3])
+    )
+    matches || return T
+    return _is_concrete_dual_type(T) ? typeof(g(zero(T))) : Real
 end
 _strip_leaf_type(g::RetagDual{T_new, D}, ::Type{T}) where {T_new, D <: Dual, T <: Dual} =
     _retag_leaf_type(g, D, T)
@@ -162,7 +168,13 @@ function _strip_type(g::G, @nospecialize(T)) where {G}
         return Union{_strip_type(g, T.a), _strip_type(g, T.b)}
     end
     if T <: Dual
-        return isconcretetype(T) ? _strip_leaf_type(g, T) : Real
+        if _is_concrete_dual_type(T)
+            return _strip_leaf_type(g, T)
+        elseif g isa StripDual && T isa DataType &&
+                T.parameters[1] === typeof(g).parameters[1].parameters[1]
+            return T.parameters[2]
+        end
+        return Real
     end
     if T <: Complex
         isconcretetype(T) && return real(T) <: Dual ? Complex{_strip_type(g, real(T))} : T
@@ -350,11 +362,28 @@ end
 _map_duals(::G, x::Number, state = nothing) where {G} = x
 function _map_nonbits_dual_array(g::G, x::AbstractArray{D}) where {G, D <: Dual}
     x isa StaticArray && !ismutable(x) && return map(g, x)
-    R = isconcretetype(D) ? typeof(g(zero(D))) : Real
+    if _is_concrete_dual_type(D)
+        R = typeof(g(zero(D)))
+        out = ArrayInterface.can_setindex(x) ? similar(x, R) : similar(Array{R}, axes(x))
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            out[i] = g(x[i])
+        end
+        return out
+    end
+    tmp = similar(Array{Any}, axes(x))
+    R_acc = Union{}
+    for i in eachindex(x)
+        isassigned(x, i) || continue
+        v = g(x[i])
+        tmp[i] = v
+        R_acc = typejoin(R_acc, typeof(v))
+    end
+    R = R_acc === Union{} ? Real : R_acc
     out = ArrayInterface.can_setindex(x) ? similar(x, R) : similar(Array{R}, axes(x))
     for i in eachindex(x)
         isassigned(x, i) || continue
-        out[i] = g(x[i])
+        out[i] = tmp[i]
     end
     return out
 end
@@ -370,7 +399,7 @@ function _map_duals(g::G, x::Array{D, N}, state = nothing) where {G, D <: Dual, 
     end
     state === nothing && return _map_nonbits_dual_array(g, x)
     state.changes += 1
-    isconcretetype(D) || return get!(() -> _map_nonbits_dual_array(g, x), state.memo, x)
+    _is_concrete_dual_type(D) || return get!(() -> _map_nonbits_dual_array(g, x), state.memo, x)
     R = typeof(g(zero(D)))
     return get!(state.memo, x) do
         _map_nonbits_dual_array(g, x)
@@ -665,7 +694,7 @@ function _map_banded_matrix(g::G, x, state) where {G}
     end
     out = similar(x, E_out)
     out_data = getfield(out, :data)
-    if isconcretetype(E_out) && E_out <: Number
+    if _is_concrete_num_type(E_out)
         fill!(out_data, zero(E_out))
     end
     for j in 1:n
@@ -1282,11 +1311,28 @@ function _map_nonbits_complex_dual_array(
     ) where {G, D <: Dual}
     mg = _MapComplex(g)
     x isa StaticArray && !ismutable(x) && return map(mg, x)
-    R = isconcretetype(D) ? Complex{typeof(g(zero(D)))} : Complex
+    if _is_concrete_dual_type(D)
+        R = Complex{typeof(g(zero(D)))}
+        out = ArrayInterface.can_setindex(x) ? similar(x, R) : similar(Array{R}, axes(x))
+        for i in eachindex(x)
+            isassigned(x, i) || continue
+            out[i] = mg(x[i])
+        end
+        return out
+    end
+    tmp = similar(Array{Any}, axes(x))
+    R_acc = Union{}
+    for i in eachindex(x)
+        isassigned(x, i) || continue
+        v = mg(x[i])
+        tmp[i] = v
+        R_acc = typejoin(R_acc, typeof(v))
+    end
+    R = R_acc === Union{} ? Complex : R_acc
     out = ArrayInterface.can_setindex(x) ? similar(x, R) : similar(Array{R}, axes(x))
     for i in eachindex(x)
         isassigned(x, i) || continue
-        out[i] = mg(x[i])
+        out[i] = tmp[i]
     end
     return out
 end
@@ -1303,7 +1349,7 @@ function _map_duals(g::G, x::Array{Complex{D}, N}, state = nothing) where {G, D 
     end
     state === nothing && return _map_nonbits_complex_dual_array(g, x)
     state.changes += 1
-    isconcretetype(D) ||
+    _is_concrete_dual_type(D) ||
         return get!(() -> _map_nonbits_complex_dual_array(g, x), state.memo, x)
     R = Complex{typeof(g(zero(D)))}
     return get!(state.memo, x) do
@@ -1469,32 +1515,37 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
     _is_array_partition(x) && return _map_array_partition(g, x, state)
     _is_structured_array(x) && return _map_structured_array(g, x, state)
+    st_cur = state
     if !_is_builtin_array(x) && !_is_array_partition(x) && SciMLStructures.isscimlstructure(x) &&
-            !(state !== nothing && ismutable(x) && x in state.sciml_rejected)
-        sciml_out = _map_sciml(g, x, state, true)
+            !(st_cur !== nothing && ismutable(x) && x in st_cur.sciml_rejected)
+        if st_cur === nothing && ismutable(x)
+            st_cur = _MapState()
+        end
+        sciml_out = _map_sciml(g, x, st_cur, true)
         if sciml_out !== x && _accept_custom_mapped(g, x, sciml_out)
             return sciml_out
         end
+        st_cur !== nothing && ismutable(x) && push!(st_cur.sciml_rejected, x)
     end
     !_is_dense_indexable(x) && _is_open_scalar_type(eltype(x)) && !_has_duals(x) && return x
-    if state !== nothing && ismutable(x)
-        if haskey(state.memo, x)
-            cached = state.memo[x]
-            cached !== x && (state.changes += 1)
+    if st_cur !== nothing && ismutable(x)
+        if haskey(st_cur.memo, x)
+            cached = st_cur.memo[x]
+            cached !== x && (st_cur.changes += 1)
             return cached
         end
-        if x in state.active
+        if x in st_cur.active
             if !_has_duals(x)
-                state.memo[x] = x
+                st_cur.memo[x] = x
                 return x
             end
             out = _alloc_cyclic_container(g, x)
-            state.changes += 1
-            state.memo[x] = out
+            st_cur.changes += 1
+            st_cur.memo[x] = out
             return out
         end
     end
-    st = state === nothing ? _MapState() : state
+    st = st_cur === nothing ? _MapState() : st_cur
     # Immutable containers (e.g. `SVector{2, Real}`, `SVector{1, Any}`) must not pass
     # through mutable `similar`, and `IdDict` hashes immutable values recursively.
     if !ArrayInterface.can_setindex(x)
@@ -1629,6 +1680,25 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
             changed = local_changed
         catch err
             err isa InterruptException && rethrow()
+            if !_is_builtin_array(x) && all(i -> isassigned(x, i), eachindex(x))
+                cand_ca = try
+                    map(v -> _map_duals(g, v, st), x)
+                catch err2
+                    err2 isa InterruptException && rethrow()
+                    nothing
+                end
+                if cand_ca !== nothing &&
+                        typeof(cand_ca).name.wrapper === typeof(x).name.wrapper &&
+                        size(cand_ca) == size(x) &&
+                        _accept_custom_mapped(g, x, cand_ca)
+                    if is_mut
+                        st.memo[x] = cand_ca
+                    elseif imm_key !== nothing
+                        st.imm_memo[imm_key] = (cand_ca, true)
+                    end
+                    return cand_ca
+                end
+            end
             if is_mut
                 st.memo[x] = x
             elseif imm_key !== nothing
@@ -1647,14 +1717,24 @@ function _map_duals(g::G, x::AbstractArray, state = nothing) where {G}
         if haskey(st.memo, x)
             out = st.memo[x]
             out === x && return x
-            return _fill_array!(out, tmp, x)
+            _fill_array!(out, tmp, x)
+            if !_is_builtin_array(x) && !_accept_custom_mapped(g, x, out)
+                st.memo[x] = x
+                return x
+            end
+            return out
         end
     elseif imm_key !== nothing
         cached = get(st.imm_memo, imm_key, nothing)
         if cached !== nothing
             out = cached[1]
             out === x && return x
-            return _fill_array!(out, tmp, x)
+            _fill_array!(out, tmp, x)
+            if !_is_builtin_array(x) && !_accept_custom_mapped(g, x, out)
+                st.imm_memo[imm_key] = (x, false)
+                return x
+            end
+            return out
         end
     end
     if !changed
@@ -1959,34 +2039,39 @@ end
 
 function _map_duals(g::G, x::AbstractDict, state = nothing) where {G}
     _static_dual_type(x) === Nothing && return x
+    st_cur = state
     if !_is_builtin_dict(x)
         if SciMLStructures.isscimlstructure(x) &&
-                !(state !== nothing && ismutable(x) && x in state.sciml_rejected)
-            sciml_out = _map_sciml(g, x, state, true)
+                !(st_cur !== nothing && ismutable(x) && x in st_cur.sciml_rejected)
+            if st_cur === nothing && ismutable(x)
+                st_cur = _MapState()
+            end
+            sciml_out = _map_sciml(g, x, st_cur, true)
             if sciml_out !== x && _accept_custom_mapped(g, x, sciml_out)
                 return sciml_out
             end
+            st_cur !== nothing && ismutable(x) && push!(st_cur.sciml_rejected, x)
         end
         typeof(empty(x, keytype(x), valtype(x))).name.wrapper === typeof(x).name.wrapper || return x
     end
-    if state !== nothing
-        if haskey(state.memo, x)
-            cached = state.memo[x]
-            cached !== x && (state.changes += 1)
+    if st_cur !== nothing
+        if haskey(st_cur.memo, x)
+            cached = st_cur.memo[x]
+            cached !== x && (st_cur.changes += 1)
             return cached
         end
-        if x in state.active
+        if x in st_cur.active
             if !_has_duals(x)
-                state.memo[x] = x
+                st_cur.memo[x] = x
                 return x
             end
             out = _alloc_cyclic_container(g, x)
-            state.changes += 1
-            state.memo[x] = out
+            st_cur.changes += 1
+            st_cur.memo[x] = out
             return out
         end
     end
-    st = state === nothing ? _MapState() : state
+    st = st_cur === nothing ? _MapState() : st_cur
     push!(st.active, x)
     entries = Tuple{keytype(x), Any}[]
     changed = false

@@ -2802,3 +2802,238 @@ Base.map(f, a::_R58NoSimMat) = _R58NoSimMat(map(f, a.mat), a.meta)
     @test FDExt_r58._is_stripped((a = m_u58, b = 1.0), sm_u58)
     @test sm_u58.a isa _R58NoSimMat && sm_u58.a.meta === 7
 end
+
+
+struct _R59TagA end
+struct _R59TagB end
+struct _R59TagC end
+
+mutable struct _R59BadCyclicDict{K, V, E} <: AbstractDict{K, V}
+    d::Dict{K, V}
+    extra::E
+end
+Base.length(x::_R59BadCyclicDict) = length(x.d)
+Base.iterate(x::_R59BadCyclicDict, s...) = iterate(x.d, s...)
+Base.getindex(x::_R59BadCyclicDict, k) = x.d[k]
+Base.setindex!(x::_R59BadCyclicDict, v, k) = (x.d[k] = v; x)
+Base.empty(::_R59BadCyclicDict, ::Type{K}, ::Type{V}) where {K, V} =
+    _R59BadCyclicDict(Dict{K, V}(), 0.0)
+SciMLStructures.isscimlstructure(::_R59BadCyclicDict) = true
+SciMLStructures.ismutablescimlstructure(::_R59BadCyclicDict) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, x::_R59BadCyclicDict) =
+    (x.d, y -> _R59BadCyclicDict(y, x.extra), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, x::_R59BadCyclicDict, y) =
+    _R59BadCyclicDict(y, x.extra)
+
+mutable struct _R59BadCyclicArr{T, E} <: AbstractVector{T}
+    v::Vector{T}
+    extra::E
+end
+Base.size(x::_R59BadCyclicArr) = size(x.v)
+Base.getindex(x::_R59BadCyclicArr, i::Int) = x.v[i]
+Base.setindex!(x::_R59BadCyclicArr, val, i::Int) = (x.v[i] = val; x)
+Base.similar(::_R59BadCyclicArr, ::Type{S}, dims::Dims) where {S} =
+    _R59BadCyclicArr(Vector{S}(undef, dims), 0.0)
+SciMLStructures.isscimlstructure(::_R59BadCyclicArr) = true
+SciMLStructures.ismutablescimlstructure(::_R59BadCyclicArr) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, x::_R59BadCyclicArr) =
+    (x.v, y -> _R59BadCyclicArr(y, x.extra), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, x::_R59BadCyclicArr, y::Vector) =
+    _R59BadCyclicArr(y, x.extra)
+
+struct _R59NoSimVec{T} <: AbstractVector{T}
+    vec::Vector{T}
+    meta::Int
+end
+Base.size(a::_R59NoSimVec) = size(a.vec)
+Base.getindex(a::_R59NoSimVec, i::Int) = a.vec[i]
+Base.setindex!(a::_R59NoSimVec, v, i::Int) = (a.vec[i] = v)
+Base.map(f, a::_R59NoSimVec) = _R59NoSimVec(map(f, a.vec), a.meta)
+
+@testset "R59 regressions" begin
+    FDExt_r59 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    Ta59 = typeof(ForwardDiff.Tag(_R59TagA(), Float64))
+    Tb59 = typeof(ForwardDiff.Tag(_R59TagB(), Float64))
+    Tc59 = typeof(ForwardDiff.Tag(_R59TagC(), Float64))
+    Dp59 = promote_type(ForwardDiff.Dual{Ta59, Float64, 1}, ForwardDiff.Dual{Tb59, Float64, 1})
+    To59 = Dp59.parameters[1]
+    Ti59 = To59 === Tb59 ? Ta59 : Tb59
+
+    # P0-1a: BigFloat precision preserved in Vector{Dual{To, AbstractFloat, 1}}
+    D_af59 = ForwardDiff.Dual{To59, AbstractFloat, 1}
+    b4_59 = BigFloat("4.0000000000000000000000000000001")
+    p_af59 = D_af59[D_af59(b4_59, ForwardDiff.Partials{1, AbstractFloat}((BigFloat(1),)))]
+    s_af59 = solve(
+        NonlinearProblem{false}((u, p) -> u .^ 2 .- p[1], BigFloat[2], p_af59),
+        NewtonRaphson(); abstol = BigFloat(1.0e-40), reltol = BigFloat(1.0e-40),
+    )
+    @test SciMLBase.successful_retcode(s_af59)
+    @test abs(ForwardDiff.value(s_af59.u[1]) - sqrt(b4_59)) < BigFloat(1.0e-35)
+
+    # P0-1b: Vector{Dual{To, Real, 1}} and Vector{Complex{Dual{To, Real, 1}}}
+    D_r59 = ForwardDiff.Dual{To59, Real, 1}
+    p_r59 = D_r59[D_r59(4.5, ForwardDiff.Partials{1, Real}((1.0,)))]
+    s_r59 = solve(NonlinearProblem{false}((u, p) -> u .^ 2 .- p[1], [2.0], p_r59), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s_r59)
+    @test ForwardDiff.value(s_r59.u[1]) ≈ sqrt(4.5) atol = 1.0e-10
+    @test ForwardDiff.partials(s_r59.u[1], 1) ≈ 1 / (2 * sqrt(4.5)) atol = 1.0e-10
+
+    p_cr59 = Complex{D_r59}[
+        Complex(
+            D_r59(4.5, ForwardDiff.Partials{1, Real}((1.0,))),
+            D_r59(0.0, ForwardDiff.Partials{1, Real}((0.0,))),
+        ),
+    ]
+    sc_r59 = FDExt_r59._strip_duals(p_cr59)
+    @test !FDExt_r59._has_duals(sc_r59) && real(sc_r59[1]) == 4.5
+
+    # P0-1c: Vector{Dual{To, Union{Float32, Float64}, 1}} and Complex variant + lift
+    D_u59 = ForwardDiff.Dual{To59, Union{Float32, Float64}, 1}
+    p_u59 = D_u59[D_u59(4.5f0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,)))]
+    s_u59 = solve(NonlinearProblem{false}((u, p) -> u .^ 2 .- p[1], [2.0], p_u59), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s_u59)
+    @test ForwardDiff.value(s_u59.u[1]) ≈ sqrt(4.5) atol = 1.0e-6
+    @test ForwardDiff.partials(s_u59.u[1], 1) ≈ 1 / (2 * sqrt(4.5)) atol = 1.0e-6
+
+    p_cu59 = Complex{D_u59}[
+        Complex(
+            D_u59(4.5f0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,))),
+            D_u59(0.0f0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,))),
+        ),
+    ]
+    @test !FDExt_r59._has_duals(FDExt_r59._strip_duals(p_cu59))
+    lu_59 = FDExt_r59._lift_to_dual_p(p_u59, [9.0])
+    @test eltype(lu_59) === D_u59 && ForwardDiff.value(lu_59[1]) == 9.0
+    @test ForwardDiff.partials(lu_59[1], 1) == 0.0
+
+    # P0-1d: cyclic Vector{Union{Dual{To, Real, 1}, Vector}} and Symbol-tag Union variant
+    v_cr59 = Vector{Union{D_r59, Vector}}(undef, 2)
+    v_cr59[1] = D_r59(4.5, ForwardDiff.Partials{1, Real}((1.0,)))
+    v_cr59[2] = v_cr59
+    s_vcr59 = solve(NonlinearProblem{false}((u, p) -> u .^ 2 .- p[1], [2.0], v_cr59), Broyden())
+    @test SciMLBase.successful_retcode(s_vcr59)
+    @test ForwardDiff.value(s_vcr59.u[1]) ≈ sqrt(4.5) atol = 1.0e-10
+    @test ForwardDiff.partials(s_vcr59.u[1], 1) ≈ 1 / (2 * sqrt(4.5)) atol = 1.0e-10
+
+    Ds_u59 = ForwardDiff.Dual{:sym_r59, Union{Float32, Float64}, 1}
+    v_cu59 = Vector{Union{Ds_u59, Vector}}(undef, 2)
+    v_cu59[1] = Ds_u59(4.5f0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,)))
+    v_cu59[2] = v_cu59
+    s_vcu59 = solve(NonlinearProblem{false}((u, p) -> u .^ 2 .- p[1], [2.0], v_cu59), Broyden())
+    @test SciMLBase.successful_retcode(s_vcu59)
+    @test ForwardDiff.value(s_vcu59.u[1]) ≈ sqrt(4.5) atol = 1.0e-6
+
+    # P0-2: bounded NLLS with mismatched inner Dual widths in lb_p/ub_p/dual_p
+    Di0_59 = ForwardDiff.Dual{Ti59, Float64, 0}
+    Di2_59 = ForwardDiff.Dual{Ti59, Float64, 2}
+    Do_i2_59 = ForwardDiff.Dual{To59, Di2_59, 1}
+    nf_b59 = NonlinearFunction{false}((u, p) -> [u[1] - p[1], u[1] - p[1]])
+    p1_59 = [
+        Do_i2_59(
+            Di2_59(2.0, ForwardDiff.Partials((1.0, 2.0))),
+            ForwardDiff.Partials((Di2_59(1.0, ForwardDiff.Partials((0.0, 0.0))),)),
+        ),
+    ]
+    lb1_59 = [Di0_59(0.0, ForwardDiff.Partials{0, Float64}(()))]
+    ub1_59 = [Di0_59(10.0, ForwardDiff.Partials{0, Float64}(()))]
+    s_b1_59 = solve(
+        NonlinearLeastSquaresProblem{false}(nf_b59, [1.5], p1_59; lb = lb1_59, ub = ub1_59),
+        TrustRegion(),
+    )
+    @test SciMLBase.successful_retcode(s_b1_59)
+    @test ForwardDiff.value(ForwardDiff.value(s_b1_59.u[1])) ≈ 2.0 atol = 1.0e-8
+    @test ForwardDiff.value(ForwardDiff.partials(s_b1_59.u[1], 1)) ≈ 1.0 atol = 1.0e-8
+
+    p2_59 = [Di0_59(3.0, ForwardDiff.Partials{0, Float64}(()))]
+    ub2_59 = [
+        Do_i2_59(
+            Di2_59(2.0, ForwardDiff.Partials((1.0, 3.0))),
+            ForwardDiff.Partials((Di2_59(1.0, ForwardDiff.Partials((0.0, 0.0))),)),
+        ),
+    ]
+    s_b2_59 = solve(
+        NonlinearLeastSquaresProblem{false}(nf_b59, [1.5], p2_59; lb = nothing, ub = ub2_59),
+        TrustRegion(),
+    )
+    @test SciMLBase.successful_retcode(s_b2_59)
+    @test ForwardDiff.value(ForwardDiff.value(s_b2_59.u[1])) ≈ 2.0 atol = 1.0e-8
+
+    # IIP Case 2
+    nf_b59_iip = NonlinearFunction{true}(
+        (du, u, p) -> (du[1] = u[1] - p[1]; du[2] = u[1] - p[1]; nothing);
+        resid_prototype = zeros(2),
+    )
+    s_b2_iip59 = solve(
+        NonlinearLeastSquaresProblem{true}(nf_b59_iip, [1.5], p2_59; lb = nothing, ub = ub2_59),
+        TrustRegion(),
+    )
+    @test SciMLBase.successful_retcode(s_b2_iip59)
+    @test ForwardDiff.value(ForwardDiff.value(s_b2_iip59.u[1])) ≈ 2.0 atol = 1.0e-8
+
+    # P0-2 Symbol-tag variant
+    Ds0_59 = ForwardDiff.Dual{:s59_i, Float64, 0}
+    Ds2_59 = ForwardDiff.Dual{:s59_i, Float64, 2}
+    Dso_59 = ForwardDiff.Dual{:s59_o, Ds2_59, 1}
+    ps_59 = [
+        Dso_59(
+            Ds2_59(2.0, ForwardDiff.Partials((1.0, 2.0))),
+            ForwardDiff.Partials((Ds2_59(1.0, ForwardDiff.Partials((0.0, 0.0))),)),
+        ),
+    ]
+    lbs_59 = [Ds0_59(0.0, ForwardDiff.Partials{0, Float64}(()))]
+    ubs_59 = [Ds0_59(10.0, ForwardDiff.Partials{0, Float64}(()))]
+    s_bs59 = solve(
+        NonlinearLeastSquaresProblem{false}(nf_b59, [1.5], ps_59; lb = lbs_59, ub = ubs_59),
+        TrustRegion(),
+    )
+    @test SciMLBase.successful_retcode(s_bs59)
+    @test ForwardDiff.value(ForwardDiff.value(s_bs59.u[1])) ≈ 2.0 atol = 1.0e-8
+
+    # P0-3: top-level and 1-field cyclic SciMLStructures rollback preserves sciml_rejected
+    d_c59 = ForwardDiff.Dual{Tc59}(4.0, 1.0)
+    cd59 = _R59BadCyclicDict(Dict{Symbol, Any}(:a => d_c59), d_c59)
+    cd59.d[:self] = cd59
+    @test !FDExt_r59._has_duals(FDExt_r59._strip_duals(cd59))
+    @test !FDExt_r59._has_duals(FDExt_r59._strip_duals((c = cd59,)))
+    @test !FDExt_r59._has_duals(FDExt_r59._strip_duals((c = cd59, d = cd59.d)))
+
+    ca59 = _R59BadCyclicArr(Any[d_c59, nothing], d_c59)
+    ca59.v[2] = ca59
+    @test !FDExt_r59._has_duals(FDExt_r59._strip_duals(ca59))
+    @test !FDExt_r59._has_duals(FDExt_r59._strip_duals((c = ca59,)))
+    @test !FDExt_r59._has_duals(FDExt_r59._strip_duals((c = ca59, v = ca59.v)))
+
+    # P1-1: Dual{To, Real, 1} with non-Dual value and N=0 inner Dual partial
+    Do_r59 = ForwardDiff.Dual{To59, Real, 1}
+    a_p11 = Do_r59(4.0, ForwardDiff.Partials{1, Real}((Di0_59(1.0, ForwardDiff.Partials{0, Float64}(())),)))
+    b_p11 = Do_i2_59(
+        Di2_59(0.0, ForwardDiff.Partials((1.0, 2.0))),
+        ForwardDiff.Partials((Di2_59(0.0, ForwardDiff.Partials((0.0, 0.0))),)),
+    )
+    s_p11 = solve(
+        NonlinearProblem{false}((u, p) -> u .^ 2 .- (p.a + p.b), [2.0], (a = a_p11, b = b_p11)),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(s_p11)
+    @test ForwardDiff.value(ForwardDiff.value(s_p11.u[1])) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s_p11.u[1], 1)) ≈ 0.25 atol = 1.0e-10
+    cv_u59 = FDExt_r59._convert_dual_leaf(D_u59, 9.0)
+    @test cv_u59 isa D_u59 && ForwardDiff.value(cv_u59) == 9.0 && ForwardDiff.partials(cv_u59, 1) == 0.0
+
+    # P1-2: non-isbits custom AbstractVector without Base.similar, non-concrete eltype reinit!
+    Dbf59 = ForwardDiff.Dual{To59, BigFloat, 1}
+    E_bf59 = Union{Dbf59, BigFloat}
+    v_ns59 = _R59NoSimVec(E_bf59[Dbf59(BigFloat(4), ForwardDiff.Partials((BigFloat(1),))), BigFloat(9)], 42)
+    cache_ns59 = init(
+        NonlinearProblem{false}((u, p) -> u .^ 2 .- [p[1], p[2]], BigFloat[1.5, 2.5], v_ns59),
+        NewtonRaphson(),
+    )
+    sol_ns59 = solve!(cache_ns59)
+    @test SciMLBase.successful_retcode(sol_ns59)
+    v_ns59_2 = _R59NoSimVec(BigFloat[16, 25], 42)
+    reinit!(cache_ns59, BigFloat[3.5, 4.5]; p = v_ns59_2)
+    sol_ns59_2 = solve!(cache_ns59)
+    @test SciMLBase.successful_retcode(sol_ns59_2)
+    @test ForwardDiff.value(sol_ns59_2.u[1]) ≈ BigFloat(4) atol = BigFloat(1.0e-10)
+    @test ForwardDiff.value(sol_ns59_2.u[2]) ≈ BigFloat(5) atol = BigFloat(1.0e-10)
+end

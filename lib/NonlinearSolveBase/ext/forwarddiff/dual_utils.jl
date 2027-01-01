@@ -298,6 +298,13 @@ function _is_concrete_dual_type(@nospecialize(T))
     return V <: Dual ? _is_concrete_dual_type(V) : isconcretetype(V)
 end
 
+@inline function _is_concrete_num_type(@nospecialize(T))
+    isconcretetype(T) && T <: Number || return false
+    T <: Dual && return _is_concrete_dual_type(T)
+    T <: Complex && return _is_concrete_num_type(real(T))
+    return true
+end
+
 function _dual_type(@nospecialize(T), memo = Base.IdDict{Any, Any}())
     # `Union{}`, the `eltype` of some empty arrays, is a subtype of `Dual`.
     T === Union{} && return Nothing

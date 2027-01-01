@@ -123,15 +123,15 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         E_pt0 = eltype(pt0)
         E_pp0 = eltype(pp0)
         pp0_safe = (
-            isconcretetype(E_pp0) && E_pp0 <: Number &&
+            _is_concrete_num_type(E_pp0) &&
                 (_dual_type(E_pp0) === Nothing || _dual_type(E_pp0) === _dual_type(E_pt0)) &&
-                (!(isconcretetype(E_pt0) && E_pt0 <: Number) || E_pp0 <: Real || E_pt0 <: Complex)
+                (!(_is_concrete_num_type(E_pt0)) || E_pp0 <: Real || E_pt0 <: Complex)
         ) || (same_la_wrapper && size(p) == size(pp0))
         same_offset = any(ax -> first(ax) != 1, axes(pt0)) ==
             any(ax -> first(ax) != 1, axes(pp0))
         if same_offset && (same_la_wrapper || (same_inds && !(pt0 isa _LAStructuredParent))) &&
                 pp0_safe && (
-                (isconcretetype(E_pt0) && E_pt0 <: Number) || (
+                (_is_concrete_num_type(E_pt0)) || (
                     typeof(_dual_zero(pt0)) === typeof(_dual_zero(template)) &&
                         size(pp0) == size(pt0) && p.indices == template.indices
                 )
@@ -147,7 +147,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     end
     parent_dims, new_inds = _subarray_shape(template, size(p))
     pt = parent(template)
-    if pt isa Array && !(isconcretetype(eltype(pt)) && eltype(pt) <: Number)
+    if pt isa Array && !(_is_concrete_num_type(eltype(pt)))
         collapsed_p = _collapse_ci0_output(template, p, parent_dims)
         out_parent = Array{eltype(pt)}(undef, parent_dims...)
         use_arr_inds = any(idx -> idx isa AbstractArray && _has_non_oneto_axes(idx), template.indices) ?
@@ -195,8 +195,8 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
             )
             use_inds = (size(p) == size(template) && is_injective) ? template.indices : new_inds
             E_pt = eltype(pt)
-            if isconcretetype(E_pt) && E_pt <: Number
-                buf = (isconcretetype(eltype(p)) && eltype(p) <: Number) ?
+            if _is_concrete_num_type(E_pt)
+                buf = (_is_concrete_num_type(eltype(p))) ?
                     zeros(eltype(p), size(pt)...) : fill(zero(E_pt), size(pt)...)
                 copyto!(view(buf, use_inds...), p)
                 lifted_parent = _lift_to_dual_p(pt, buf, st)
@@ -244,7 +244,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         end
         arr = reshape(_safe_materialize_array(p), parent_dims...)
         E_t = eltype(pt)
-        lifted_arr = (isconcretetype(E_t) && E_t <: Number) ?
+        lifted_arr = (_is_concrete_num_type(E_t)) ?
             _safe_convert_array(arr, E_t) : arr
         return view(lifted_arr, new_inds...)
     end
@@ -259,7 +259,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         lifted_parent = similar(pt, eltype(pt), target_axes)
         matched_inds = _match_offset_view_inds(template, lifted_parent, orig_mat_p)
         out = view(lifted_parent, matched_inds...)
-        concrete_num = isconcretetype(eltype(pt)) && eltype(pt) <: Number
+        concrete_num = _is_concrete_num_type(eltype(pt))
         if !concrete_num
             _register_cyclic_lift_placeholder!(typeof(template), p, out, st)
         end
@@ -290,7 +290,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
     end
     if pt isa _LAStructuredParent && !(arr isa typeof(pt).name.wrapper)
         if !keep_offset && _can_wrap_la_parent(pt, arr)
-            if !(isconcretetype(eltype(pt)) && eltype(pt) <: Number) &&
+            if !(_is_concrete_num_type(eltype(pt))) &&
                     (ismutable(p) || !isbitstype(typeof(p)))
                 empty_pt = _alloc_empty_container_like(pt, size(arr))
                 if empty_pt !== nothing
@@ -313,7 +313,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
             return view(wrapped, wrap_inds...)
         end
         E_t = eltype(pt)
-        lifted_arr = (isconcretetype(E_t) && E_t <: Number) ?
+        lifted_arr = (_is_concrete_num_type(E_t)) ?
             _safe_convert_array(arr, E_t) : arr
         if any(ax -> first(ax) != 1, axes(lifted_arr)) || tind_has_offset
             return view(lifted_arr, _match_offset_view_inds(template, lifted_arr, orig_mat_p)...)
@@ -321,7 +321,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
         return view(lifted_arr, new_inds...)
     end
     if (ismutable(p) || !isbitstype(typeof(p))) &&
-            !(isconcretetype(eltype(pt)) && eltype(pt) <: Number)
+            !(_is_concrete_num_type(eltype(pt)))
         empty_pt = _alloc_empty_container_like(pt, size(arr))
         if empty_pt !== nothing
             ph_inds = (any(ax -> first(ax) != 1, axes(empty_pt)) || tind_has_offset) ?
@@ -489,7 +489,7 @@ end
 
 function _safe_lift_la_array(pt::_LAStructuredParent, arr::AbstractMatrix, st::_LiftState)
     E_t = eltype(pt)
-    if isconcretetype(E_t) && E_t <: Number
+    if _is_concrete_num_type(E_t)
         return _safe_convert_array(arr, E_t)
     end
     out = similar(Array{E_t}, axes(arr))
@@ -765,7 +765,7 @@ function _first_concrete_num_type(@nospecialize(U))
         t1 !== Nothing && return t1
         return _first_concrete_num_type(U.b)
     end
-    return (isconcretetype(U) && U <: Number) ? U : Nothing
+    return (_is_concrete_num_type(U)) ? U : Nothing
 end
 
 function _materialize_one(::Type{E}) where {E}
@@ -1275,7 +1275,7 @@ function _fill_rewrapped_parent!(dst, out)
                 if st_o == Int8(2)
                     dst[di] = vo
                 elseif st_o == Int8(1)
-                    dst[di] = (isconcretetype(eltype(dst)) && eltype(dst) <: Number) ?
+                    dst[di] = (_is_concrete_num_type(eltype(dst))) ?
                         one(eltype(dst)) : _convert_leaf_target(eltype(dst), 1)
                 elseif ok_z
                     dst[di] = zv
@@ -1585,45 +1585,68 @@ function _has_union_target(@nospecialize(T))
     return false
 end
 
+@inline _nonconcrete_partials(::Type{Vt}, ::Val{N}, v) where {Vt, N} =
+    ForwardDiff.Partials{N, Vt}(ntuple(_ -> v, Val(N)))
+
 function _convert_dual_leaf(::Type{E}, x) where {E}
-    if E <: Dual && x isa Dual && _same_tag(zero(E), x)
-        np = _dual_npartials(x)
-        nt = _dual_npartials(zero(E))
-        if np == 0 && nt > 0
-            Vt = E.parameters[2]
-            v_conv = _convert_dual_leaf(Vt, ForwardDiff.value(x))
-            return Dual{E.parameters[1]}(v_conv, _zero_partials_val(zero(Vt), Val(nt)))
-        elseif np != nt
-            throw(
-                ArgumentError(
-                    lazy"cannot lift Dual of type $(typeof(x)) with $np partials into type $(E) with $nt partials"
+    if E isa DataType && E <: Dual
+        Td_e = E.parameters[1]
+        Vt_e = E.parameters[2]
+        nt_e = E.parameters[3]
+        if x isa Dual && _dual_tag(x) === Td_e
+            np = _dual_npartials(x)
+            if np == 0 && nt_e > 0
+                v_conv = _convert_dual_leaf(Vt_e, ForwardDiff.value(x))
+                if isconcretetype(Vt_e)
+                    return Dual{Td_e}(v_conv, _zero_partials_val(zero(Vt_e), Val(nt_e)))
+                end
+                return Dual{Td_e, Vt_e, nt_e}(
+                    v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), zero(v_conv))
                 )
-            )
-        elseif E.parameters[2] <: Dual && ForwardDiff.value(x) isa Dual
-            Vt_in = E.parameters[2]
-            v_conv = _convert_dual_leaf(Vt_in, ForwardDiff.value(x))
-            ps_conv = _make_partials(
-                typeof(v_conv),
-                ntuple(j -> _convert_dual_leaf(Vt_in, ForwardDiff.partials(x, j)), Val(nt)),
-            )
-            return Dual{E.parameters[1]}(v_conv, ps_conv)
-        elseif !(E.parameters[2] <: Dual) && ForwardDiff.value(x) isa Dual
-            throw(
-                ArgumentError(
-                    lazy"cannot lift nested Dual of type $(typeof(x)) into type $(E)"
+            elseif np != nt_e
+                throw(
+                    ArgumentError(
+                        lazy"cannot lift Dual of type $(typeof(x)) with $np partials into type $(E) with $nt_e partials"
+                    )
                 )
+            elseif Vt_e <: Dual
+                v_conv = _convert_dual_leaf(Vt_e, ForwardDiff.value(x))
+                ps_conv = _make_partials(
+                    typeof(v_conv),
+                    ntuple(j -> _convert_dual_leaf(Vt_e, ForwardDiff.partials(x, j)), Val(nt_e)),
+                )
+                return Dual{Td_e}(v_conv, ps_conv)
+            elseif ForwardDiff.value(x) isa Dual || any(pi -> pi isa Dual, ForwardDiff.partials(x))
+                throw(
+                    ArgumentError(
+                        lazy"cannot lift nested Dual of type $(typeof(x)) into type $(E)"
+                    )
+                )
+            elseif !_is_concrete_dual_type(E)
+                v_conv = convert(Vt_e, ForwardDiff.value(x))
+                ps_conv = ntuple(j -> convert(Vt_e, ForwardDiff.partials(x, j)), Val(nt_e))
+                return Dual{Td_e, Vt_e, nt_e}(v_conv, ForwardDiff.Partials{nt_e, Vt_e}(ps_conv))
+            end
+        elseif x isa Dual && Vt_e <: Dual && _has_dual_tag(typeof(x).parameters[1], Vt_e)
+            v_sub = _convert_dual_leaf(Vt_e, x)
+            if isconcretetype(Vt_e)
+                return Dual{Td_e}(v_sub, _zero_partials_val(v_sub, Val(nt_e)))
+            end
+            return Dual{Td_e, Vt_e, nt_e}(
+                v_sub, _nonconcrete_partials(Vt_e, Val(nt_e), zero(v_sub))
+            )
+        elseif !_is_concrete_dual_type(E) && !(x isa Dual)
+            v_conv = convert(Vt_e, x)
+            return Dual{Td_e, Vt_e, nt_e}(
+                v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), zero(v_conv))
             )
         end
-    elseif E <: Dual && x isa Dual && E.parameters[2] <: Dual &&
-            _has_dual_tag(typeof(x).parameters[1], E.parameters[2])
-        Td_sub = E.parameters[1]
-        Vt_sub = E.parameters[2]
-        nt_sub = _dual_npartials(zero(E))
-        v_sub = _convert_dual_leaf(Vt_sub, x)
-        return Dual{Td_sub}(v_sub, _zero_partials_val(v_sub, Val(nt_sub)))
-    elseif E <: Complex{<:Dual} && x isa Complex && (real(x) isa Dual || imag(x) isa Dual)
+    elseif E <: Complex{<:Dual} && x isa Number
         RE = real(E)
-        return Complex(_convert_dual_leaf(RE, real(x)), _convert_dual_leaf(RE, imag(x)))
+        if (x isa Complex && (real(x) isa Dual || imag(x) isa Dual)) ||
+                !_is_concrete_dual_type(RE)
+            return Complex(_convert_dual_leaf(RE, real(x)), _convert_dual_leaf(RE, imag(x)))
+        end
     end
     return convert(E, x)
 end
@@ -1764,7 +1787,7 @@ function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T
 end
 
 @inline function _inactive_zero(::Type{E}) where {E}
-    if isconcretetype(E) && E <: Number
+    if _is_concrete_num_type(E)
         return (true, zero(E))
     elseif Float64 <: E
         return (true, 0.0)
@@ -2002,8 +2025,8 @@ function _lift_tri_sym_hess_parent(
     same_uplo = !is_sh || template.uplo == p.uplo
     E_t = eltype(pt)
     E_p = eltype(pp)
-    if same_uplo && isconcretetype(E_t) && E_t <: Number &&
-            isconcretetype(E_p) && E_p <: Number &&
+    if same_uplo && _is_concrete_num_type(E_t) &&
+            _is_concrete_num_type(E_p) &&
             (E_p <: Real || E_t <: Complex) &&
             (_dual_type(E_p) === Nothing || _dual_type(E_p) === _dual_type(E_t))
         return _lift_to_dual_p(pt, pp, st)
@@ -2106,7 +2129,7 @@ function _lift_tri_sym_hess_parent(
         )
     end
     ok_z, zv = _inactive_zero(E_t)
-    concrete_num_t = isconcretetype(E_t) && E_t <: Number
+    concrete_num_t = _is_concrete_num_type(E_t)
     D_t = _dual_type(E_t)
     for j in 1:n, i in 1:m
         if !_is_active_entry(template, i, j)
@@ -2162,7 +2185,7 @@ function _alloc_banded_like(
     h_out = max(0, l + u + 1)
     if !(tdata isa SubArray)
         if size(template) == (m, n) && l == getfield(template, :l) && u == getfield(template, :u) &&
-                isconcretetype(E_t) && E_t <: Number
+                _is_concrete_num_type(E_t)
             out_sim = similar(template, E_t)
             out_sim isa T && return out_sim
         end
@@ -2192,14 +2215,19 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                     ForwardDiff.value(template), ForwardDiff.value(p), st
                 )
                 v_conv = convert(Vt, v_lifted)
-                return Dual{Td}(v_conv, _zero_partials_val(zero(Vt), Val(nt)))
+                if isconcretetype(Vt)
+                    return Dual{Td}(v_conv, _zero_partials_val(zero(Vt), Val(nt)))
+                end
+                return Dual{Td, Vt, nt}(
+                    v_conv, _nonconcrete_partials(Vt, Val(nt), zero(v_conv))
+                )
             elseif np != nt
                 throw(
                     ArgumentError(
                         lazy"cannot lift Dual parameter of type $(typeof(p)) with $np partials into template type $(T) with $nt partials"
                     )
                 )
-            elseif T.parameters[2] <: Dual && ForwardDiff.value(p) isa Dual
+            elseif T.parameters[2] <: Dual
                 Td_in = T.parameters[1]
                 Vt_in = T.parameters[2]
                 v_lifted = _lift_to_dual_p(
@@ -2221,7 +2249,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                     ),
                 )
                 return Dual{Td_in}(v_conv, ps_conv)
-            elseif !(T.parameters[2] <: Dual) && ForwardDiff.value(p) isa Dual
+            elseif ForwardDiff.value(p) isa Dual || any(pi -> pi isa Dual, ForwardDiff.partials(p))
                 throw(
                     ArgumentError(
                         lazy"cannot lift nested Dual parameter of type $(typeof(p)) into template type $(T)"
@@ -2236,11 +2264,17 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             v_sub = _convert_dual_leaf(
                 Vt_sub, _lift_to_dual_p(ForwardDiff.value(template), p, st)
             )
-            return Dual{Td_sub}(v_sub, _zero_partials_val(v_sub, Val(nt_sub)))
+            if isconcretetype(Vt_sub)
+                return Dual{Td_sub}(v_sub, _zero_partials_val(v_sub, Val(nt_sub)))
+            end
+            return Dual{Td_sub, Vt_sub, nt_sub}(
+                v_sub, _nonconcrete_partials(Vt_sub, Val(nt_sub), zero(v_sub))
+            )
         end
-        return convert(T, p)
+        return _is_concrete_dual_type(T) ? convert(T, p) : _convert_dual_leaf(T, p)
     elseif template isa Complex{<:Dual} && p isa Number
-        if p isa Complex && (real(p) isa Dual || imag(p) isa Dual)
+        if (p isa Complex && (real(p) isa Dual || imag(p) isa Dual)) ||
+                !_is_concrete_dual_type(real(T))
             return Complex(
                 _lift_to_dual_p(real(template), real(p), st),
                 _lift_to_dual_p(imag(template), imag(p), st),
@@ -2319,14 +2353,14 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             else
                 pp_raw
             end
-        elseif isconcretetype(eltype(p)) && eltype(p) <: Number
+        elseif _is_concrete_num_type(eltype(p))
             (pt_p isa AbstractVector && ndims(p) == 2 && size(p, 1) == 1) ?
                 vec(adjoint(p)) : adjoint(p)
         else
             _untranspose_for_lift(p, true, pt_p isa AbstractVector)
         end
         if (ismutable(p) || !isbitstype(typeof(p))) &&
-                !(isconcretetype(eltype(pt_p)) && eltype(pt_p) <: Number)
+                !(_is_concrete_num_type(eltype(pt_p)))
             empty_pt = _alloc_empty_container_like(pt_p, size(p_parent))
             if empty_pt !== nothing
                 placeholder = LinearAlgebra.Adjoint(empty_pt)
@@ -2358,14 +2392,14 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             else
                 pp_raw
             end
-        elseif isconcretetype(eltype(p)) && eltype(p) <: Number
+        elseif _is_concrete_num_type(eltype(p))
             (pt_p isa AbstractVector && ndims(p) == 2 && size(p, 1) == 1) ?
                 vec(transpose(p)) : transpose(p)
         else
             _untranspose_for_lift(p, false, pt_p isa AbstractVector)
         end
         if (ismutable(p) || !isbitstype(typeof(p))) &&
-                !(isconcretetype(eltype(pt_p)) && eltype(pt_p) <: Number)
+                !(_is_concrete_num_type(eltype(pt_p)))
             empty_pt = _alloc_empty_container_like(pt_p, size(p_parent))
             if empty_pt !== nothing
                 placeholder = LinearAlgebra.Transpose(empty_pt)
@@ -2416,7 +2450,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 lazy"cannot convert matrix of type $(typeof(p)) to structured matrix type $(T)"
             )
         )
-        if !(isconcretetype(eltype(T)) && eltype(T) <: Number) &&
+        if !(_is_concrete_num_type(eltype(T))) &&
                 (ismutable(p) || !isbitstype(typeof(p)))
             empty_pt = _alloc_empty_container_like(template, size(arr))
             if empty_pt !== nothing && empty_pt isa T
@@ -2450,7 +2484,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         out = _alloc_banded_like(template, size(p, 1), size(p, 2), getfield(p, :l), getfield(p, :u), E_t)
         _register_cyclic_lift_placeholder!(T, p, out, st)
         odata = getfield(out, :data)
-        if isconcretetype(E_t) && E_t <: Number
+        if _is_concrete_num_type(E_t)
             fill!(odata, zero(E_t))
         end
         l_t = getfield(template, :l)
@@ -2498,7 +2532,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         out = _alloc_banded_like(template, m_p, n_p, l_out, u_out, E_t)
         _register_cyclic_lift_placeholder!(T, p, out, st)
         odata = getfield(out, :data)
-        if isconcretetype(E_t) && E_t <: Number
+        if _is_concrete_num_type(E_t)
             fill!(odata, zero(E_t))
         end
         p_r0 = first(axes(p, 1))
@@ -2666,7 +2700,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             ) ? e_v + oftype(e_v, st_v / 2) : e_v
         return StepRange{E, S}(s_v, st_v, e_pad)
     elseif template isa AbstractArray
-        if isconcretetype(eltype(T)) && eltype(T) <: Number
+        if _is_concrete_num_type(eltype(T))
             out = if p isa AbstractArray &&
                     any(ax -> first(ax) != 1, axes(template)) &&
                     !any(ax -> first(ax) != 1, axes(p)) &&
@@ -2749,6 +2783,53 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                         _is_banded_matrix(template) ||
                         p isa _LAStructuredParent || _has_union_sparse_or_la_parent(p)
                 )
+                if !_is_builtin_array(p) && typeof(p).name.wrapper === T.name.wrapper &&
+                        all(i -> isassigned(p, i), eachindex(p))
+                    cand_map = try
+                        map(
+                            pv -> _lift_array_elem(
+                                template, firstindex(template), false, pv, eltype(T), st
+                            ),
+                            p,
+                        )
+                    catch err
+                        err isa InterruptException && rethrow()
+                        nothing
+                    end
+                    if cand_map !== nothing &&
+                            typeof(cand_map).name.wrapper === T.name.wrapper &&
+                            size(cand_map) == size(p)
+                        res_m = if cand_map isa T
+                            cand_map
+                        else
+                            try
+                                c1 = convert(T, cand_map)
+                                c1 isa T ? c1 : nothing
+                            catch err
+                                err isa InterruptException && rethrow()
+                                nothing
+                            end
+                        end
+                        if res_m === nothing && isconcretetype(T) && fieldcount(T) > 0 &&
+                                fieldcount(typeof(cand_map)) == fieldcount(T)
+                            res_m = try
+                                T(
+                                    ntuple(
+                                        i -> convert(fieldtype(T, i), getfield(cand_map, i)),
+                                        fieldcount(T),
+                                    )...
+                                )
+                            catch err
+                                err isa InterruptException && rethrow()
+                                nothing
+                            end
+                        end
+                        if res_m isa T
+                            _register_cyclic_lift_placeholder!(T, p, res_m, st)
+                            return res_m
+                        end
+                    end
+                end
                 out = similar(p, eltype(T))
                 _register_cyclic_lift_placeholder!(T, p, out, st)
                 same_size = size(template) == size(p)
