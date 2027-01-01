@@ -1,3 +1,34 @@
+function _validate_reinit_dual_compat(
+        cache_dual::Dual, in_d::Dual, kind::String, in_type
+    )
+    d_c = cache_dual
+    d_in = in_d
+    while d_in isa Dual
+        while d_c isa Dual && !_same_tag(d_c, d_in)
+            d_c = ForwardDiff.value(d_c)
+        end
+        if !(d_c isa Dual)
+            throw(
+                ArgumentError(
+                    lazy"cannot reinitialize a cache with Dual tag $(typeof(cache_dual)) using $kind of type $(in_type)"
+                )
+            )
+        end
+        ni = _dual_npartials(d_in)
+        nc = _dual_npartials(d_c)
+        if ni != 0 && ni != nc
+            throw(
+                ArgumentError(
+                    lazy"cannot reinitialize a cache with Dual tag $(typeof(cache_dual)) ($nc partials) using $kind of type $(in_type) ($ni partials)"
+                )
+            )
+        end
+        d_c = ForwardDiff.value(d_c)
+        d_in = ForwardDiff.value(d_in)
+    end
+    return nothing
+end
+
 function InternalAPI.reinit!(
         cache::NonlinearSolveForwardDiffCache, args...;
         p = cache.p, u0 = nothing, u = nothing, abstol = nothing, reltol = nothing, kwargs...
@@ -6,30 +37,7 @@ function InternalAPI.reinit!(
     p_d isa _UnorderableDual && throw(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
     )
-    if p_d isa Dual && _same_tag(p_d, cache.dual)
-        d_chk_c = cache.dual
-        d_chk_p = p_d
-        while d_chk_c isa Dual && d_chk_p isa Dual && _same_tag(d_chk_c, d_chk_p)
-            np = _dual_npartials(d_chk_p)
-            nc = _dual_npartials(d_chk_c)
-            if np != 0 && np != nc
-                throw(
-                    ArgumentError(
-                        lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) ($nc partials) using parameters of type $(typeof(p)) ($np partials)"
-                    )
-                )
-            end
-            d_chk_c = ForwardDiff.value(d_chk_c)
-            d_chk_p = ForwardDiff.value(d_chk_p)
-        end
-    elseif p_d isa Dual &&
-            !_has_dual_tag(typeof(p_d).parameters[1], typeof(ForwardDiff.value(cache.dual)))
-        throw(
-            ArgumentError(
-                lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) using parameters of type $(typeof(p))"
-            )
-        )
-    end
+    p_d isa Dual && _validate_reinit_dual_compat(cache.dual, p_d, "parameters", typeof(p))
     has_p_tag = _has_tag_in_container(cache.dual, p)
     raw_values_p = has_p_tag ? _strip_duals(p) : p
     if has_p_tag
@@ -79,23 +87,7 @@ function InternalAPI.reinit!(
     u0_d isa _UnorderableDual && throw(
         ArgumentError(lazy"cannot strip ForwardDiff Duals from u0 of type $(typeof(u0_state))")
     )
-    if u0_d isa Dual && _same_tag(u0_d, cache.dual)
-        d_chk_c = cache.dual
-        d_chk_u = u0_d
-        while d_chk_c isa Dual && d_chk_u isa Dual && _same_tag(d_chk_c, d_chk_u)
-            nu = _dual_npartials(d_chk_u)
-            nc = _dual_npartials(d_chk_c)
-            if nu != 0 && nu != nc
-                throw(
-                    ArgumentError(
-                        lazy"cannot reinitialize a cache with Dual tag $(typeof(cache.dual)) ($nc partials) using u0 of type $(typeof(u0_state)) ($nu partials)"
-                    )
-                )
-            end
-            d_chk_c = ForwardDiff.value(d_chk_c)
-            d_chk_u = ForwardDiff.value(d_chk_u)
-        end
-    end
+    u0_d isa Dual && _validate_reinit_dual_compat(cache.dual, u0_d, "u0", typeof(u0_state))
     a = _primal_tol(abstol)
     r = _primal_tol(reltol)
     if cache.native isa Val{true}

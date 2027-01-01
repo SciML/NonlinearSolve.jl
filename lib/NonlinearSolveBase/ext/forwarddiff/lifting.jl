@@ -589,8 +589,6 @@ function _offset_target_axes(
     return Tuple(target)
 end
 
-_has_non_oneto_axes(a) = any(ax -> !(ax isa Base.OneTo), axes(a))
-
 function _match_idx_axis(i_ax, p_ax)
     if nameof(typeof(i_ax)) === :IdOffsetRange
         off = first(p_ax) == 1 ? (first(i_ax) - 1) : (first(p_ax) - 1)
@@ -1609,7 +1607,20 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
                 ntuple(j -> _convert_dual_leaf(Vt_in, ForwardDiff.partials(x, j)), Val(nt)),
             )
             return Dual{E.parameters[1]}(v_conv, ps_conv)
+        elseif !(E.parameters[2] <: Dual) && ForwardDiff.value(x) isa Dual
+            throw(
+                ArgumentError(
+                    lazy"cannot lift nested Dual of type $(typeof(x)) into type $(E)"
+                )
+            )
         end
+    elseif E <: Dual && x isa Dual && E.parameters[2] <: Dual &&
+            _has_dual_tag(typeof(x).parameters[1], E.parameters[2])
+        Td_sub = E.parameters[1]
+        Vt_sub = E.parameters[2]
+        nt_sub = _dual_npartials(zero(E))
+        v_sub = _convert_dual_leaf(Vt_sub, x)
+        return Dual{Td_sub}(v_sub, _zero_partials_val(v_sub, Val(nt_sub)))
     elseif E <: Complex{<:Dual} && x isa Complex && (real(x) isa Dual || imag(x) isa Dual)
         RE = real(E)
         return Complex(_convert_dual_leaf(RE, real(x)), _convert_dual_leaf(RE, imag(x)))
@@ -2210,7 +2221,22 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                     ),
                 )
                 return Dual{Td_in}(v_conv, ps_conv)
+            elseif !(T.parameters[2] <: Dual) && ForwardDiff.value(p) isa Dual
+                throw(
+                    ArgumentError(
+                        lazy"cannot lift nested Dual parameter of type $(typeof(p)) into template type $(T)"
+                    )
+                )
             end
+        elseif p isa Dual && T.parameters[2] <: Dual &&
+                _has_dual_tag(typeof(p).parameters[1], T.parameters[2])
+            Td_sub = T.parameters[1]
+            Vt_sub = T.parameters[2]
+            nt_sub = _dual_npartials(template)
+            v_sub = _convert_dual_leaf(
+                Vt_sub, _lift_to_dual_p(ForwardDiff.value(template), p, st)
+            )
+            return Dual{Td_sub}(v_sub, _zero_partials_val(v_sub, Val(nt_sub)))
         end
         return convert(T, p)
     elseif template isa Complex{<:Dual} && p isa Number
@@ -2643,7 +2669,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             elseif !(T <: Union{Array, StaticArray}) && p isa AbstractArray &&
                     !(p isa Union{SubArray, Base.ReshapedArray, PermutedDimsArray}) &&
                     typeof(p).name.wrapper === T.name.wrapper
-                mapped = map(_ConvertEltype{eltype(T)}(), p)
+                mapped = _safe_map_convert(eltype(T), p)
                 if mapped isa T
                     mapped
                 else
@@ -2658,7 +2684,7 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             elseif p isa AbstractArray && eltype(T) <: Union{Dual, Complex{<:Dual}} &&
                     eltype(p) !== eltype(T) &&
                     (eltype(p) <: Union{Dual, Complex{<:Dual}} || !isconcretetype(eltype(p)))
-                mapped = map(_ConvertEltype{eltype(T)}(), p)
+                mapped = _safe_map_convert(eltype(T), p)
                 mapped isa T ? mapped : convert(T, mapped)
             else
                 convert(T, p)
@@ -2821,7 +2847,23 @@ end
 struct _ConvertEltype{T} end
 @inline (::_ConvertEltype{T})(x) where {T} = _convert_dual_leaf(T, x)
 
-_convert_u0_eltype(::Type{D}, u0::Number) where {D} = convert(D, u0)
+function _safe_map_convert(::Type{E_t}, p::AbstractArray) where {E_t}
+    if !isbitstype(eltype(p)) && ArrayInterface.can_setindex(p)
+        mapped = similar(p, E_t)
+        ok_z, zv = _inactive_zero(E_t)
+        for i in eachindex(p)
+            if isassigned(p, i)
+                mapped[i] = _convert_dual_leaf(E_t, p[i])
+            elseif ok_z
+                mapped[i] = zv
+            end
+        end
+        return mapped
+    end
+    return map(_ConvertEltype{E_t}(), p)
+end
+
+_convert_u0_eltype(::Type{D}, u0::Number) where {D} = _convert_dual_leaf(D, u0)
 _convert_u0_eltype(::Type{D}, u0::AbstractArray{D}) where {D} = u0
 _convert_u0_eltype(::Type{D}, u0::AbstractArray) where {D} = map(_ConvertEltype{D}(), u0)
 _convert_u0_eltype(::Type, u0) = u0

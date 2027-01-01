@@ -2270,3 +2270,166 @@ end
     @test ForwardDiff.partials(sol_tup_55.u[1], 1) ≈
         ForwardDiff.partials(ref_tup_55, 1) atol = 1.0e-10
 end
+
+struct _R56TagA end
+struct _R56TagB end
+
+@testset "R56 regressions" begin
+    Dp56 = promote_type(
+        ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R56TagA(), Float64)), Float64, 1},
+        ForwardDiff.Dual{typeof(ForwardDiff.Tag(_R56TagB(), Float64)), Float64, 1},
+    )
+    To56 = Dp56.parameters[1]
+    Ti56 = To56 === typeof(ForwardDiff.Tag(_R56TagA(), Float64)) ?
+        typeof(ForwardDiff.Tag(_R56TagB(), Float64)) :
+        typeof(ForwardDiff.Tag(_R56TagA(), Float64))
+    Do56 = ForwardDiff.Dual{To56, Float64, 1}
+    Di2_56 = ForwardDiff.Dual{Ti56, Float64, 2}
+    Di3_56 = ForwardDiff.Dual{Ti56, Float64, 3}
+    Di0_56 = ForwardDiff.Dual{Ti56, Float64, 0}
+    Do_i2_56 = ForwardDiff.Dual{To56, Di2_56, 1}
+    Di_o_56 = ForwardDiff.Dual{Ti56, Do56, 1}
+
+    # P0-1a: unused mismatched inner partial width must not hang
+    a_56 = Do_i2_56(
+        Di2_56(4.0, ForwardDiff.Partials((1.0, 2.0))),
+        ForwardDiff.Partials((Di2_56(3.0, ForwardDiff.Partials((0.5, 0.25))),)),
+    )
+    b3_56 = Di3_56(5.0, ForwardDiff.Partials((1.0, 0.0, 0.0)))
+    sol_u56 = solve(
+        NonlinearProblem((u, p) -> [u[1]^2 - p.a], [2.5], (a = a_56, unused = b3_56)),
+        Broyden(),
+    )
+    ref_u56 = sqrt(a_56)
+    @test ForwardDiff.value(ForwardDiff.value(sol_u56.u[1])) ≈
+        ForwardDiff.value(ForwardDiff.value(ref_u56)) atol = 1.0e-10
+    @test collect(ForwardDiff.partials(ForwardDiff.value(sol_u56.u[1]))) ≈
+        collect(ForwardDiff.partials(ForwardDiff.value(ref_u56))) atol = 1.0e-10
+    @test collect(ForwardDiff.partials(ForwardDiff.partials(sol_u56.u[1], 1))) ≈
+        collect(ForwardDiff.partials(ForwardDiff.partials(ref_u56, 1))) atol = 1.0e-10
+
+    # P0-1b: inner N=0 widening in IntervalNonlinearProblem and reinit!
+    a_56b = Do_i2_56(
+        Di2_56(2.0, ForwardDiff.Partials((1.0, 2.0))),
+        ForwardDiff.Partials((Di2_56(3.0, ForwardDiff.Partials((0.5, 0.25))),)),
+    )
+    b0_56 = Di0_56(5.0, ForwardDiff.Partials{0, Float64}(()))
+    sol_iv0_56 = solve(
+        IntervalNonlinearProblem((t, p) -> t^2 - (p.a + p.b), (0.5, 5.0), (a = a_56b, b = b0_56)),
+        Brent(),
+    )
+    ref_iv0_56 = sqrt(a_56b + b0_56)
+    @test ForwardDiff.value(ForwardDiff.value(sol_iv0_56.u)) ≈
+        ForwardDiff.value(ForwardDiff.value(ref_iv0_56)) atol = 1.0e-10
+    @test collect(ForwardDiff.partials(ForwardDiff.value(sol_iv0_56.u))) ≈
+        collect(ForwardDiff.partials(ForwardDiff.value(ref_iv0_56))) atol = 1.0e-10
+    @test collect(ForwardDiff.partials(ForwardDiff.partials(sol_iv0_56.u, 1))) ≈
+        collect(ForwardDiff.partials(ForwardDiff.partials(ref_iv0_56, 1))) atol = 1.0e-10
+
+    c_u0_56 = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.5], (a = a_56b,)), Broyden())
+    reinit!(c_u0_56, [Di0_56(2.0, ForwardDiff.Partials{0, Float64}(()))])
+    @test SciMLBase.successful_retcode(solve!(c_u0_56))
+
+    # P0-3: IntervalNonlinearProblem with inverted tag order Ti ≺ To
+    b_inv_56 = Di_o_56(
+        Do56(5.0, ForwardDiff.Partials((7.0,))),
+        ForwardDiff.Partials((Do56(3.0, ForwardDiff.Partials((11.0,))),)),
+    )
+    tspan_56 = (
+        Do56(0.5, ForwardDiff.Partials((1.0,))),
+        Do56(5.0, ForwardDiff.Partials((1.0,))),
+    )
+    sol_iva_56 = solve(IntervalNonlinearProblem((t, _) -> t^2 - b_inv_56, tspan_56), Brent())
+    ref_iva_56 = sqrt(b_inv_56)
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.value(sol_iva_56.u))) ≈
+        ForwardDiff.value(ForwardDiff.value(ref_iva_56)) atol = 1.0e-8
+    @test ForwardDiff.partials(ForwardDiff.value(ForwardDiff.value(sol_iva_56.u)), 1) ≈
+        ForwardDiff.partials(ForwardDiff.value(ref_iva_56), 1) atol = 1.0e-8
+    @test ForwardDiff.value(ForwardDiff.partials(ForwardDiff.value(sol_iva_56.u), 1)) ≈
+        ForwardDiff.value(ForwardDiff.partials(ref_iva_56, 1)) atol = 1.0e-8
+    @test ForwardDiff.partials(ForwardDiff.partials(ForwardDiff.value(sol_iva_56.u), 1), 1) ≈
+        ForwardDiff.partials(ForwardDiff.partials(ref_iva_56, 1), 1) atol = 1.0e-8
+
+    a_out_56 = Do56(2.0, ForwardDiff.Partials((1.0,)))
+    sol_ivb_56 = solve(
+        IntervalNonlinearProblem((t, p) -> t^2 - (p.a + b_inv_56), (0.5, 5.0), (a = a_out_56,)),
+        Brent(),
+    )
+    ref_ivb_56 = sqrt(a_out_56 + b_inv_56)
+    for f_o in (ForwardDiff.value, x -> ForwardDiff.partials(x, 1))
+        for f_i in (ForwardDiff.value, x -> ForwardDiff.partials(x, 1))
+            for f_ii in (ForwardDiff.value, x -> ForwardDiff.partials(x, 1))
+                @test f_ii(f_i(f_o(sol_ivb_56.u))) ≈ f_ii(f_i(f_o(ref_ivb_56))) atol = 1.0e-8
+            end
+        end
+    end
+
+    # P0-4: inner-tag-only N=0, mismatched N=3, and inverted Dual in reinit!
+    p0_56 = (
+        a = Do_i2_56(
+            Di2_56(4.0, ForwardDiff.Partials((1.0, 0.0))),
+            ForwardDiff.Partials((Di2_56(1.0, ForwardDiff.Partials((0.0, 0.0))),)),
+        ),
+    )
+    c_p04_56 = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.5], p0_56), Broyden())
+    reinit!(c_p04_56; p = (a = Di0_56(9.0, ForwardDiff.Partials{0, Float64}(())),))
+    s_p04_56 = solve!(c_p04_56)
+    @test SciMLBase.successful_retcode(s_p04_56)
+    @test ForwardDiff.value(ForwardDiff.value(s_p04_56.u[1])) ≈ 3.0 atol = 1.0e-10
+    @test_throws ArgumentError reinit!(
+        c_p04_56; p = (a = Di3_56(9.0, ForwardDiff.Partials((1.0, 0.0, 0.0))),)
+    )
+    Di2_o_56 = ForwardDiff.Dual{Ti56, Do56, 2}
+    @test_throws ArgumentError reinit!(
+        c_p04_56;
+        p = (
+            a = Di2_o_56(
+                Do56(9.0, ForwardDiff.Partials((1.0,))),
+                ForwardDiff.Partials(
+                    (Do56(0.0, ForwardDiff.Partials((0.0,))), Do56(0.0, ForwardDiff.Partials((0.0,))))
+                ),
+            ),
+        ),
+    )
+
+    # P1-1: scalar N=0 Dual u0 with N=1 Dual p in init
+    D0_s56 = ForwardDiff.Dual{To56, Float64, 0}
+    c_sc0_56 = init(
+        NonlinearProblem(
+            (u, p) -> u^2 - p.a,
+            D0_s56(1.5, ForwardDiff.Partials{0, Float64}(())),
+            (a = Do56(4.0, ForwardDiff.Partials((1.0,))),),
+        ),
+        NewtonRaphson(),
+    )
+    s_sc0_56 = solve!(c_sc0_56)
+    @test SciMLBase.successful_retcode(s_sc0_56)
+    @test ForwardDiff.value(s_sc0_56.u) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_sc0_56.u, 1) ≈ 0.25 atol = 1.0e-10
+
+    # P1-2: SparseMatrixCSC{Any} / SparseVector{Any} with #undef in nzval into concrete Dual
+    for T_num in (Float64, BigFloat)
+        DT_56 = ForwardDiff.Dual{To56, T_num, 1}
+        sp_t56 = SparseMatrixCSC(
+            2, 2, [1, 2, 3], [1, 2],
+            [DT_56(T_num(4), ForwardDiff.Partials((T_num(1),))), DT_56(T_num(1), ForwardDiff.Partials((T_num(0),)))],
+        )
+        c_sp56 = init(NonlinearProblem((u, p) -> [u[1]^2 - p.nzval[1]], [T_num(2)], sp_t56), Broyden())
+        nz_p56 = Vector{Any}(undef, 2)
+        nz_p56[1] = 9.0
+        reinit!(c_sp56; p = SparseMatrixCSC(2, 2, [1, 2, 3], [1, 2], nz_p56))
+        s_sp56 = solve!(c_sp56)
+        @test SciMLBase.successful_retcode(s_sp56)
+        @test ForwardDiff.value(s_sp56.u[1]) ≈ 3.0 atol = 1.0e-10
+
+        sv_t56 = SparseVector(
+            2, [1, 2],
+            [DT_56(T_num(4), ForwardDiff.Partials((T_num(1),))), DT_56(T_num(1), ForwardDiff.Partials((T_num(0),)))],
+        )
+        c_sv56 = init(NonlinearProblem((u, p) -> [u[1]^2 - p.nzval[1]], [T_num(2)], sv_t56), Broyden())
+        reinit!(c_sv56; p = SparseVector(2, [1, 2], nz_p56))
+        s_sv56 = solve!(c_sv56)
+        @test SciMLBase.successful_retcode(s_sv56)
+        @test ForwardDiff.value(s_sv56.u[1]) ≈ 3.0 atol = 1.0e-10
+    end
+end

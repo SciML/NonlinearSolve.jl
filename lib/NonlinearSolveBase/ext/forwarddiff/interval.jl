@@ -77,6 +77,15 @@ end
 # consecutive slopes agree or relative disagreement starts growing from cancellation. Time
 # arguments stay free of the active AD tag so interpolants keep their floating-point buffers
 # while nested outer Dual tags still propagate through `u`.
+@inline function _needs_outer_t_wrap(
+        ::Type{D_outer}, ::Type{Dt}
+    ) where {D_outer <: Dual, Dt <: Dual}
+    T = D_outer.parameters[1]
+    Dt.parameters[1] === T && return true
+    P = _safe_promote_dual(D_outer, Dt)
+    return P === _UnorderableDual || P.parameters[1] !== T
+end
+
 @inline _wrap_interval_t(::Dual{T, V, N}, t) where {T, V, N} =
     Dual{T}(t, _zero_partials_val(t, Val(N)))
 
@@ -97,10 +106,7 @@ function _interval_time_derivative(f_orig, p, u, f_at_root, t_lo, t_hi)
     hi_val = U(_strip_all_duals(t_hi))
     scale = max(abs(u_val), one(U))
     tol = sqrt(eps(U))
-    wrap_t = u isa Dual && (
-        _safe_promote_dual(typeof(f_at_root), typeof(u)) === _UnorderableDual ||
-            _same_tag(f_at_root, u)
-    )
+    wrap_t = u isa Dual && _needs_outer_t_wrap(typeof(f_at_root), typeof(u))
     eval_f(t) = _strip_tag(
         f_at_root,
         f_orig(wrap_t ? _wrap_interval_t(f_at_root, t) : t, p),
@@ -236,10 +242,8 @@ function _interval_secant_solve(
         has_T_in_src = _has_dual_tag(T, typeof(d_src_p)) ||
             _has_dual_tag(T, typeof(d_src_f))
         u_stripped = _strip_tspan_only_duals(u, d_src_p, d_src_f)
-        u_eval = u_stripped isa Dual && (
-                _safe_promote_dual(typeof(d), typeof(u_stripped)) === _UnorderableDual ||
-                _same_tag(d, u_stripped)
-            ) ? Dual{T}(u_stripped, _zero_partials_val(u_stripped, Val(N))) : u_stripped
+        u_eval = u_stripped isa Dual && _needs_outer_t_wrap(typeof(d), typeof(u_stripped)) ?
+            Dual{T}(u_stripped, _zero_partials_val(u_stripped, Val(N))) : u_stripped
     end
     f_at_root = if !has_T_in_src && u_eval isa Dual
         f_probe = f_orig(_strip_all_duals(u_stripped), prob.p)

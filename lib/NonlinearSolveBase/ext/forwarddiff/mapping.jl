@@ -56,7 +56,7 @@ end
     return Dual{T}(ForwardDiff.value(x), _make_partials(V_x, ntuple(_ -> zero(V_x), Val(N_d))))
 end
 function (::RetagDual{T, D})(x::Dual) where {T, D}
-    d = convert(D, x)
+    d = _convert_dual_leaf(D, x)
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
 (::RetagDual)(x) = x
@@ -516,6 +516,28 @@ function _map_banded_matrix(g::G, x, state) where {G}
         cached !== x && (st.changes += 1)
         return cached
     end
+    is_custom_data = !(
+        _is_builtin_array(data) || _is_dense_offset_array(data) ||
+            (data isa SubArray && _is_dense_subarray_parent(parent(data)))
+    )
+    if is_custom_data
+        x in st.active && return x
+        push!(st.active, x)
+        data_new = try
+            _map_duals(g, data, st)
+        finally
+            delete!(st.active, x)
+        end
+        if data_new === data || size(data_new) != size(data) ||
+                typeof(data_new).name.wrapper !== typeof(data).name.wrapper
+            st.memo[x] = x
+            return x
+        end
+        out_c = parentmodule(typeof(x))._BandedMatrix(data_new, m, l, u)
+        st.changes += 1
+        st.memo[x] = out_c
+        return out_c
+    end
     if x in st.active
         if !_has_duals(x)
             st.memo[x] = x
@@ -851,7 +873,7 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                         st.imm_memo[imm_key] = (x, false)
                         return x
                     end
-                    out_cyc = if any(ax -> first(ax) != 1, axes(x))
+                    out_cyc = if _has_non_oneto_axes(x)
                         similar(x, _is_open_scalar_type(eltype(x)) ? eltype(x) : Any)
                     else
                         parent_dims, new_inds = _subarray_shape(x, size(x))
@@ -918,7 +940,7 @@ function _map_subarray(g::G, x::SubArray, state) where {G}
                 return x
             end
             out_arr = _is_open_scalar_type(eltype(x)) ? tmp : _narrow_conflict_array(tmp, T0)
-            if any(ax -> first(ax) != 1, axes(x))
+            if _has_non_oneto_axes(x)
                 out_s = similar(x, eltype(out_arr))
                 for (oi, ti) in zip(eachindex(out_s), eachindex(out_arr))
                     isassigned(out_arr, ti) || continue
@@ -2761,7 +2783,7 @@ end
     return Dual{T}(v, _make_partials(typeof(v), ()))
 end
 function (r::_SanitizeAndRetag{T, D})(x::Dual) where {T, D}
-    d = r.san(convert(D, x))
+    d = r.san(_convert_dual_leaf(D, x))
     return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
 end
 (::_SanitizeAndRetag)(x) = x

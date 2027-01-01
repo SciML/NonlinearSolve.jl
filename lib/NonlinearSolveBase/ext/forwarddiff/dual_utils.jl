@@ -186,13 +186,27 @@ _StrippedIntervalF{T, N}(f::F, p::P) where {T, N, F, P} =
 
 _strip_tag_type(::Val{T}, x::Dual{T}) where {T} = ForwardDiff.value(x)
 function _strip_tag_type(v::Val{T}, x::Dual{S}) where {T, S}
-    v_new = _strip_tag_type(v, ForwardDiff.value(x))
-    return Dual{S}(
-        v_new,
-        _make_partials(typeof(v_new), map(p -> _strip_tag_type(v, p), Tuple(ForwardDiff.partials(x))))
-    )
+    P = _safe_promote_dual(Dual{S, Float64, 1}, Dual{T, Float64, 1})
+    if P !== _UnorderableDual && P.parameters[1] === S
+        v_new = _strip_tag_type(v, ForwardDiff.value(x))
+        return Dual{S}(
+            v_new,
+            _make_partials(
+                typeof(v_new),
+                map(p -> _strip_tag_type(v, p), Tuple(ForwardDiff.partials(x))),
+            ),
+        )
+    end
+    return x
 end
 _strip_tag_type(::Val{T}, x) where {T} = x
+
+function _promote_nondual_with_dual(
+        ::Type{R}, ::Type{Dual{T, V, N}}
+    ) where {R, T, V, N}
+    Vp = V <: Dual ? _promote_nondual_with_dual(R, V) : promote_type(R, V)
+    return Dual{T, Vp, N}
+end
 
 function _safe_promote_dual(
         ::Type{D1}, ::Type{D2}
@@ -200,21 +214,40 @@ function _safe_promote_dual(
     D1 === D2 && return D1
     if T1 === T2
         if N1 == 0 || N2 == 0 || N1 == N2
-            Vp = (V1 <: Dual && V2 <: Dual) ? _safe_promote_dual(V1, V2) :
+            Vp = if V1 <: Dual && V2 <: Dual
+                _safe_promote_dual(V1, V2)
+            elseif V1 <: Dual
+                _promote_nondual_with_dual(V2, V1)
+            elseif V2 <: Dual
+                _promote_nondual_with_dual(V1, V2)
+            else
                 promote_type(V1, V2)
+            end
             Vp === _UnorderableDual && return _UnorderableDual
             return Dual{T1, Vp, N1 == 0 ? N2 : N1}
         end
         return _UnorderableDual
     end
-    try
-        return promote_type(D1, D2)
+    P_tag = try
+        promote_type(Dual{T1, Float64, 1}, Dual{T2, Float64, 1})
     catch
-        return _UnorderableDual
+        _UnorderableDual
     end
+    P_tag === _UnorderableDual && return _UnorderableDual
+    if P_tag <: Dual{T1}
+        Vp = V1 <: Dual ? _safe_promote_dual(V1, D2) : _promote_nondual_with_dual(V1, D2)
+        Vp === _UnorderableDual && return _UnorderableDual
+        return Dual{T1, Vp, N1}
+    elseif P_tag <: Dual{T2}
+        Vp = V2 <: Dual ? _safe_promote_dual(D1, V2) : _promote_nondual_with_dual(V2, D1)
+        Vp === _UnorderableDual && return _UnorderableDual
+        return Dual{T2, Vp, N2}
+    end
+    return _UnorderableDual
 end
 function _safe_promote_dual(::Type{D1}, ::Type{D2}) where {D1 <: Dual, D2 <: Dual}
     D1 === D2 && return D1
+    (!isconcretetype(D1) || !isconcretetype(D2)) && return _UnorderableDual
     try
         return promote_type(D1, D2)
     catch
@@ -523,6 +556,7 @@ _is_dense_indexable(::Any) = false
 end
 _is_generic_memory(::Any) = false
 
+_has_non_oneto_axes(a) = any(ax -> !(ax isa Base.OneTo), axes(a))
 _is_builtin_array(x) = x isa Array || x isa StaticArray || _is_generic_memory(x)
 _is_builtin_dict(x) = x isa Dict || x isa Base.ImmutableDict || x isa Base.IdDict
 
