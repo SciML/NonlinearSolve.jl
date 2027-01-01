@@ -18,22 +18,39 @@ end
 function _alloc_cyclic_lift_placeholder(tbuf, pbuf, st::_LiftState, depth::Int = 0)
     depth > 4 && return pbuf
     if tbuf isa Dual && pbuf isa Real
-        return convert(typeof(tbuf), pbuf)
+        return _convert_dual_leaf(typeof(tbuf), pbuf)
     elseif tbuf isa Complex{<:Dual} && pbuf isa Number
-        return convert(typeof(tbuf), pbuf)
+        return _convert_dual_leaf(typeof(tbuf), pbuf)
     elseif tbuf isa AbstractArray && pbuf isa AbstractArray
         if ismutable(pbuf) && ArrayInterface.can_setindex(pbuf)
             E = eltype(tbuf)
             out = similar(pbuf, E)
-            if E <: Number
+            if E <: Number && !(_is_sparse_csc(pbuf) || _is_sparse_vec(pbuf))
                 for i in eachindex(pbuf)
                     isassigned(pbuf, i) || continue
-                    out[i] = convert(E, pbuf[i])
+                    out[i] = _convert_leaf_target(E, pbuf[i])
+                end
+            elseif !(E <: Number) && size(tbuf) == size(pbuf) && !(
+                    _is_sparse_csc(pbuf) || _is_sparse_vec(pbuf) ||
+                        _is_sparse_csc(tbuf) || _is_sparse_vec(tbuf)
+                )
+                for (io, it, ip) in zip(eachindex(out), eachindex(tbuf), eachindex(pbuf))
+                    isassigned(tbuf, it) && isassigned(pbuf, ip) || continue
+                    tv = tbuf[it]
+                    pv = pbuf[ip]
+                    ismutable(pv) && (typeof(tv), pv) in st.active && continue
+                    lv = _alloc_cyclic_lift_placeholder(tv, pv, st, depth + 1)
+                    try
+                        out[io] = lv
+                    catch err
+                        err isa InterruptException && rethrow()
+                    end
                 end
             end
             return out
         elseif eltype(tbuf) <: Number
-            return convert(typeof(tbuf), pbuf)
+            mapped = _safe_map_convert(eltype(tbuf), pbuf)
+            return mapped isa typeof(tbuf) ? mapped : convert(typeof(tbuf), pbuf)
         end
     elseif tbuf isa AbstractDict && pbuf isa AbstractDict && ismutable(pbuf)
         return empty(tbuf, keytype(tbuf), valtype(tbuf))

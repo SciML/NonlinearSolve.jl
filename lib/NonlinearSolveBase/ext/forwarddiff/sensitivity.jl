@@ -588,7 +588,7 @@ function _u0_only_partials(
             zero(ForwardDiff.Partials(ntuple(_ -> zero(u_work), Val(N))))
         if postcondition !== nothing
             u_post = _apply_postcondition_dual(
-                postcondition, ad_prob, alg, u_work, u_p, dual_post, values_p_work, post_cache_work
+                postcondition, ad_prob, alg, u_work, u_p, dual_post, values_p_jac, post_cache_work
             )
             u_post !== nothing ?
                 ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, u_post, j), Val(N))) :
@@ -602,7 +602,7 @@ function _u0_only_partials(
         u_partials = _partials_from_matrix(z, Val(N))
         if postcondition !== nothing
             u_post = _apply_postcondition_dual(
-                postcondition, ad_prob, alg, u_work, u_partials, dual_post, values_p_work, post_cache_work
+                postcondition, ad_prob, alg, u_work, u_partials, dual_post, values_p_jac, post_cache_work
             )
             u_post !== nothing ?
                 map(
@@ -925,18 +925,45 @@ function NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob, f::F, u, p) where {F}
     return ForwardDiff.jacobian(g, u)
 end
 
+@inline function _widen_for_dual_wrap(u::Dual, ::ForwardDiff.Partials{N, Vp}) where {N, Vp}
+    if Vp <: Dual && typeof(u) !== Vp
+        P = _safe_promote_val_type(typeof(u), Vp)
+        P <: Dual && return _WidenInnerDual{P}()(u)
+    end
+    return u
+end
+@inline _widen_for_dual_wrap(u, _) = u
+
+@inline function _widen_partials_for_dual_wrap(
+        u::Dual, p::ForwardDiff.Partials{N, Vp}
+    ) where {N, Vp}
+    if Vp <: Dual && typeof(u) !== Vp
+        P = _safe_promote_val_type(typeof(u), Vp)
+        if P <: Dual && P !== Vp
+            return ForwardDiff.Partials(_convert_partial_tuple(P, Tuple(p)))
+        end
+    end
+    return p
+end
+@inline _widen_partials_for_dual_wrap(_, p) = p
+
+struct _SafeDualPair{T} end
+@inline (::_SafeDualPair{T})(u::Number, p::ForwardDiff.Partials) where {T} =
+    Dual{T}(_widen_for_dual_wrap(u, p), _widen_partials_for_dual_wrap(u, p))
+@inline (::_SafeDualPair{T})(u, p) where {T} = Dual{T}(u, p)
+
 function NonlinearSolveBase.nonlinearsolve_dual_solution(
         u::Number, partials,
         ::Union{<:AbstractArray{<:Dual{T}}, Dual{T}}
     ) where {T}
-    return Dual{T}(u, partials)
+    return _SafeDualPair{T}()(u, partials)
 end
 
 function NonlinearSolveBase.nonlinearsolve_dual_solution(
         u::AbstractArray, partials,
         ::Union{<:AbstractArray{<:Dual{T}}, Dual{T}}
     ) where {T}
-    return map(Dual{T}, u, Utils.restructure(u, partials))
+    return map(_SafeDualPair{T}(), u, Utils.restructure(u, partials))
 end
 
 function NonlinearSolveBase.nonlinearsolve_dual_solution(u, partials, p)

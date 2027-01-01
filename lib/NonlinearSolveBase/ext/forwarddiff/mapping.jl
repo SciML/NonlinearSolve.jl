@@ -1488,7 +1488,7 @@ function _map_readonly_array(g::G, arr, st::_MapState) where {G}
         end
         ro_changed && st.changes == c0 && (st.changes += 1)
         return ro_changed ? typeof(arr)(Tuple(vals)) : arr, ro_changed
-    elseif eltype(arr) === Any
+    elseif eltype(arr) === Any && (_is_builtin_array(arr) || !all(i -> isassigned(arr, i), eachindex(arr)))
         out_arr = similar(Array{Any}, axes(arr))
         ro_changed = false
         for i in eachindex(arr)
@@ -2133,7 +2133,24 @@ function _alloc_cyclic_placeholder(g::G, buf, st::_MapState, depth::Int = 0) whe
     end
     if buf isa Dual
         return g(buf)
-    elseif (buf isa AbstractArray || buf isa AbstractDict) && _has_duals(buf)
+    elseif buf isa AbstractArray && _has_duals(buf)
+        out = _alloc_cyclic_container(g, buf)
+        if depth < 16 && ArrayInterface.can_setindex(out) &&
+                !(_is_sparse_csc(buf) || _is_sparse_vec(buf))
+            for (io, ib) in zip(eachindex(out), eachindex(buf))
+                isassigned(buf, ib) || continue
+                v = buf[ib]
+                ismutable(v) && v in st.active && continue
+                pv = _alloc_cyclic_placeholder(g, v, st, depth + 1)
+                try
+                    out[io] = pv
+                catch err
+                    err isa InterruptException && rethrow()
+                end
+            end
+        end
+        return out
+    elseif buf isa AbstractDict && _has_duals(buf)
         return _alloc_cyclic_container(g, buf)
     elseif depth < 16 && buf isa Tuple && _has_duals(buf)
         return isbitstype(typeof(buf)) ? _map_duals(g, buf) :
@@ -2498,6 +2515,9 @@ function _has_unstripped_tag(
             tag = typeof(d_x).parameters[1]
             return _val_dual_tag_depth(tag, s) >= _val_dual_tag_depth(tag, o)
         end
+        # Inverted tag nesting (Dual{Ti}(Dual{To}(...), ...)) is intentionally
+        # left untouched to match ForwardDiff's Dual{To, Dual{Ti, Dual{To}}}
+        # promotion semantics (see R47 and R55).
         return false
     end
     s isa Complex && return (

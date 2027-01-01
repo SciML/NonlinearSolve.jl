@@ -182,7 +182,23 @@ _StrippedIntervalF{T, N}(f::F, p::P) where {T, N, F, P} =
     _StrippedIntervalF{T, N, F, P}(f, p)
 
 @inline _make_partials(::Type{V}, ::Tuple{}) where {V} = ForwardDiff.Partials{0, V}(())
-@inline _make_partials(::Type, t::Tuple) = ForwardDiff.Partials(t)
+@inline _make_partials(::Type, t::NTuple{N, V}) where {N, V} = ForwardDiff.Partials{N, V}(t)
+@inline _convert_partial_tuple(::Type{P}, t::Tuple) where {P} =
+    map(Base.Fix1(_convert_dual_leaf, P), t)
+@inline _convert_raw_tuple(::Type{V}, t::Tuple) where {V} = map(Base.Fix1(convert, V), t)
+function _make_partials(::Type{V}, t::Tuple) where {V}
+    P = foldl(
+        (acc, x) -> begin
+            R = _safe_promote_type_or_unord(acc, typeof(x))
+            R === _UnorderableDual ? promote_type(acc, typeof(x)) : R
+        end,
+        Base.tail(t); init = typeof(first(t)),
+    )
+    if _is_concrete_num_type(P)
+        return ForwardDiff.Partials(_convert_partial_tuple(P, t))
+    end
+    return ForwardDiff.Partials{length(t), V}(_convert_raw_tuple(V, t))
+end
 
 _strip_tag_type(::Val{T}, x::Dual{T}) where {T} = ForwardDiff.value(x)
 function _strip_tag_type(v::Val{T}, x::Dual{S}) where {T, S}
