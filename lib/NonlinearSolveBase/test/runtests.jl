@@ -54,6 +54,21 @@ run_tests(;
                 @test cache.retcode == SciMLBase.ReturnCode.Success
             end
 
+            @testset "Complex SafeBest tolerances" for u in (1.0 + 2.0im, SA[1.0f0 + 2.0f0im])
+                T = real(eltype(u))
+                default = eps(T)^T(0.8)
+                mode = NonlinearSolveBase.RelNormSafeBestTerminationMode(Base.Fix1(maximum, abs))
+                prob = NonlinearProblem((x, _) -> x, u)
+                for (abstol, reltol) in ((nothing, nothing), (one(T), nothing), (nothing, one(T)))
+                    cache, converged = NonlinearSolveBase.init_safebest_cache(
+                        prob, mode, u, u; abstol, reltol
+                    )
+                    @test cache.abstol === something(abstol, default)
+                    @test cache.reltol === something(reltol, default)
+                    @test converged == (reltol !== nothing)
+                end
+            end
+
             @testset "termination_condition_result public contract" begin
                 using NonlinearSolveBase: AbsNormSafeBestTerminationMode, AbsNormTerminationMode,
                     termination_condition_result

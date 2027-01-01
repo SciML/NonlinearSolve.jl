@@ -1,7 +1,8 @@
-using LinearAlgebra: norm
+using LinearAlgebra: I, norm
 using NonlinearSolveBase: AbsNormSafeBestTerminationMode, RelNormSafeBestTerminationMode
 using SciMLBase: NonlinearFunction, NonlinearLeastSquaresProblem, NonlinearProblem, ReturnCode
 using SimpleNonlinearSolve: SimpleNewtonRaphson, solve
+using StaticArrays: SVector
 using Test
 
 polynomial(x, p) = x^2 * (2 - x) - p
@@ -189,6 +190,28 @@ end
             @test sol.u == [1.0]
             @test sol.resid == [0.5]
             @test u0 == [0.0]
+        end
+    end
+end
+
+@testset "Complex SafeBest default tolerances" begin
+    for T in (ComplexF32, ComplexF64)
+        z, p = T(1, 2), T(2, 3)
+        for (u0, root, jac, n) in (
+                (z, p, (u, p) -> one(u), abs),
+                (SVector(z), SVector(p), (u, p) -> I, Base.Fix1(maximum, abs)),
+            )
+            prob = NonlinearProblem(NonlinearFunction((u, p) -> u - p; jac), u0, root)
+            for mode in (AbsNormSafeBestTerminationMode(n), RelNormSafeBestTerminationMode(n))
+                @testset "$(typeof(u0)) $(nameof(typeof(mode))) $tols" for tols in (
+                        (;), (; abstol = 1.0e-10), (; reltol = 1.0e-10),
+                    )
+                    sol = solve(prob, SimpleNewtonRaphson(); termination_condition = mode, tols...)
+                    @test sol.retcode == ReturnCode.Success
+                    @test sol.u == root
+                    @test iszero(sol.resid)
+                end
+            end
         end
     end
 end
