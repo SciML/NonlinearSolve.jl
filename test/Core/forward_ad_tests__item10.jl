@@ -3359,3 +3359,270 @@ Base.map(f, v::_R61ROVec) = _R61ROVec(map(f, v.data))
     @test ForwardDiff.value(s5_sym61.u[1]) ≈ 2.0 atol = 1.0e-10
     @test ForwardDiff.partials(s5_sym61.u[1], 1) ≈ 0.25 atol = 1.0e-10
 end
+
+
+struct _R62A end
+struct _R62B end
+struct _R62C end
+struct _R62Tag3 end
+struct _R62Tag4 end
+struct _R62Tag5A end
+struct _R62Tag5B end
+struct _R62Tag6 end
+
+mutable struct _R62Cyc{T}
+    self::Any
+    v::T
+    head::Any
+end
+SciMLStructures.isscimlstructure(::_R62Cyc) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::_R62Cyc) =
+    ([s.self], y -> _R62Cyc(y[1], s.v, s.head), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::_R62Cyc, y) =
+    _R62Cyc(y[1], s.v, s.head)
+SciMLStructures.canonicalize(::SciMLStructures.Discrete, s::_R62Cyc) =
+    (s.v, y -> _R62Cyc(s.self, y, y[1]), false)
+SciMLStructures.replace(::SciMLStructures.Discrete, s::_R62Cyc, y) =
+    _R62Cyc(s.self, y, y[1])
+
+struct _R62ROVec{T} <: AbstractVector{T}
+    data::Vector{T}
+end
+Base.size(v::_R62ROVec) = size(v.data)
+Base.getindex(v::_R62ROVec, i::Int) = v.data[i]
+NonlinearSolveBase.ArrayInterface.can_setindex(::Type{<:_R62ROVec}) = false
+Base.map(f, v::_R62ROVec) = _R62ROVec(map(f, v.data))
+
+@testset "R62 regressions" begin
+    FDExt_r62 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+
+    # P0-1: 0-partial outer Dual wrapped with widened inner Dual (scalar, vector, interval)
+    R62Ta = typeof(ForwardDiff.Tag(_R62A(), Float64))
+    R62Tb = typeof(ForwardDiff.Tag(_R62B(), Float64))
+    R62To = promote_type(
+        ForwardDiff.Dual{R62Ta, Float64, 1}, ForwardDiff.Dual{R62Tb, Float64, 1}
+    ).parameters[1]
+    R62Ti = R62To === R62Tb ? R62Ta : R62Tb
+    Di32_62 = ForwardDiff.Dual{R62Ti, Float32, 1}
+    Do0_62 = ForwardDiff.Dual{R62To, Di32_62, 0}
+    a62 = Do0_62(
+        Di32_62(4.0f0, ForwardDiff.Partials((1.0f0,))),
+        ForwardDiff.Partials{0, Di32_62}(()),
+    )
+
+    s_sc_62 = solve(
+        NonlinearProblem{false}((u, p) -> u^2 - (p.a + p.b), 2.5, (a = a62, b = 5.0)),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(s_sc_62)
+    @test ForwardDiff.npartials(s_sc_62.u) == 0
+    @test ForwardDiff.value(ForwardDiff.value(s_sc_62.u)) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(s_sc_62.u), 1) ≈ 1 / 6 atol = 1.0e-10
+
+    s_vec_62 = solve(
+        NonlinearProblem{false}((u, p) -> u .^ 2 .- (p.a + p.b), [2.5], (a = a62, b = 5.0)),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(s_vec_62)
+    @test ForwardDiff.npartials(s_vec_62.u[1]) == 0
+    @test ForwardDiff.value(ForwardDiff.value(s_vec_62.u[1])) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(s_vec_62.u[1]), 1) ≈ 1 / 6 atol = 1.0e-10
+
+    s_int_62 = solve(
+        IntervalNonlinearProblem{false}(
+            (u, p) -> u^2 - (p.a + p.b), (0.0, 5.0), (a = a62, b = 5.0)
+        ),
+        ITP(),
+    )
+    @test SciMLBase.successful_retcode(s_int_62)
+    @test ForwardDiff.npartials(s_int_62.u) == 0
+    @test ForwardDiff.value(ForwardDiff.value(s_int_62.u)) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(s_int_62.u), 1) ≈ 1 / 6 atol = 1.0e-10
+
+    # P0-2: _SanitizeSymbolTags, _strip_tag_type, _extract_tag_partial, _RestoreSymbolTags
+    # with mismatched inner Dual arities (0 vs 1)
+    Di0_sym62 = ForwardDiff.Dual{:r62_in, Float64, 0}
+    Di1_sym62 = ForwardDiff.Dual{:r62_in, Float64, 1}
+    Dmid_sym62 = ForwardDiff.Dual{:r62_mid, Real, 2}
+    p_sym62 = ForwardDiff.Dual{:r62_out, Dmid_sym62, 1}(
+        Dmid_sym62(
+            Di0_sym62(4.0, ForwardDiff.Partials{0, Float64}(())),
+            ForwardDiff.Partials{2, Real}((Di1_sym62(1.0, ForwardDiff.Partials((0.5,))), 0.0)),
+        ),
+        ForwardDiff.Partials{1, Dmid_sym62}(
+            (
+                Dmid_sym62(
+                    Di0_sym62(1.0, ForwardDiff.Partials{0, Float64}(())),
+                    ForwardDiff.Partials{2, Real}((0.0, 0.0)),
+                ),
+            )
+        ),
+    )
+    s_sym62 = solve(NonlinearProblem{false}((u, p) -> u^2 - p, 1.5, p_sym62), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s_sym62)
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.value(s_sym62.u))) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.partials(s_sym62.u, 1))) ≈
+        0.25 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(ForwardDiff.value(s_sym62.u), 1)) ≈
+        0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(
+        ForwardDiff.partials(ForwardDiff.value(s_sym62.u), 1), 1
+    ) ≈ 0.125 atol = 1.0e-10
+
+    R62Tc = typeof(ForwardDiff.Tag(_R62C(), Float64))
+    T_lo62, T_mid62, T_hi62 = sort(
+        [R62Ta, R62Tb, R62Tc];
+        lt = (a, b) -> promote_type(
+            ForwardDiff.Dual{a, Float64, 1}, ForwardDiff.Dual{b, Float64, 1}
+        ) <: ForwardDiff.Dual{b},
+    )
+    Dm0_62 = ForwardDiff.Dual{T_mid62, Float64, 0}
+    Dm1_62 = ForwardDiff.Dual{T_mid62, Float64, 1}
+    x_mismatch62 = ForwardDiff.Dual{T_hi62, Real, 2}(
+        Dm0_62(4.0, ForwardDiff.Partials{0, Float64}(())),
+        ForwardDiff.Partials{2, Real}((Dm1_62(1.0, ForwardDiff.Partials((0.5,))), 0.0)),
+    )
+    xs_62 = FDExt_r62._strip_tag_type(Val(T_lo62), x_mismatch62)
+    @test ForwardDiff.value(ForwardDiff.value(xs_62)) == 4.0
+    @test ForwardDiff.partials(ForwardDiff.partials(xs_62, 1), 1) == 0.5
+    xe_62 = FDExt_r62._extract_tag_partial(T_mid62, x_mismatch62, 1)
+    @test ForwardDiff.value(xe_62) == 0.0
+    @test ForwardDiff.partials(xe_62, 1) == 0.5
+    @test ForwardDiff.partials(xe_62, 2) == 0.0
+    x_rest62 = FDExt_r62._RestoreSymbolTags()(
+        ForwardDiff.Dual{:r62_out, Real, 2}(
+            Di0_sym62(4.0, ForwardDiff.Partials{0, Float64}(())),
+            ForwardDiff.Partials{2, Real}((Di1_sym62(1.0, ForwardDiff.Partials((0.5,))), 0.0)),
+        )
+    )
+    @test ForwardDiff.value(ForwardDiff.value(x_rest62)) == 4.0
+    @test ForwardDiff.partials(ForwardDiff.partials(x_rest62, 1), 1) == 0.5
+
+    # P0-3: _make_partials in sensitivity.jl for heterogeneous N >= 2 and N == 0 non-concrete
+    R62T3 = typeof(ForwardDiff.Tag(_R62Tag3(), Float64))
+    U62 = Union{Float32, Float64}
+    u0_het62 = ForwardDiff.Dual{R62T3, U62, 2}(2.0f0, ForwardDiff.Partials{2, U62}((1.0f0, 2.0)))
+    p_het62 = ForwardDiff.Dual{R62T3, Float32, 2}(1.0f0, ForwardDiff.Partials((0.0f0, 0.0f0)))
+    s_imp62 = solve(
+        NonlinearProblem{false}((u, p) -> zero(u) * p, u0_het62, p_het62),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.partials(s_imp62.u, 1) == 1.0
+    @test ForwardDiff.partials(s_imp62.u, 2) == 2.0
+    d_ref62 = ForwardDiff.Dual{R62T3, Float64, 2}(0.0, ForwardDiff.Partials((0.0, 0.0)))
+    ps_fail62 = FDExt_r62._u0_initial_failure_partials(2.0f0, u0_het62, d_ref62)
+    @test Tuple(ps_fail62) == (1.0, 2.0)
+    pr0_62 = FDExt_r62._restore_partials(
+        FDExt_r62._RestoreSymbolTags(), ForwardDiff.Partials{0, U62}(())
+    )
+    @test pr0_62 isa ForwardDiff.Partials{0, U62}
+    pr2_62 = FDExt_r62._restore_partials(
+        FDExt_r62._RestoreSymbolTags(), ForwardDiff.Partials{2, U62}((1.0f0, 2.0))
+    )
+    @test Tuple(pr2_62) == (1.0, 2.0)
+    # _u0_only_partials with rank-deficient u0 and postcondition
+    s_rk62 = solve(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1] - p, zero(u[1])],
+            [u0_het62, u0_het62],
+            p_het62;
+            postcondition = (u, prev, p, cache) -> u,
+        ),
+        NewtonRaphson(),
+    )
+    @test ForwardDiff.partials(s_rk62.u[2], 1) ≈ 1.0 atol = 1.0e-6
+    @test ForwardDiff.partials(s_rk62.u[2], 2) ≈ 2.0 atol = 1.0e-6
+
+    # P1-1: cyclic mutable SciMLStructures with Vector{Complex{<:Dual}}
+    R62T4 = typeof(ForwardDiff.Tag(_R62Tag4(), Float64))
+    Dbf62 = ForwardDiff.Dual{R62T4, BigFloat, 1}
+    z_bf62 = Complex(
+        Dbf62(BigFloat(4), ForwardDiff.Partials((BigFloat(1),))),
+        Dbf62(BigFloat(0), ForwardDiff.Partials((BigFloat(0),))),
+    )
+    sc_bf62 = _R62Cyc(nothing, [z_bf62], z_bf62)
+    sc_bf62.self = sc_bf62
+    st_bf62 = FDExt_r62._strip_duals(sc_bf62)
+    @test !FDExt_r62._has_duals(st_bf62)
+    @test st_bf62 !== sc_bf62
+    @test st_bf62.head == Complex(BigFloat(4), BigFloat(0))
+
+    Df62_4 = ForwardDiff.Dual{R62T4, Float64, 1}
+    z_f62 = Complex(
+        Df62_4(4.0, ForwardDiff.Partials((1.0,))),
+        Df62_4(0.0, ForwardDiff.Partials((0.0,))),
+    )
+    sc_f62 = _R62Cyc(nothing, [z_f62], z_f62)
+    sc_f62.self = sc_f62
+    st_f62 = FDExt_r62._strip_duals(sc_f62)
+    @test !FDExt_r62._has_duals(st_f62)
+    @test st_f62 !== sc_f62
+    @test st_f62.head == Complex(4.0, 0.0)
+
+    # P1-2: lift concrete nested Dual into non-concrete Dual{To, Real, 1} template on reinit!
+    R62T5a = typeof(ForwardDiff.Tag(_R62Tag5A(), Float64))
+    R62T5b = typeof(ForwardDiff.Tag(_R62Tag5B(), Float64))
+    R62T5o = promote_type(
+        ForwardDiff.Dual{R62T5a, Float64, 1}, ForwardDiff.Dual{R62T5b, Float64, 1}
+    ).parameters[1]
+    R62T5i = R62T5o === R62T5b ? R62T5a : R62T5b
+    Di5_62 = ForwardDiff.Dual{R62T5i, Float64, 1}
+    DoR5_62 = ForwardDiff.Dual{R62T5o, Real, 1}
+    DoC5_62 = ForwardDiff.Dual{R62T5o, Di5_62, 1}
+    d_t5 = DoR5_62(
+        Di5_62(4.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials{1, Real}((Di5_62(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    c5_62 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p.a], [1.5], (a = d_t5,)),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(solve!(c5_62))
+    d_new5 = DoC5_62(
+        Di5_62(9.0, ForwardDiff.Partials((1.0,))),
+        ForwardDiff.Partials((Di5_62(1.0, ForwardDiff.Partials((0.0,))),)),
+    )
+    reinit!(c5_62, [2.5]; p = (a = d_new5,))
+    s5a_62 = solve!(c5_62)
+    @test ForwardDiff.value(ForwardDiff.value(s5a_62.u[1])) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s5a_62.u[1], 1)) ≈ 1 / 6 atol = 1.0e-10
+    # Inner-tag-only Dual
+    reinit!(c5_62, [3.5]; p = (a = Di5_62(16.0, ForwardDiff.Partials((1.0,))),))
+    s5b_62 = solve!(c5_62)
+    @test ForwardDiff.value(ForwardDiff.value(s5b_62.u[1])) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(s5b_62.u[1]), 1) ≈ 1 / 8 atol = 1.0e-10
+    # Template with plain 0.0 value and Dual{Ti} partial
+    d_t5_zero = DoR5_62(0.0, ForwardDiff.Partials{1, Real}((Di5_62(1.0, ForwardDiff.Partials((0.0,))),)))
+    l5_zero = FDExt_r62._lift_to_dual_p(d_t5_zero, d_new5)
+    @test ForwardDiff.value(ForwardDiff.value(l5_zero)) == 9.0
+    @test ForwardDiff.partials(ForwardDiff.value(l5_zero), 1) == 1.0
+    # Negative test: Union{Float32, Float64} template still rejects nested Dual
+    DoU5_62 = ForwardDiff.Dual{R62T5o, Union{Float32, Float64}, 1}
+    d_t5_u = DoU5_62(4.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,)))
+    @test_throws ArgumentError FDExt_r62._lift_to_dual_p(d_t5_u, d_new5)
+
+    # P1-3: _lift_array_elem / _lift_dict_val with V === Any and non-Number elements
+    R62T6 = typeof(ForwardDiff.Tag(_R62Tag6(), Float64))
+    Df6_62 = ForwardDiff.Dual{R62T6, Float64, 1}
+    t6_ro = _R62ROVec{Any}(Any[[1.0], [Df6_62(4.0, ForwardDiff.Partials((1.0,)))]])
+    p6_ro = _R62ROVec{Any}(Any[[9.0], [16.0]])
+    l6_ro = FDExt_r62._lift_to_dual_p(t6_ro, p6_ro)
+    @test eltype(l6_ro[1]) === Df6_62
+    @test eltype(l6_ro[2]) === Df6_62
+    c6_62 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[2][1]], [1.5], t6_ro),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(solve!(c6_62))
+    reinit!(c6_62, [3.5]; p = p6_ro)
+    @test ForwardDiff.value(solve!(c6_62).u[1]) ≈ 4.0 atol = 1.0e-10
+
+    t6_d = Dict{Symbol, Any}(
+        :plain => [1.0],
+        :dual => [Df6_62(4.0, ForwardDiff.Partials((1.0,)))],
+    )
+    p6_d = Dict{Symbol, Any}(:b => [9.0])
+    l6_d = FDExt_r62._lift_to_dual_p(t6_d, p6_d)
+    @test eltype(l6_d[:b]) === Df6_62
+    @test ForwardDiff.value(l6_d[:b][1]) == 9.0
+end

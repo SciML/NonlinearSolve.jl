@@ -190,22 +190,83 @@ function _make_partials(::Type{V}, t::Tuple) where {V}
     P = foldl(
         (acc, x) -> begin
             R = _safe_promote_type_or_unord(acc, typeof(x))
-            R === _UnorderableDual ? promote_type(acc, typeof(x)) : R
+            R === _UnorderableDual ? typejoin(acc, typeof(x)) : R
         end,
         Base.tail(t); init = typeof(first(t)),
     )
-    if _is_concrete_num_type(P)
-        return ForwardDiff.Partials(_convert_partial_tuple(P, t))
+    if _is_concrete_num_type(P) || (P <: Dual && isconcretetype(P))
+        return ForwardDiff.Partials{length(t), P}(_convert_partial_tuple(P, t))
+    end
+    E = P <: Number ? P : Real
+    if all(x -> x isa E, t)
+        return ForwardDiff.Partials{length(t), E}(t)
     end
     return ForwardDiff.Partials{length(t), V}(_convert_raw_tuple(V, t))
 end
+
+@inline function _safe_promote_val_type(::Type{A}, ::Type{B}) where {A, B}
+    P = _safe_promote_type_or_unord(A, B)
+    return P === _UnorderableDual ? promote_type(A, B) : P
+end
+
+struct _WidenInnerDual{V} end
+@inline function (::_WidenInnerDual{V})(x::Dual) where {V <: Dual}
+    if V isa DataType && typeof(x).parameters[1] === V.parameters[1]
+        return typeof(x) === V ? x : _convert_dual_leaf(V, x)
+    end
+    if V.parameters[2] <: Dual && _has_dual_tag(typeof(x).parameters[1], V.parameters[2])
+        return _WidenInnerDual{V.parameters[2]}()(x)
+    end
+    return x
+end
+@inline function (w::_WidenInnerDual{V})(x::Complex{<:Dual}) where {V <: Dual}
+    r = w(real(x))
+    im = w(imag(x))
+    return (r === real(x) && im === imag(x)) ? x : Complex(r, im)
+end
+(::_WidenInnerDual)(x) = x
+
+@inline function _widen_for_dual_wrap(u::Dual, ::ForwardDiff.Partials{N, Vp}) where {N, Vp}
+    if Vp <: Dual && typeof(u) !== Vp
+        P = _safe_promote_type_or_unord(typeof(u), Vp)
+        P !== _UnorderableDual && P <: Dual && return _WidenInnerDual{P}()(u)
+    end
+    return u
+end
+@inline function _widen_for_dual_wrap(u::Real, ::ForwardDiff.Partials{N, Vp}) where {N, Vp}
+    if Vp <: Dual && !_is_concrete_dual_type(Vp)
+        return _convert_dual_leaf(Vp, u)
+    end
+    return u
+end
+@inline _widen_for_dual_wrap(u, _) = u
+
+@inline function _widen_partials_for_dual_wrap(
+        u::Dual, p::ForwardDiff.Partials{N, Vp}
+    ) where {N, Vp}
+    if Vp <: Dual && typeof(u) !== Vp
+        P = _safe_promote_type_or_unord(typeof(u), Vp)
+        if P !== _UnorderableDual && P <: Dual && P !== Vp
+            return _make_partials(P, _convert_partial_tuple(P, Tuple(p)))
+        end
+    elseif isconcretetype(Vp) && Vp <: Real && !_is_concrete_num_type(typeof(u))
+        return _make_partials(typeof(u), _convert_partial_tuple(typeof(u), Tuple(p)))
+    end
+    return p
+end
+@inline _widen_partials_for_dual_wrap(_, p) = p
+
+struct _SafeDualPair{T} end
+@inline (::_SafeDualPair{T})(u::Number, p::ForwardDiff.Partials) where {T} =
+    Dual{T}(_widen_for_dual_wrap(u, p), _widen_partials_for_dual_wrap(u, p))
+@inline (::_SafeDualPair{T})(u, p) where {T} = Dual{T}(u, p)
 
 _strip_tag_type(::Val{T}, x::Dual{T}) where {T} = ForwardDiff.value(x)
 function _strip_tag_type(v::Val{T}, x::Dual{S}) where {T, S}
     P = _safe_promote_dual(Dual{S, Float64, 1}, Dual{T, Float64, 1})
     if P !== _UnorderableDual && P.parameters[1] === S
         v_new = _strip_tag_type(v, ForwardDiff.value(x))
-        return Dual{S}(
+        return _SafeDualPair{S}()(
             v_new,
             _make_partials(
                 typeof(v_new),

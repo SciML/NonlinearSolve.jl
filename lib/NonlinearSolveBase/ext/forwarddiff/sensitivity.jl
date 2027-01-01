@@ -77,10 +77,12 @@ function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N
     iszero(nU0) && return z
     E_j = eltype(Jᵤ)
     E_u = eltype(U0ₚ)
-    if E_j !== E_u && (E_j <: Dual || E_u <: Dual)
+    if E_j !== E_u
         E_c = _safe_promote_val_type(E_j, E_u)
-        Jᵤ = E_j === E_c ? Jᵤ : map(_ConvertEltype{E_c}(), Jᵤ)
-        U0ₚ = E_u === E_c ? U0ₚ : map(_ConvertEltype{E_c}(), U0ₚ)
+        if _is_concrete_num_type(E_c) || (E_c <: Dual && isconcretetype(E_c))
+            Jᵤ = E_j === E_c ? Jᵤ : map(_ConvertEltype{E_c}(), Jᵤ)
+            U0ₚ = E_u === E_c ? U0ₚ : map(_ConvertEltype{E_c}(), U0ₚ)
+        end
     end
     Jᵤ_U0 = Jᵤ * U0ₚ
     corr = iszero(Jᵤ_U0) ? U0ₚ : _nullspace_projection(Jᵤ, Jᵤ_U0, U0ₚ)
@@ -123,9 +125,22 @@ function _sanitize_post_cache(san, c)
     )
 end
 
+_restore_dual_type(::Type{Dual{ForwardDiff.Tag{_SafeTag{S}, W}, V, N}}) where {S, W, V, N} =
+    Dual{S, _restore_dual_type(V), N}
+_restore_dual_type(
+    ::Type{Dual{ForwardDiff.Tag{_SafeTagAfter{S, W0}, W}, V, N}}
+) where {S, W0, W, V, N} = Dual{S, _restore_dual_type(V), N}
+_restore_dual_type(::Type{Dual{T, V, N}}) where {T, V, N} = Dual{T, _restore_dual_type(V), N}
+_restore_dual_type(::Type{Complex{V}}) where {V} = Complex{_restore_dual_type(V)}
+_restore_dual_type(::Type{V}) where {V} =
+    V isa Union ? Union{_restore_dual_type(V.a), _restore_dual_type(V.b)} : V
+
 function _restore_partials(rest, p::ForwardDiff.Partials{N, V}) where {N, V}
-    N == 0 && return ForwardDiff.Partials{0, typeof(_map_duals(rest, zero(V)))}(())
-    return ForwardDiff.Partials(map(x -> GC.@preserve(x, _map_duals(rest, x)), Tuple(p)))
+    V_rest = _restore_dual_type(V)
+    N == 0 && return ForwardDiff.Partials{0, V_rest}(())
+    return _make_partials(
+        V_rest, map(x -> GC.@preserve(x, _map_duals(rest, x)), Tuple(p))
+    )
 end
 _restore_partials(rest, ps::AbstractArray) = map(p -> _restore_partials(rest, p), ps)
 
@@ -151,26 +166,6 @@ end
 _dual_tag(::Dual{T}) where {T} = T
 _dual_npartials(::Dual{T, V, N}) where {T, V, N} = N
 _dual_npartials_val(::Dual{T, V, N}) where {T, V, N} = Val(N)
-
-@inline function _safe_promote_val_type(::Type{A}, ::Type{B}) where {A, B}
-    P = _safe_promote_type_or_unord(A, B)
-    return P === _UnorderableDual ? promote_type(A, B) : P
-end
-
-struct _WidenInnerDual{V} end
-@inline function (::_WidenInnerDual{V})(x::Dual) where {V <: Dual}
-    _same_tag(zero(V), x) && return (typeof(x) === V ? x : _convert_dual_leaf(V, x))
-    if V.parameters[2] <: Dual && _has_dual_tag(typeof(x).parameters[1], V.parameters[2])
-        return _WidenInnerDual{V.parameters[2]}()(x)
-    end
-    return x
-end
-@inline function (w::_WidenInnerDual{V})(x::Complex{<:Dual}) where {V <: Dual}
-    r = w(real(x))
-    im = w(imag(x))
-    return (r === real(x) && im === imag(x)) ? x : Complex(r, im)
-end
-(::_WidenInnerDual)(x) = x
 
 @inline function _retag_value_type(::Type{V_work}, ::Type{U_el}, d_vp, san) where {V_work, U_el}
     V0 = U_el <: Dual ? (V_work <: Dual ? _safe_promote_val_type(V_work, U_el) : U_el) : V_work
@@ -357,17 +352,17 @@ function _implicit_partials(
     N == 0 && return _zero_partials(u, d)
     u_partials = if iszero(Jᵤ)
         _has_tag_duals(d, u0) ?
-            ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0, j), Val(N))) :
-            zero(ForwardDiff.partials(d))
+            _make_partials(typeof(u), ntuple(j -> _partial_for_tag(d, u0, j), Val(N))) :
+            _zero_partials(u, d)
     else
-        ForwardDiff.Partials(ntuple(j -> -(Jᵤ \ _partial_for_tag(dual, resid, j)), Val(N)))
+        _make_partials(typeof(u), ntuple(j -> -(Jᵤ \ _partial_for_tag(dual, resid, j)), Val(N)))
     end
     if postcondition !== nothing
         u_post = _apply_postcondition_dual(
             postcondition, prob, alg, u, u_partials, dual, dual_p, post_cache
         )
         if u_post !== nothing
-            return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual, u_post, j), Val(N)))
+            return _make_partials(typeof(u), ntuple(j -> _partial_for_tag(dual, u_post, j), Val(N)))
         end
     end
     return u_partials
@@ -376,7 +371,7 @@ end
 _partials_from_matrix(z, ::Val{0}) = fill(ForwardDiff.Partials{0, eltype(z)}(()), size(z, 1))
 function _partials_from_matrix(z, ::Val{N}) where {N}
     col(j) = ArrayInterface.can_setindex(z) ? view(z, :, j) : z[:, j]
-    return map((zs...) -> -ForwardDiff.Partials(zs), ntuple(col, Val(N))...)
+    return map((zs...) -> -_make_partials(eltype(z), zs), ntuple(col, Val(N))...)
 end
 
 function _implicit_partials(
@@ -385,6 +380,13 @@ function _implicit_partials(
     ) where {T, V, N}
     N == 0 && return _zero_partials(u, d)
     Jₚ = hcat(ntuple(j -> vec(map(r -> _partial_for_tag(dual, r, j), resid)), Val(N))...)
+    if eltype(Jᵤ) !== eltype(Jₚ) && Jᵤ isa AbstractArray && Jₚ isa AbstractArray
+        E_s = _safe_promote_val_type(eltype(Jᵤ), eltype(Jₚ))
+        if _is_concrete_num_type(E_s) || (E_s <: Dual && isconcretetype(E_s))
+            Jᵤ = eltype(Jᵤ) === E_s ? Jᵤ : map(_ConvertEltype{E_s}(), Jᵤ)
+            Jₚ = eltype(Jₚ) === E_s ? Jₚ : map(_ConvertEltype{E_s}(), Jₚ)
+        end
+    end
     z0 = NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ, Jₚ)
     z = _apply_u0_kernel_partials(Jᵤ, z0, d, u0)
     if postcondition !== nothing
@@ -394,7 +396,7 @@ function _implicit_partials(
         )
         if u_post !== nothing
             return map(
-                x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual, x, j), Val(N))),
+                x -> _make_partials(eltype(u), ntuple(j -> _partial_for_tag(dual, x, j), Val(N))),
                 vec(u_post),
             )
         end
@@ -402,16 +404,25 @@ function _implicit_partials(
     return _partials_from_matrix(z, Val(N))
 end
 
-_zero_partials(::Number, d) = zero(ForwardDiff.partials(d))
-_zero_partials(u, d) = map(_ -> zero(ForwardDiff.partials(d)), vec(u))
+@inline function _zero_partials(u::Number, ::Dual{T, V, N}) where {T, V, N}
+    return _is_concrete_num_type(V) ? _zero_partials_val(zero(V), Val(N)) :
+        _zero_partials_val(_safe_zero_val(u), Val(N))
+end
+function _zero_partials(u, ::Dual{T, V, N}) where {T, V, N}
+    if _is_concrete_num_type(V)
+        z = _zero_partials_val(zero(V), Val(N))
+        return map(_ -> z, vec(u))
+    end
+    return map(ui -> _zero_partials_val(_safe_zero_val(ui), Val(N)), vec(u))
+end
 
 function _u0_initial_failure_partials(u, u0_ad, d::Dual{T, V, N}) where {T, V, N}
     N == 0 && return _zero_partials(u, d)
     if u0_ad isa Number && u isa Number
-        return ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, u0_ad, j), Val(N)))
+        return _make_partials(typeof(u), ntuple(j -> _partial_for_tag(d, u0_ad, j), Val(N)))
     elseif u0_ad isa AbstractArray && u isa AbstractArray && length(u0_ad) == length(u)
         return map(
-            x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d, x, j), Val(N))),
+            x -> _make_partials(eltype(u), ntuple(j -> _partial_for_tag(d, x, j), Val(N))),
             vec(u0_ad),
         )
     end
@@ -584,14 +595,14 @@ function _u0_only_partials(
     end
     ps_work = if u isa Number
         u_p = iszero(Jᵤ) ?
-            ForwardDiff.Partials(ntuple(j -> _partial_for_tag(d_work, u0_work, j), Val(N))) :
-            zero(ForwardDiff.Partials(ntuple(_ -> zero(u_work), Val(N))))
+            _make_partials(typeof(u_work), ntuple(j -> _partial_for_tag(d_work, u0_work, j), Val(N))) :
+            _zero_partials_val(_safe_zero_val(u_work), Val(N))
         if postcondition !== nothing
             u_post = _apply_postcondition_dual(
                 postcondition, ad_prob, alg, u_work, u_p, dual_post, values_p_jac, post_cache_work
             )
             u_post !== nothing ?
-                ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, u_post, j), Val(N))) :
+                _make_partials(typeof(u_work), ntuple(j -> _partial_for_tag(dual_post, u_post, j), Val(N))) :
                 u_p
         else
             u_p
@@ -606,7 +617,7 @@ function _u0_only_partials(
             )
             u_post !== nothing ?
                 map(
-                    x -> ForwardDiff.Partials(ntuple(j -> _partial_for_tag(dual_post, x, j), Val(N))),
+                    x -> _make_partials(eltype(u_work), ntuple(j -> _partial_for_tag(dual_post, x, j), Val(N))),
                     vec(u_post),
                 ) : u_partials
         else
@@ -802,8 +813,9 @@ function _build_dual_solution(
     eff_post = (postcondition !== nothing && NonlinearSolveBase.supports_postcondition(eff_alg)) ?
         postcondition : nothing
     eff_post_cache = if eff_post !== nothing && post_cache === nothing
-        a = abstol === nothing ? NonlinearSolveBase.get_abstol(prob) : abstol
-        r = reltol === nothing ? NonlinearSolveBase.get_reltol(prob) : reltol
+        tol_prob = sol.prob isa SciMLBase.AbstractNonlinearProblem ? sol.prob : prob
+        a = abstol === nothing ? NonlinearSolveBase.get_abstol(tol_prob) : abstol
+        r = reltol === nothing ? NonlinearSolveBase.get_reltol(tol_prob) : reltol
         nsteps = sol.stats === nothing ? 0 : sol.stats.nsteps
         _PostconditionSolutionCache(
             u, u === sol.u ? sol.resid : _strip_duals(sol.resid), nsteps, a, r
@@ -924,33 +936,6 @@ function NonlinearSolveBase.nonlinearsolve_∂f_∂u(prob, f::F, u, p) where {F}
     end
     return ForwardDiff.jacobian(g, u)
 end
-
-@inline function _widen_for_dual_wrap(u::Dual, ::ForwardDiff.Partials{N, Vp}) where {N, Vp}
-    if Vp <: Dual && typeof(u) !== Vp
-        P = _safe_promote_val_type(typeof(u), Vp)
-        P <: Dual && return _WidenInnerDual{P}()(u)
-    end
-    return u
-end
-@inline _widen_for_dual_wrap(u, _) = u
-
-@inline function _widen_partials_for_dual_wrap(
-        u::Dual, p::ForwardDiff.Partials{N, Vp}
-    ) where {N, Vp}
-    if Vp <: Dual && typeof(u) !== Vp
-        P = _safe_promote_val_type(typeof(u), Vp)
-        if P <: Dual && P !== Vp
-            return ForwardDiff.Partials(_convert_partial_tuple(P, Tuple(p)))
-        end
-    end
-    return p
-end
-@inline _widen_partials_for_dual_wrap(_, p) = p
-
-struct _SafeDualPair{T} end
-@inline (::_SafeDualPair{T})(u::Number, p::ForwardDiff.Partials) where {T} =
-    Dual{T}(_widen_for_dual_wrap(u, p), _widen_partials_for_dual_wrap(u, p))
-@inline (::_SafeDualPair{T})(u, p) where {T} = Dual{T}(u, p)
 
 function NonlinearSolveBase.nonlinearsolve_dual_solution(
         u::Number, partials,

@@ -2133,6 +2133,8 @@ function _alloc_cyclic_placeholder(g::G, buf, st::_MapState, depth::Int = 0) whe
     end
     if buf isa Dual
         return g(buf)
+    elseif buf isa Complex{<:Dual}
+        return Complex(g(real(buf)), g(imag(buf)))
     elseif buf isa AbstractArray && _has_duals(buf)
         out = _alloc_cyclic_container(g, buf)
         if depth < 16 && ArrayInterface.can_setindex(out) &&
@@ -2817,7 +2819,7 @@ function (s::_SanitizeSymbolTags)(x::Dual{T, V, N}) where {T, V, N}
     v = s(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(s, Tuple(ForwardDiff.partials(x))))
     T_new = _is_nonstandard_tag(T) ? _sanitized_tag(s, T, typeof(v)) : T
-    return Dual{T_new}(v, ps)
+    return _SafeDualPair{T_new}()(v, ps)
 end
 (::_SanitizeSymbolTags)(x) = x
 
@@ -3047,7 +3049,7 @@ _SanitizeAndRetag{T, D}(san::S) where {T, D, S <: _SanitizeSymbolTags} =
     end
     v = r.san(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(r.san, Tuple(ForwardDiff.partials(x))))
-    return Dual{T}(v, ps)
+    return _SafeDualPair{T}()(v, ps)
 end
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, 0}
@@ -3082,19 +3084,19 @@ struct _RestoreSymbolTags end
 function (r::_RestoreSymbolTags)(x::Dual{ForwardDiff.Tag{_SafeTag{S}, W}, V, N}) where {S, W, V, N}
     v = r(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(r, Tuple(ForwardDiff.partials(x))))
-    return Dual{S}(v, ps)
+    return _SafeDualPair{S}()(v, ps)
 end
 function (r::_RestoreSymbolTags)(
         x::Dual{ForwardDiff.Tag{_SafeTagAfter{S, W0}, W}, V, N}
     ) where {S, W0, W, V, N}
     v = r(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(r, Tuple(ForwardDiff.partials(x))))
-    return Dual{S}(v, ps)
+    return _SafeDualPair{S}()(v, ps)
 end
 function (r::_RestoreSymbolTags)(x::Dual{T, V, N}) where {T, V, N}
     v = r(ForwardDiff.value(x))
     ps = _make_partials(typeof(v), map(r, Tuple(ForwardDiff.partials(x))))
-    return Dual{T}(v, ps)
+    return _SafeDualPair{T}()(v, ps)
 end
 (::_RestoreSymbolTags)(x) = x
 
@@ -3276,10 +3278,10 @@ _dual_tag_depth(tag, ::Type{Dual{T, V, N}}) where {T, V, N} =
 _dual_tag_depth(_, ::Type) = 0
 
 _extract_tag_partial(::Type{T}, x::Dual{T, V, N}, j::Int) where {T, V, N} =
-    N == 0 ? zero(V) : ForwardDiff.partials(x, j)
+    N == 0 ? _safe_zero_val(ForwardDiff.value(x)) : ForwardDiff.partials(x, j)
 function _extract_tag_partial(::Type{T}, x::Dual{S, W, M}, j::Int) where {T, S, W, M}
     v_out = _extract_tag_partial(T, ForwardDiff.value(x), j)
-    return Dual{S}(
+    return _SafeDualPair{S}()(
         v_out,
         _make_partials(
             typeof(v_out),
@@ -3290,9 +3292,12 @@ end
 _extract_tag_partial(::Type, x::Real, j::Int) = zero(x)
 
 _partial_for_tag(::Dual{T}, x::Dual{T, V, N}, j::Int) where {T, V, N} =
-    N == 0 ? zero(V) : ForwardDiff.partials(x, j)
-function _partial_for_tag(::Dual{T, V}, x::Dual{S}, j::Int) where {T, V, S}
-    _has_dual_tag(T, typeof(x)) || return zero(V)
+    N == 0 ? _safe_zero_val(ForwardDiff.value(x)) : ForwardDiff.partials(x, j)
+function _partial_for_tag(d::Dual{T, V}, x::Dual{S}, j::Int) where {T, V, S}
+    has_t = _is_concrete_dual_type(typeof(x)) ? _has_dual_tag(T, typeof(x)) :
+        _val_dual_tag_depth(T, x) > 0
+    has_t || return (_is_concrete_num_type(V) ? zero(V) : _safe_zero_val(ForwardDiff.value(d)))
     return _extract_tag_partial(T, x, j)
 end
-_partial_for_tag(::Dual{T, V}, x, j::Int) where {T, V} = zero(V)
+_partial_for_tag(d::Dual{T, V}, x, j::Int) where {T, V} =
+    _is_concrete_num_type(V) ? zero(V) : _safe_zero_val(ForwardDiff.value(d))

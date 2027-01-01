@@ -1628,6 +1628,23 @@ function _has_union_target(@nospecialize(T))
     return false
 end
 
+function _try_convert_nonconcrete_val(::Type{Vt}, v) where {Vt}
+    v isa Vt && return v
+    if Vt isa Union
+        D = _find_union_dual_target(Vt, v)
+        D !== Nothing && return _convert_dual_leaf(D, v)
+    end
+    return nothing
+end
+
+function _lift_nonconcrete_component(tv, pv, ::Type{Vt}, st::_LiftState) where {Vt}
+    if tv isa Dual && pv isa Real
+        v = _lift_to_dual_p(tv, pv, st)
+        return _try_convert_nonconcrete_val(Vt, v)
+    end
+    return _try_convert_nonconcrete_val(Vt, pv)
+end
+
 function _convert_dual_leaf(::Type{E}, x) where {E}
     if E isa DataType && E <: Dual
         Td_e = E.parameters[1]
@@ -1655,8 +1672,18 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
                     typeof(v_conv),
                     ntuple(j -> _convert_dual_leaf(Vt_e, ForwardDiff.partials(x, j)), Val(nt_e)),
                 )
-                return Dual{Td_e}(v_conv, ps_conv)
+                return _SafeDualPair{Td_e}()(v_conv, ps_conv)
             elseif ForwardDiff.value(x) isa Dual || any(pi -> pi isa Dual, ForwardDiff.partials(x))
+                if !_is_concrete_num_type(Vt_e)
+                    v_try = _try_convert_nonconcrete_val(Vt_e, ForwardDiff.value(x))
+                    ps_try = ntuple(
+                        j -> _try_convert_nonconcrete_val(Vt_e, ForwardDiff.partials(x, j)),
+                        Val(nt_e),
+                    )
+                    if v_try !== nothing && all(!isnothing, ps_try)
+                        return Dual{Td_e, Vt_e, nt_e}(v_try, ForwardDiff.Partials{nt_e, Vt_e}(ps_try))
+                    end
+                end
                 throw(
                     ArgumentError(
                         lazy"cannot lift nested Dual of type $(typeof(x)) into type $(E)"
@@ -1675,6 +1702,17 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
             return Dual{Td_e, Vt_e, nt_e}(
                 v_sub, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_sub))
             )
+        elseif x isa Dual && !_is_concrete_num_type(Vt_e)
+            Tx = typeof(x).parameters[1]
+            P_ord = _safe_promote_dual(Dual{Td_e, Float64, 1}, Dual{Tx, Float64, 1})
+            if P_ord !== _UnorderableDual && P_ord.parameters[1] === Td_e
+                v_sub = _try_convert_nonconcrete_val(Vt_e, x)
+                if v_sub !== nothing
+                    return Dual{Td_e, Vt_e, nt_e}(
+                        v_sub, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_sub))
+                    )
+                end
+            end
         elseif !_is_concrete_dual_type(E) && !(x isa Dual)
             v_conv = Vt_e <: Dual ? _convert_dual_leaf(Vt_e, x) : convert(Vt_e, x)
             return Dual{Td_e, Vt_e, nt_e}(
@@ -1736,12 +1774,13 @@ function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
         tv = template[k]
         (v isa typeof(tv) || _lift_compatible(tv, v)) && return _lift_to_dual_p(tv, v, st)
     end
-    if v isa V && (!(v isa Number) || v isa Integer || _dual_type(V) === Nothing)
+    if v isa V && (v isa Integer || _dual_type(V) === Nothing || (isconcretetype(V) && !(v isa Number)))
         return v
     end
     for tv in values(template)
-        _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
+        _has_duals(tv) && _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
     end
+    v isa V && !(v isa Number) && return v
     return _convert_leaf_target(V, v)
 end
 
@@ -1763,7 +1802,7 @@ function _lift_array_elem(
             (v isa typeof(tv) || _lift_compatible(tv, v)) && return _lift_to_dual_p(tv, v, st)
         end
     end
-    if v isa V && (!(v isa Number) || v isa Integer || _dual_type(V) === Nothing)
+    if v isa V && (v isa Integer || _dual_type(V) === Nothing || (isconcretetype(V) && !(v isa Number)))
         return v
     end
     if unsafe_t
@@ -1771,33 +1810,62 @@ function _lift_array_elem(
             for j in eachindex(template)
                 st_t, tv = _safe_stored_1d(template, j)
                 st_t == Int8(2) || continue
-                _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
+                _has_duals(tv) && _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
             end
         elseif ndims(template) == 2
             for col in axes(template, 2), row in axes(template, 1)
                 st_t, tv = _safe_stored_entry(template, row, col)
                 st_t == Int8(2) || continue
-                _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
+                _has_duals(tv) && _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
             end
         else
             for I in CartesianIndices(axes(template))
                 st_t, tv = _safe_stored_coords(template, Tuple(I))
                 st_t == Int8(2) || continue
-                _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
+                _has_duals(tv) && _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
             end
         end
     else
         for j in eachindex(template)
             isassigned(template, j) || continue
             tv = template[j]
-            _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
+            _has_duals(tv) && _lift_compatible(tv, v) && return _lift_to_dual_p(tv, v, st)
         end
     end
+    v isa V && !(v isa Number) && return v
     return _convert_leaf_target(V, v)
 end
 
+function _is_fixed_lift_type(@nospecialize(T), depth::Int = 0)
+    isbitstype(T) && return true
+    depth > 8 && return false
+    T isa DataType || return false
+    isconcretetype(T) || return false
+    if T <: Number
+        return _is_concrete_num_type(T)
+    elseif T <: AbstractArray
+        return _is_fixed_lift_type(eltype(T), depth + 1)
+    elseif T <: AbstractDict
+        return _is_fixed_lift_type(valtype(T), depth + 1)
+    elseif T <: Tuple
+        for S in T.parameters
+            _is_fixed_lift_type(S, depth + 1) || return false
+        end
+        return true
+    elseif T <: NamedTuple
+        return T.parameters[2] isa DataType &&
+            _is_fixed_lift_type(T.parameters[2], depth + 1)
+    end
+    for i in 1:fieldcount(T)
+        _is_fixed_lift_type(fieldtype(T, i), depth + 1) || return false
+    end
+    return true
+end
+
 function _lift_to_dual_p(template::T, p, st::_LiftState = _LiftState()) where {T}
-    p isa T && return p
+    if template === p || (p isa T && (_is_fixed_lift_type(T) || !_has_duals(template)))
+        return p
+    end
     if ismutable(p)
         mkey = (T, p)
         haskey(st.memo, mkey) && return st.memo[mkey]
@@ -2251,15 +2319,23 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             if np == 0 && nt > 0
                 Td = T.parameters[1]
                 Vt = T.parameters[2]
-                v_lifted = _lift_to_dual_p(
-                    ForwardDiff.value(template), ForwardDiff.value(p), st
-                )
-                v_conv = _convert_dual_leaf(Vt, v_lifted)
                 if _is_concrete_num_type(Vt)
+                    v_lifted = _lift_to_dual_p(
+                        ForwardDiff.value(template), ForwardDiff.value(p), st
+                    )
+                    v_conv = _convert_dual_leaf(Vt, v_lifted)
                     return Dual{Td}(v_conv, _zero_partials_val(zero(Vt), Val(nt)))
                 end
+                v_lifted = _lift_nonconcrete_component(
+                    ForwardDiff.value(template), ForwardDiff.value(p), Vt, st
+                )
+                v_lifted === nothing && throw(
+                    ArgumentError(
+                        lazy"cannot lift nested Dual parameter of type $(typeof(p)) into template type $(T)"
+                    )
+                )
                 return Dual{Td, Vt, nt}(
-                    v_conv, _nonconcrete_partials(Vt, Val(nt), _safe_zero_val(v_conv))
+                    v_lifted, _nonconcrete_partials(Vt, Val(nt), _safe_zero_val(v_lifted))
                 )
             elseif np != nt
                 throw(
@@ -2288,8 +2364,27 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                         Val(nt),
                     ),
                 )
-                return Dual{Td_in}(v_conv, ps_conv)
+                return _SafeDualPair{Td_in}()(v_conv, ps_conv)
             elseif ForwardDiff.value(p) isa Dual || any(pi -> pi isa Dual, ForwardDiff.partials(p))
+                if !_is_concrete_num_type(T.parameters[2])
+                    Td_in = T.parameters[1]
+                    Vt_in = T.parameters[2]
+                    v_try = _lift_nonconcrete_component(
+                        ForwardDiff.value(template), ForwardDiff.value(p), Vt_in, st
+                    )
+                    ps_try = ntuple(
+                        j -> _lift_nonconcrete_component(
+                            ForwardDiff.partials(template, j),
+                            ForwardDiff.partials(p, j),
+                            Vt_in,
+                            st,
+                        ),
+                        Val(nt),
+                    )
+                    if v_try !== nothing && all(!isnothing, ps_try)
+                        return Dual{Td_in, Vt_in, nt}(v_try, ForwardDiff.Partials{nt, Vt_in}(ps_try))
+                    end
+                end
                 throw(
                     ArgumentError(
                         lazy"cannot lift nested Dual parameter of type $(typeof(p)) into template type $(T)"
@@ -2310,6 +2405,17 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             return Dual{Td_sub, Vt_sub, nt_sub}(
                 v_sub, _nonconcrete_partials(Vt_sub, Val(nt_sub), _safe_zero_val(v_sub))
             )
+        elseif p isa Dual && !_is_concrete_num_type(T.parameters[2]) &&
+                _val_dual_tag_depth(typeof(p).parameters[1], template) > 0
+            Td_sub = T.parameters[1]
+            Vt_sub = T.parameters[2]
+            nt_sub = _dual_npartials(template)
+            v_sub = _lift_nonconcrete_component(ForwardDiff.value(template), p, Vt_sub, st)
+            if v_sub !== nothing
+                return Dual{Td_sub, Vt_sub, nt_sub}(
+                    v_sub, _nonconcrete_partials(Vt_sub, Val(nt_sub), _safe_zero_val(v_sub))
+                )
+            end
         end
         return _is_concrete_dual_type(T) ? convert(T, p) : _convert_dual_leaf(T, p)
     elseif template isa Complex{<:Dual} && p isa Number
