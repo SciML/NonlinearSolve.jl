@@ -270,9 +270,24 @@ end
     return promote_type(A, B)
 end
 
+@inline _ntuple_val(z, ::Val{N}) where {N} = ntuple(_ -> z, Val(N))
+
+@inline _nonconcrete_partials(::Type{Vt}, ::Val{N}, v) where {Vt, N} =
+    ForwardDiff.Partials{N, Vt}(_ntuple_val(v, Val(N)))
+
+@inline function _safe_zero_val(x::Dual{T, V, N}) where {T, V, N}
+    _is_concrete_dual_type(Dual{T, V, N}) && return zero(x)
+    zv = _safe_zero_val(ForwardDiff.value(x))
+    return Dual{T, V, N}(zv, _nonconcrete_partials(V, Val(N), zv))
+end
+@inline function _safe_zero_val(x::Complex{D}) where {D <: Dual}
+    _is_concrete_dual_type(D) && return zero(x)
+    return Complex(_safe_zero_val(real(x)), _safe_zero_val(imag(x)))
+end
+@inline _safe_zero_val(x) = zero(x)
+
 @inline function _zero_partials_val(x, ::Val{N}) where {N}
-    z = zero(x)
-    return _make_partials(typeof(x), ntuple(_ -> z, Val(N)))
+    return _make_partials(typeof(x), _ntuple_val(_safe_zero_val(x), Val(N)))
 end
 
 @inline _wrap_unorderable_t(::Val, ::Val, t) = t

@@ -3037,3 +3037,145 @@ Base.map(f, a::_R59NoSimVec) = _R59NoSimVec(map(f, a.vec), a.meta)
     @test ForwardDiff.value(sol_ns59_2.u[1]) ≈ BigFloat(4) atol = BigFloat(1.0e-10)
     @test ForwardDiff.value(sol_ns59_2.u[2]) ≈ BigFloat(5) atol = BigFloat(1.0e-10)
 end
+
+
+struct _R60TagI end
+struct _R60TagO end
+struct _R60TagSame end
+struct _R60TagNew end
+struct _R60TagRO end
+
+mutable struct _R60CyclicSciMLArr{T} <: AbstractVector{T}
+    v::Vector{T}
+end
+Base.size(x::_R60CyclicSciMLArr) = size(x.v)
+Base.getindex(x::_R60CyclicSciMLArr, i::Int) = x.v[i]
+Base.setindex!(x::_R60CyclicSciMLArr, val, i::Int) = (x.v[i] = val; x)
+Base.similar(::_R60CyclicSciMLArr, ::Type{S}, dims::Dims) where {S} =
+    _R60CyclicSciMLArr(Vector{S}(undef, dims))
+SciMLStructures.isscimlstructure(::_R60CyclicSciMLArr) = true
+SciMLStructures.ismutablescimlstructure(::_R60CyclicSciMLArr) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, x::_R60CyclicSciMLArr) =
+    (x.v, _R60CyclicSciMLArr, false)
+
+mutable struct _R60CyclicReadReplace
+    v::Vector{Any}
+    head::Any
+end
+SciMLStructures.isscimlstructure(::_R60CyclicReadReplace) = true
+SciMLStructures.ismutablescimlstructure(::_R60CyclicReadReplace) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, x::_R60CyclicReadReplace) =
+    (x.v, y -> _R60CyclicReadReplace(y, y[1]), false)
+SciMLStructures.replace(::SciMLStructures.Tunable, ::_R60CyclicReadReplace, y) =
+    _R60CyclicReadReplace(y, y[1])
+
+struct _R60ReadOnlyNoSim{T} <: AbstractVector{T}
+    vec::Vector{T}
+    meta::Int
+end
+Base.size(a::_R60ReadOnlyNoSim) = size(a.vec)
+Base.getindex(a::_R60ReadOnlyNoSim, i::Int) = a.vec[i]
+NonlinearSolveBase.ArrayInterface.can_setindex(::Type{<:_R60ReadOnlyNoSim}) = false
+Base.map(f, a::_R60ReadOnlyNoSim) = _R60ReadOnlyNoSim(map(f, a.vec), a.meta)
+
+@testset "R60 regressions" begin
+    FDExt_r60 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    Ta60 = typeof(ForwardDiff.Tag(_R60TagI(), Float64))
+    Tb60 = typeof(ForwardDiff.Tag(_R60TagO(), Float64))
+    Dp60 = promote_type(ForwardDiff.Dual{Ta60, Float64, 1}, ForwardDiff.Dual{Tb60, Float64, 1})
+    To60 = Dp60.parameters[1]
+    Ti60 = To60 === Tb60 ? Ta60 : Tb60
+    Tnew60 = typeof(ForwardDiff.Tag(_R60TagNew(), Float64))
+
+    # P0-1: nested non-concrete Dual{To, Dual{Ti, Union{Float32, Float64}, 1}, 1}
+    Di_u60 = ForwardDiff.Dual{Ti60, Union{Float32, Float64}, 1}
+    Do_u60 = ForwardDiff.Dual{To60, Di_u60, 1}
+    d_u60 = Do_u60(
+        Di_u60(4.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,))),
+        ForwardDiff.Partials{1, Di_u60}(
+            (Di_u60(1.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,))),),
+        ),
+    )
+    cache_u60 = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p.a], [2.0], (a = d_u60,)), NewtonRaphson()
+    )
+    sol_u60 = solve!(cache_u60)
+    @test SciMLBase.successful_retcode(sol_u60)
+    @test ForwardDiff.value(ForwardDiff.value(sol_u60.u[1])) ≈ 2.0 atol = 1.0e-10
+    reinit!(cache_u60, [3.0]; p = (a = 9.0,))
+    sol_u60_2 = solve!(cache_u60)
+    @test SciMLBase.successful_retcode(sol_u60_2)
+    @test ForwardDiff.value(ForwardDiff.value(sol_u60_2.u[1])) ≈ 3.0 atol = 1.0e-10
+    reinit!(cache_u60, [4.0]; p = (a = ForwardDiff.Dual{To60, Float64, 0}(16.0, ForwardDiff.Partials{0, Float64}(())),))
+    @test ForwardDiff.value(ForwardDiff.value(solve!(cache_u60).u[1])) ≈ 4.0 atol = 1.0e-10
+    reinit!(cache_u60, [5.0]; p = (a = ForwardDiff.Dual{Ti60, Float64, 1}(25.0, ForwardDiff.Partials((1.0,))),))
+    @test ForwardDiff.value(ForwardDiff.value(solve!(cache_u60).u[1])) ≈ 5.0 atol = 1.0e-10
+
+    d_u0_60 = ForwardDiff.Dual{To60, Di_u60, 0}(
+        Di_u60(4.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,))),
+        ForwardDiff.Partials{0, Di_u60}(()),
+    )
+    rt_u60 = FDExt_r60.RetagDual{Tnew60, Do_u60}()(d_u0_60)
+    @test rt_u60 isa ForwardDiff.Dual{Tnew60}
+    @test ForwardDiff.value(ForwardDiff.value(rt_u60)) == 4.0
+
+    # P0-2: cyclic mutable SciMLStructures whose replace reads placeholder elements
+    d_c60 = ForwardDiff.Dual{:cyc60}(4.0, 1.0)
+    ca60 = _R60CyclicSciMLArr(Any[d_c60, nothing])
+    ca60[2] = ca60
+    s_ca60 = solve(NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1]], [2.0], ca60), Broyden())
+    @test SciMLBase.successful_retcode(s_ca60)
+    @test ForwardDiff.value(s_ca60.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_ca60.u[1], 1) ≈ 0.25 atol = 1.0e-10
+
+    D1_60 = typeof(d_c60)
+    ca_d60 = _R60CyclicSciMLArr(Union{D1_60, _R60CyclicSciMLArr}[d_c60, d_c60])
+    ca_d60[2] = ca_d60
+    ca_p60 = _R60CyclicSciMLArr(Union{Float64, _R60CyclicSciMLArr}[9.0, 0.0])
+    ca_p60[2] = ca_p60
+    ca_l60 = FDExt_r60._lift_to_dual_p(ca_d60, ca_p60)
+    @test ca_l60[2] === ca_l60
+    @test ForwardDiff.value(ca_l60[1]) == 9.0
+
+    rr60 = _R60CyclicReadReplace(Any[d_c60, nothing], d_c60)
+    rr60.v[2] = rr60
+    @test !FDExt_r60._has_duals(FDExt_r60._strip_duals(rr60))
+    rr_p60 = _R60CyclicReadReplace(Any[9.0, nothing], 9.0)
+    rr_p60.v[2] = rr_p60
+    @test FDExt_r60._lift_to_dual_p(rr60, rr_p60) isa _R60CyclicReadReplace
+
+    # P0-3: same-tag nested Dual inside non-concrete Dual{To, Real, 1}
+    Ts60 = typeof(ForwardDiff.Tag(_R60TagSame(), Float64))
+    Din_60 = ForwardDiff.Dual{Ts60, Float64, 1}
+    Dr_60 = ForwardDiff.Dual{Ts60, Real, 1}
+    d_in60 = Din_60(4.0, ForwardDiff.Partials((1.0,)))
+    d_nest60 = Dr_60(d_in60, ForwardDiff.Partials{1, Real}((Din_60(1.0, ForwardDiff.Partials((0.0,))),)))
+    p_nest60 = (a = d_nest60,)
+    @test FDExt_r60._is_stripped(p_nest60, FDExt_r60._strip_duals(p_nest60))
+    for alg in (Broyden(), NewtonRaphson())
+        s_n60 = solve(NonlinearProblem{false}((u, p) -> [u[1]^2 - p.a], [2.0], p_nest60), alg)
+        @test SciMLBase.successful_retcode(s_n60)
+        @test ForwardDiff.value(ForwardDiff.value(s_n60.u[1])) ≈ 2.0 atol = 1.0e-10
+    end
+
+    # P1-1: read-only custom non-isbits AbstractArray without Base.similar
+    Tag_ro60 = typeof(ForwardDiff.Tag(_R60TagRO(), Float64))
+    Dbf60 = ForwardDiff.Dual{Tag_ro60, BigFloat, 1}
+    E_ro60 = Union{Dbf60, BigFloat}
+    v_ro60 = _R60ReadOnlyNoSim(
+        E_ro60[Dbf60(BigFloat(4), ForwardDiff.Partials((BigFloat(1),))), BigFloat(9)], 7
+    )
+    cache_ro60 = init(
+        NonlinearProblem{false}(
+            (u, p::_R60ReadOnlyNoSim) -> [u[1]^2 - p[1], u[2]^2 - p[2]],
+            BigFloat[1.5, 2.5], v_ro60,
+        ),
+        NewtonRaphson(),
+    )
+    @test SciMLBase.successful_retcode(solve!(cache_ro60))
+    reinit!(cache_ro60, BigFloat[3.5, 4.5]; p = _R60ReadOnlyNoSim(BigFloat[16, 25], 7))
+    sol_ro60_2 = solve!(cache_ro60)
+    @test SciMLBase.successful_retcode(sol_ro60_2)
+    @test ForwardDiff.value(sol_ro60_2.u[1]) ≈ BigFloat(4) atol = BigFloat(1.0e-10)
+    @test ForwardDiff.value(sol_ro60_2.u[2]) ≈ BigFloat(5) atol = BigFloat(1.0e-10)
+end

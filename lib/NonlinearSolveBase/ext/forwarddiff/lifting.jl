@@ -63,16 +63,42 @@ function _alloc_cyclic_lift_sciml(template, p, st::_LiftState)
         (pbuf === shell || pbuf === p) && continue
         lbuf = _alloc_cyclic_lift_placeholder(tbuf, pbuf, st)
         if hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(lbuf)})
-            cand = SciMLStructures.replace(portion, shell, lbuf)
-            if cand !== shell && ismutable(cand)
+            cand = try
+                SciMLStructures.replace(portion, shell, lbuf)
+            catch err
+                err isa InterruptException && rethrow()
+                nothing
+            end
+            if cand !== nothing && cand !== shell && ismutable(cand) &&
+                    typeof(cand).name.wrapper === typeof(template).name.wrapper
                 shell = cand
+                continue
+            end
+        end
+        if shell === p && p isa AbstractArray && template isa AbstractArray &&
+                ArrayInterface.can_setindex(p) &&
+                typeof(p).name.wrapper === typeof(template).name.wrapper
+            sim = try
+                similar(p, eltype(template))
+            catch err
+                err isa InterruptException && rethrow()
+                nothing
+            end
+            if sim !== nothing && typeof(sim) === typeof(template) && ismutable(sim)
+                shell = sim
                 continue
             end
         end
         if shell === p && lbuf !== pbuf &&
                 hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(pbuf)})
-            cand2 = SciMLStructures.replace(portion, shell, pbuf)
-            if cand2 !== shell && ismutable(cand2)
+            cand2 = try
+                SciMLStructures.replace(portion, shell, pbuf)
+            catch err
+                err isa InterruptException && rethrow()
+                nothing
+            end
+            if cand2 !== nothing && cand2 !== shell && ismutable(cand2) &&
+                    typeof(cand2).name.wrapper === typeof(template).name.wrapper
                 shell = cand2
             end
         end
@@ -1585,9 +1611,6 @@ function _has_union_target(@nospecialize(T))
     return false
 end
 
-@inline _nonconcrete_partials(::Type{Vt}, ::Val{N}, v) where {Vt, N} =
-    ForwardDiff.Partials{N, Vt}(ntuple(_ -> v, Val(N)))
-
 function _convert_dual_leaf(::Type{E}, x) where {E}
     if E isa DataType && E <: Dual
         Td_e = E.parameters[1]
@@ -1597,11 +1620,11 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
             np = _dual_npartials(x)
             if np == 0 && nt_e > 0
                 v_conv = _convert_dual_leaf(Vt_e, ForwardDiff.value(x))
-                if isconcretetype(Vt_e)
+                if _is_concrete_num_type(Vt_e)
                     return Dual{Td_e}(v_conv, _zero_partials_val(zero(Vt_e), Val(nt_e)))
                 end
                 return Dual{Td_e, Vt_e, nt_e}(
-                    v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), zero(v_conv))
+                    v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_conv))
                 )
             elseif np != nt_e
                 throw(
@@ -1629,16 +1652,16 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
             end
         elseif x isa Dual && Vt_e <: Dual && _has_dual_tag(typeof(x).parameters[1], Vt_e)
             v_sub = _convert_dual_leaf(Vt_e, x)
-            if isconcretetype(Vt_e)
+            if _is_concrete_num_type(Vt_e)
                 return Dual{Td_e}(v_sub, _zero_partials_val(v_sub, Val(nt_e)))
             end
             return Dual{Td_e, Vt_e, nt_e}(
-                v_sub, _nonconcrete_partials(Vt_e, Val(nt_e), zero(v_sub))
+                v_sub, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_sub))
             )
         elseif !_is_concrete_dual_type(E) && !(x isa Dual)
-            v_conv = convert(Vt_e, x)
+            v_conv = Vt_e <: Dual ? _convert_dual_leaf(Vt_e, x) : convert(Vt_e, x)
             return Dual{Td_e, Vt_e, nt_e}(
-                v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), zero(v_conv))
+                v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_conv))
             )
         end
     elseif E <: Complex{<:Dual} && x isa Number
@@ -2214,12 +2237,12 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 v_lifted = _lift_to_dual_p(
                     ForwardDiff.value(template), ForwardDiff.value(p), st
                 )
-                v_conv = convert(Vt, v_lifted)
-                if isconcretetype(Vt)
+                v_conv = _convert_dual_leaf(Vt, v_lifted)
+                if _is_concrete_num_type(Vt)
                     return Dual{Td}(v_conv, _zero_partials_val(zero(Vt), Val(nt)))
                 end
                 return Dual{Td, Vt, nt}(
-                    v_conv, _nonconcrete_partials(Vt, Val(nt), zero(v_conv))
+                    v_conv, _nonconcrete_partials(Vt, Val(nt), _safe_zero_val(v_conv))
                 )
             elseif np != nt
                 throw(
@@ -2264,11 +2287,11 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
             v_sub = _convert_dual_leaf(
                 Vt_sub, _lift_to_dual_p(ForwardDiff.value(template), p, st)
             )
-            if isconcretetype(Vt_sub)
+            if _is_concrete_num_type(Vt_sub)
                 return Dual{Td_sub}(v_sub, _zero_partials_val(v_sub, Val(nt_sub)))
             end
             return Dual{Td_sub, Vt_sub, nt_sub}(
-                v_sub, _nonconcrete_partials(Vt_sub, Val(nt_sub), zero(v_sub))
+                v_sub, _nonconcrete_partials(Vt_sub, Val(nt_sub), _safe_zero_val(v_sub))
             )
         end
         return _is_concrete_dual_type(T) ? convert(T, p) : _convert_dual_leaf(T, p)
@@ -2778,58 +2801,61 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 end
                 return out
             end
+            if !_is_builtin_array(p) && typeof(p).name.wrapper === T.name.wrapper && !(
+                    _is_sparse_csc(p) || _is_sparse_vec(p) || _is_banded_matrix(p) ||
+                        _is_banded_matrix(template) ||
+                        p isa _LAStructuredParent || _has_union_sparse_or_la_parent(p)
+                ) && all(i -> isassigned(p, i), eachindex(p))
+                cand_map = try
+                    map(
+                        pv -> _lift_array_elem(
+                            template, firstindex(template), false, pv, eltype(T), st
+                        ),
+                        p,
+                    )
+                catch err
+                    err isa InterruptException && rethrow()
+                    nothing
+                end
+                if cand_map !== nothing &&
+                        typeof(cand_map).name.wrapper === T.name.wrapper &&
+                        size(cand_map) == size(p)
+                    res_m = if cand_map isa T
+                        cand_map
+                    else
+                        try
+                            c1 = convert(T, cand_map)
+                            c1 isa T ? c1 : nothing
+                        catch err
+                            err isa InterruptException && rethrow()
+                            nothing
+                        end
+                    end
+                    if res_m === nothing && isconcretetype(T) && fieldcount(T) > 0 &&
+                            fieldcount(typeof(cand_map)) == fieldcount(T)
+                        res_m = try
+                            T(
+                                ntuple(
+                                    i -> convert(fieldtype(T, i), getfield(cand_map, i)),
+                                    fieldcount(T),
+                                )...
+                            )
+                        catch err
+                            err isa InterruptException && rethrow()
+                            nothing
+                        end
+                    end
+                    if res_m isa T
+                        _register_cyclic_lift_placeholder!(T, p, res_m, st)
+                        return res_m
+                    end
+                end
+            end
             if ArrayInterface.can_setindex(p) && !(
                     _is_sparse_csc(p) || _is_sparse_vec(p) || _is_banded_matrix(p) ||
                         _is_banded_matrix(template) ||
                         p isa _LAStructuredParent || _has_union_sparse_or_la_parent(p)
                 )
-                if !_is_builtin_array(p) && typeof(p).name.wrapper === T.name.wrapper &&
-                        all(i -> isassigned(p, i), eachindex(p))
-                    cand_map = try
-                        map(
-                            pv -> _lift_array_elem(
-                                template, firstindex(template), false, pv, eltype(T), st
-                            ),
-                            p,
-                        )
-                    catch err
-                        err isa InterruptException && rethrow()
-                        nothing
-                    end
-                    if cand_map !== nothing &&
-                            typeof(cand_map).name.wrapper === T.name.wrapper &&
-                            size(cand_map) == size(p)
-                        res_m = if cand_map isa T
-                            cand_map
-                        else
-                            try
-                                c1 = convert(T, cand_map)
-                                c1 isa T ? c1 : nothing
-                            catch err
-                                err isa InterruptException && rethrow()
-                                nothing
-                            end
-                        end
-                        if res_m === nothing && isconcretetype(T) && fieldcount(T) > 0 &&
-                                fieldcount(typeof(cand_map)) == fieldcount(T)
-                            res_m = try
-                                T(
-                                    ntuple(
-                                        i -> convert(fieldtype(T, i), getfield(cand_map, i)),
-                                        fieldcount(T),
-                                    )...
-                                )
-                            catch err
-                                err isa InterruptException && rethrow()
-                                nothing
-                            end
-                        end
-                        if res_m isa T
-                            _register_cyclic_lift_placeholder!(T, p, res_m, st)
-                            return res_m
-                        end
-                    end
-                end
                 out = similar(p, eltype(T))
                 _register_cyclic_lift_placeholder!(T, p, out, st)
                 same_size = size(template) == size(p)

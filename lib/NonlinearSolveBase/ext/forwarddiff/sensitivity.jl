@@ -346,7 +346,7 @@ function _root_partials(
         return _restore_partials(rest, ps_work)
     end
     return _implicit_partials(
-        Jᵤ, resid, u, d, u0, dual, dual_p, ad_prob, alg, postcondition, post_cache
+        Jᵤ, resid, u_work, d, u0, dual, dual_p, ad_prob, alg, postcondition, post_cache
     )
 end
 

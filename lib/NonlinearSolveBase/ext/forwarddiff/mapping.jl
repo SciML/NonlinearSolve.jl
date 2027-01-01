@@ -101,7 +101,7 @@ struct RetagDual{T, D} end
 @inline function (::RetagDual{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, N_d}
     ) where {T, Td, Vd, N_d, V_x}
-    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !_is_concrete_num_type(V_x)
         d = _convert_dual_leaf(Dual{Td, Vd, N_d}, x)
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
@@ -110,11 +110,11 @@ end
 @inline function (::RetagDual{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, N_d, V_x}
-    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !_is_concrete_num_type(V_x)
         d = _convert_dual_leaf(Dual{Td, Vd, N_d}, x)
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
-    return Dual{T}(ForwardDiff.value(x), _make_partials(V_x, ntuple(_ -> zero(V_x), Val(N_d))))
+    return Dual{T}(ForwardDiff.value(x), _zero_partials_val(ForwardDiff.value(x), Val(N_d)))
 end
 function (::RetagDual{T, D})(x::Dual) where {T, D}
     d = _convert_dual_leaf(D, x)
@@ -2156,8 +2156,13 @@ function _alloc_cyclic_sciml(g::G, x, st::_MapState) where {G}
         (buf === shell || buf === x) && continue
         pbuf = _alloc_cyclic_placeholder(g, buf, st)
         if hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(pbuf)})
-            cand = SciMLStructures.replace(portion, shell, pbuf)
-            if cand !== shell && ismutable(cand) &&
+            cand = try
+                SciMLStructures.replace(portion, shell, pbuf)
+            catch err
+                err isa InterruptException && rethrow()
+                nothing
+            end
+            if cand !== nothing && cand !== shell && ismutable(cand) &&
                     typeof(cand).name.wrapper === typeof(x).name.wrapper
                 shell = cand
                 continue
@@ -2165,8 +2170,13 @@ function _alloc_cyclic_sciml(g::G, x, st::_MapState) where {G}
         end
         if shell === x && pbuf !== buf &&
                 hasmethod(SciMLStructures.replace, Tuple{typeof(portion), typeof(shell), typeof(buf)})
-            cand2 = SciMLStructures.replace(portion, shell, buf)
-            if cand2 !== shell && ismutable(cand2) &&
+            cand2 = try
+                SciMLStructures.replace(portion, shell, buf)
+            catch err
+                err isa InterruptException && rethrow()
+                nothing
+            end
+            if cand2 !== nothing && cand2 !== shell && ismutable(cand2) &&
                     typeof(cand2).name.wrapper === typeof(x).name.wrapper
                 shell = cand2
             end
@@ -2466,6 +2476,17 @@ function _has_unstripped_wrapped_custom_fields(
     return false
 end
 
+function _val_dual_tag_depth(tag, x::Dual{T, V, N}) where {T, V, N}
+    _is_concrete_dual_type(Dual{T, V, N}) && return _dual_tag_depth(tag, Dual{T, V, N})
+    self = T === tag ? 1 : 0
+    sub = _val_dual_tag_depth(tag, ForwardDiff.value(x))
+    for p_i in ForwardDiff.partials(x)
+        sub = max(sub, _val_dual_tag_depth(tag, p_i))
+    end
+    return self + sub
+end
+_val_dual_tag_depth(tag, x) = 0
+
 function _has_unstripped_tag(
         d_x::Dual, o, s, seen::Base.IdSet{Any},
         imm_seen::Set{Tuple{Any, Any}}, imm_roots::Vector{Any},
@@ -2475,7 +2496,7 @@ function _has_unstripped_tag(
     if s isa Dual
         if o isa Dual && _same_tag(d_x, o)
             tag = typeof(d_x).parameters[1]
-            return _dual_tag_depth(tag, typeof(s)) >= _dual_tag_depth(tag, typeof(o))
+            return _val_dual_tag_depth(tag, s) >= _val_dual_tag_depth(tag, o)
         end
         return false
     end
@@ -3000,7 +3021,7 @@ _SanitizeAndRetag{T, D}(san::S) where {T, D, S <: _SanitizeSymbolTags} =
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, N_d}
     ) where {T, Td, Vd, N_d, V_x}
-    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !_is_concrete_num_type(V_x)
         d = r.san(_convert_dual_leaf(Dual{Td, Vd, N_d}, x))
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
@@ -3011,18 +3032,18 @@ end
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, N_d}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, N_d, V_x}
-    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !_is_concrete_num_type(V_x)
         d = r.san(_convert_dual_leaf(Dual{Td, Vd, N_d}, x))
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
     v = r.san(ForwardDiff.value(x))
-    ps = _make_partials(typeof(v), ntuple(_ -> zero(v), Val(N_d)))
+    ps = _zero_partials_val(v, Val(N_d))
     return Dual{T}(v, ps)
 end
 @inline function (r::_SanitizeAndRetag{T, Dual{Td, Vd, 0}})(
         x::Dual{Td, V_x, 0}
     ) where {T, Td, Vd, V_x}
-    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !isconcretetype(V_x)
+    if (Vd <: Dual && V_x <: Dual && V_x !== Vd) || !_is_concrete_num_type(V_x)
         d = r.san(_convert_dual_leaf(Dual{Td, Vd, 0}, x))
         return Dual{T}(ForwardDiff.value(d), ForwardDiff.partials(d))
     end
