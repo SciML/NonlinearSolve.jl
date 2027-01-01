@@ -65,24 +65,18 @@ function SciMLBase.__solve(
     iszero(fx) &&
         return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)
 
-    abstol, reltol,
-        tc_cache = NonlinearSolveBase.init_termination_cache(
-        prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
-    )
-
-    # Check the retained seed without recording a step in the stall history.
-    abs_best = termination_condition isa NonlinearSolveBase.AbsNormSafeBestTerminationMode
-    rel_best = termination_condition isa NonlinearSolveBase.RelNormSafeBestTerminationMode
-    if (abs_best || rel_best) && maxiters > 0
-        tol = abs_best ? abstol : reltol
-        internalnorm = termination_condition.internalnorm
-        objective = internalnorm(fx)
-        if rel_best
-            objective /= Utils.relative_norm_scale(internalnorm, fx, x) + eps(reltol)
-        end
-        if isfinite(objective) && objective ≤ tol
-            return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)
-        end
+    if termination_condition isa Union{
+            NonlinearSolveBase.AbsNormSafeBestTerminationMode,
+            NonlinearSolveBase.RelNormSafeBestTerminationMode,
+        } && maxiters > 0
+        tc_cache, converged = NonlinearSolveBase.init_safebest_cache(
+            prob, termination_condition, fx, x; abstol, reltol
+        )
+        converged && return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)
+    else
+        _, _, tc_cache = NonlinearSolveBase.init_termination_cache(
+            prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
+        )
     end
 
     @bb xo = similar(x)

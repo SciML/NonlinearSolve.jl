@@ -41,6 +41,19 @@ run_tests(;
                 @test_nowarn SciMLBase.reinit!(cache, du, u)
             end
 
+            @testset "SafeBest initial convergence" begin
+                prob = NonlinearProblem((u, p) -> u - p, 0.0f0, 2.0f0^-40)
+                mode = NonlinearSolveBase.RelNormSafeBestTerminationMode(abs)
+                cache, converged = @inferred NonlinearSolveBase.init_safebest_cache(
+                    prob, mode, -prob.p, prob.u0; abstol = 0.0f0, reltol = 2.0f0^-12
+                )
+                @test !converged
+                @test cache.nsteps == 0
+                @test cache.retcode == SciMLBase.ReturnCode.Default
+                @test cache(0.0f0, prob.p, prob.u0)
+                @test cache.retcode == SciMLBase.ReturnCode.Success
+            end
+
             @testset "termination_condition_result public contract" begin
                 using NonlinearSolveBase: AbsNormSafeBestTerminationMode, AbsNormTerminationMode,
                     termination_condition_result

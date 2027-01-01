@@ -102,12 +102,50 @@ end
         end
     end
 
+    @testset "SafeBest norm evaluations" begin
+        calls = Float64[]
+        counted_norm(x) = (push!(calls, x); abs(x))
+        linear = NonlinearProblem((x, p) -> x - p, 1.0, 1.25)
+        for (mode, seed, step) in (
+                (AbsNormSafeBestTerminationMode(counted_norm), [-0.25], [0.0]),
+                (RelNormSafeBestTerminationMode(counted_norm), [-0.25, 0.75], [0.0, 1.25]),
+            )
+            for (tol, expected, inputs) in ((0.5, 1.0, seed), (0.2, 1.25, vcat(seed, step)))
+                empty!(calls)
+                sol = solve(
+                    linear, SimpleNewtonRaphson(); abstol = tol, reltol = tol,
+                    termination_condition = mode, maxiters = 1
+                )
+                @test sol.retcode == ReturnCode.Success
+                @test sol.u == expected
+                @test sol.resid == expected - 1.25
+                @test calls == inputs
+            end
+        end
+    end
+
     @testset "Relative tolerance with a rectangular residual" begin
-        problem = NonlinearLeastSquaresProblem((x, _) -> [zero(x[1]), x[1] - 0.5], [1.0])
+        rectangular(x, _) = [zero(x[1]), x[1] - 0.5]
+        problem = NonlinearLeastSquaresProblem(rectangular, [1.0])
         for internalnorm in (norm, Base.Fix1(maximum, abs))
+            rect_jac_calls = Ref(0)
+            jacobian(x, p) = (rect_jac_calls[] += 1; reshape([0.0, 1.0], 2, 1))
+            rect = NonlinearFunction(rectangular; jac = jacobian)
+            analytic = NonlinearLeastSquaresProblem(rect, [1.0])
+            mode = RelNormSafeBestTerminationMode(internalnorm)
+            for (tol, x, calls) in ((0.5, 1.0, 0), (0.4, 0.5, 1))
+                result = solve(
+                    analytic, SimpleNewtonRaphson(); reltol = tol, maxiters = 1,
+                    termination_condition = mode
+                )
+                @test result.retcode == ReturnCode.Success
+                @test result.u == [x]
+                @test result.resid == [0.0, x - 0.5]
+                @test rect_jac_calls[] == calls
+            end
             sol = solve(
                 problem, SimpleNewtonRaphson(); reltol = 0.4, maxiters = 1,
-                termination_condition = RelNormSafeBestTerminationMode(internalnorm)
+                termination_condition = mode
             )
             @test sol.retcode == ReturnCode.Success
             @test sol.u == [0.5]
