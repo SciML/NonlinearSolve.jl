@@ -261,7 +261,11 @@ const MAX_SNAPSHOT_BYTES = 1024
 # and reading the snapshot in the first step neither boxes nor dispatches dynamically.
 struct ParameterSnapshot{P}
     value::Union{Nothing, P}
+
+    ParameterSnapshot{P}(value) where {P} = new{P}(value)
 end
+
+ParameterSnapshot(value::P) where {P} = ParameterSnapshot{P}(value)
 
 function snapshot_construction_parameters(p::P, computed::Bool) where {P}
     return ParameterSnapshot{P}(computed && is_parameter_value_type(P) ? p : nothing)

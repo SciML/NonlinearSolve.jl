@@ -1,6 +1,6 @@
 using NonlinearSolveBase, SciMLBase, ADTypes, ForwardDiff, LinearSolve, LinearAlgebra, StaticArrays, Test
 using NonlinearSolveBase: construct_jacobian_cache, jacobian_computed_at_construction,
-    reused_jacobian
+    ParameterSnapshot, reused_jacobian, snapshot_construction_parameters
 
 const N = 4
 const A = [1 / (1 + abs(i - j)) for i in 1:N, j in 1:N] + 2N * I
@@ -55,6 +55,22 @@ end
 
     @test !jacobian_computed_at_construction(nothing)
     @test !jacobian_computed_at_construction(nothing, 1.0)
+end
+
+@testset "parameter snapshot construction" begin
+    @test @inferred(ParameterSnapshot(nothing)) === ParameterSnapshot{Nothing}(nothing)
+    @test @inferred(ParameterSnapshot(1)) === ParameterSnapshot{Int}(1)
+    @test @inferred(ParameterSnapshot{Float64}(1)).value === 1.0
+    @test @inferred(ParameterSnapshot{Float64}(nothing)).value === nothing
+
+    p = zeros(UInt8, NonlinearSolveBase.MAX_SNAPSHOT_BYTES)
+    snapshot = @inferred snapshot_construction_parameters(p, true)
+    @test snapshot isa ParameterSnapshot{typeof(p)}
+    @test snapshot.value == p
+    @test snapshot.value !== p
+    push!(p, 0x00)
+    @test (@inferred snapshot_construction_parameters(p, true)).value === nothing
+    @test snapshot_construction_parameters([Ref(1)], true).value === nothing
 end
 
 @testset "static parameters are snapshotted without boxing or reflection" begin
