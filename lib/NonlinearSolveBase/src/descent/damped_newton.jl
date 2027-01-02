@@ -74,7 +74,6 @@ function InternalAPI.init(
         alias_J::Bool = true, shared::Val = Val(1),
         kwargs...
     )
-    J = unwrap_matrix_operator(J)
     length(fu) != length(u) &&
         @assert pre_inverted isa Val{false} "Precomputed Inverse for Non-Square Jacobian doesn't make sense."
 
@@ -128,6 +127,7 @@ function InternalAPI.init(
         end
     end
 
+    mode === :simple || (J = unwrap_matrix_operator(J))
     z_cache = nothing
     JᵀJ_workspace = nothing
 
@@ -238,7 +238,7 @@ function InternalAPI.solve!(
     δu = SciMLBase.get_du(cache, idx)
     skip_solve && return DescentResult(; δu)
 
-    J = unwrap_matrix_operator(J)
+    cache.mode isa Val{:simple} || (J = unwrap_matrix_operator(J))
     recompute_A = idx === Val(1)
 
     @static_timeit cache.timer "dampen" begin
@@ -348,12 +348,31 @@ function InternalAPI.solve!(
     return DescentResult(; δu)
 end
 
-# The damped systems are built from the entries of `J`. A `MatrixOperator` already holds a
+# These damped systems are built from the entries of `J`. A `MatrixOperator` already holds a
 # matrix, so use that directly.
 unwrap_matrix_operator(J) = J
 unwrap_matrix_operator(J::MatrixOperator) = J.A
 
 dampen_jacobian!!(::Any, J::Union{AbstractSciMLOperator, Number}, D) = J + D
+
+# The sum can need another element type or structure than the matrix of the operator, so the
+# first call allocates it. Later calls with scalar damping reuse it.
+function dampen_jacobian!!(::MatrixOperator, J::MatrixOperator, D::Number)
+    LinearAlgebra.checksquare(J.A)
+    return J.A + D * LinearAlgebra.I
+end
+function dampen_jacobian!!(J_cache, J::MatrixOperator, D::Number)
+    has_mutable_storage(J_cache) || return J.A + D * LinearAlgebra.I
+    return dampen_jacobian!!(J_cache, J.A, D)
+end
+dampen_jacobian!!(::Any, J::MatrixOperator, D::AbstractMatrix) = J.A + D
+
+# `can_setindex` is `true` for a wrapper such as `Symmetric` of an immutable matrix.
+function has_mutable_storage(A)
+    A_parent = parent(A)
+    A_parent isa typeof(A) && return ArrayInterface.can_setindex(A)
+    return has_mutable_storage(A_parent)
+end
 
 # Scalar damping (identity-style `(1/α) I` damping) only touches the diagonal of `J`.
 function dampen_jacobian!!(J_cache, J::AbstractMatrix, D::Number)

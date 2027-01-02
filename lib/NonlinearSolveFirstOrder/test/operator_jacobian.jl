@@ -1,6 +1,7 @@
 using NonlinearSolveFirstOrder, LinearSolve, SciMLOperators, SciMLBase
 using LinearAlgebra, SparseArrays, Test
 using SciMLOperators: AbstractSciMLOperator, isconvertible
+using StaticArrays: SMatrix, SVector
 
 # A `jac_prototype` that is an `AbstractSciMLOperator` is handed to the solver as the
 # Jacobian directly: an iterative solver applies it matrix-free via `mul!`, while a
@@ -72,5 +73,38 @@ end
             @test op_sol.u ≈ [1.0, 2.0]
             @test op_sol.stats.nsteps == mat_sol.stats.nsteps
         end
+    end
+end
+
+@testset "PseudoTransient damping that does not fit the matrix of the operator" begin
+    f!(F, u, A) = (mul!(F, A, u); F .-= 1; nothing)
+    A = Tridiagonal([-1.0, -1.0], [4.0, 4.0, 4.0], [-1.0, -1.0])
+    M = [2.0 0 1; 0 2 0; 1 0 2]
+    function solve_damped(A, linsolve; kwargs...)
+        f = NonlinearFunction(f!; jac_prototype = MatrixOperator(copy(A)), kwargs...)
+        alg = PseudoTransient(; alpha_initial = 10.0, linsolve)
+        return solve(NonlinearProblem(f, zeros(3), A), alg)
+    end
+
+    for (B, linsolve, kwargs) in (
+            (Int.(Matrix(A)), KrylovJL_GMRES(), (;)),
+            (Int.(sparse(A)), KLUFactorization(), (;)),
+            (UnitLowerTriangular(Matrix(A)), KrylovJL_GMRES(), (;)),
+            (Symmetric(SMatrix{3, 3}(A)), KrylovJL_GMRES(), (;)),
+            (Diagonal(SVector(4.0, 5.0, 6.0)), KrylovJL_GMRES(), (;)),
+            (A, KrylovJL_GMRES(), (; mass_matrix = M)),
+            (Symmetric(sparse(A)), KLUFactorization(), (; mass_matrix = sparse(M))),
+        )
+        sol = solve_damped(B, linsolve; kwargs...)
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.u ≈ Matrix(B) \ ones(3)
+    end
+
+    for B in ([1.0 0.5; 2.0 1.0; 3.0 -1.0], sparse([1.0 0.5; 2.0 1.0; 3.0 -1.0]))
+        f = NonlinearFunction(
+            f!; jac_prototype = MatrixOperator(B), resid_prototype = zeros(3)
+        )
+        prob = NonlinearLeastSquaresProblem(f, zeros(2), B)
+        @test_throws DimensionMismatch solve(prob, PseudoTransient(alpha_initial = 10.0))
     end
 end
