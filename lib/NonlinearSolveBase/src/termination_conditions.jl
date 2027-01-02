@@ -135,6 +135,45 @@ function CommonSolve.init(
         prob::AbstractNonlinearProblem, mode::AbstractNonlinearTerminationMode, du, u,
         saved_value_prototype...; abstol = nothing, reltol = nothing, kwargs...
     )
+    cache, _, _ = init_cache_with_norms(prob, mode, du, u, saved_value_prototype, abstol, reltol)
+    return cache
+end
+
+function safe_norms(mode, du, u)
+    residual_norm = Utils.apply_norm(mode.internalnorm, du)
+    if mode isa AbsNormSafeTerminationMode || mode isa AbsNormSafeBestTerminationMode
+        return residual_norm, nothing
+    end
+    return residual_norm, Utils.apply_norm(mode.internalnorm, du, u)
+end
+
+function safe_objective(residual_norm, scale, abstol, reltol)
+    scale === nothing && return residual_norm, abstol
+    return residual_norm / (scale + eps(reltol)), reltol
+end
+
+"""
+    init_safebest_cache(prob, mode, du, u; abstol = nothing, reltol = nothing)
+
+Initialize an absolute or relative SafeBest termination cache and return
+`(cache, converged)`. The flag is true if the objective for the supplied residual `du`
+at `u` is finite and meets the same tolerance as a subsequent step. This check records
+no step and leaves the cache in the same state as `init(prob, mode, du, u; abstol, reltol)`.
+
+Solver packages such as SimpleNonlinearSolve can use this before the first Jacobian
+evaluation to share the norm reductions between initialization and the convergence test.
+"""
+function init_safebest_cache(
+        prob::AbstractNonlinearProblem,
+        mode::Union{AbsNormSafeBestTerminationMode, RelNormSafeBestTerminationMode},
+        du, u; abstol = nothing, reltol = nothing
+    )
+    cache, residual_norm, scale = init_cache_with_norms(prob, mode, du, u, (), abstol, reltol)
+    objective, tol = safe_objective(residual_norm, scale, cache.abstol, cache.reltol)
+    return cache, isfinite(objective) && objective ≤ tol
+end
+
+function init_cache_with_norms(prob, mode, du, u, saved_value_prototype, abstol, reltol)
     T = promote_type(eltype(du), eltype(u))
     abstol = get_tolerance(u, abstol, T)
     reltol = get_tolerance(u, reltol, T)
@@ -144,14 +183,9 @@ function CommonSolve.init(
         (ArrayInterface.can_setindex(u) ? copy(u) : u) : nothing
 
     if mode isa AbstractSafeNonlinearTerminationMode
-        if mode isa AbsNormSafeTerminationMode || mode isa AbsNormSafeBestTerminationMode
-            initial_objective = Utils.apply_norm(mode.internalnorm, du)
-            u0_norm = nothing
-        else
-            initial_objective = Utils.apply_norm(mode.internalnorm, du) /
-                (Utils.apply_norm(mode.internalnorm, du, u) + eps(TT))
-            u0_norm = mode.max_stalled_steps === nothing ? nothing : L2_NORM(u)
-        end
+        residual_norm, scale = safe_norms(mode, du, u)
+        initial_objective = scale === nothing ? residual_norm : residual_norm / (scale + eps(TT))
+        u0_norm = scale === nothing || mode.max_stalled_steps === nothing ? nothing : L2_NORM(u)
         objectives_trace = Vector{TT}(undef, mode.patience_steps)
         step_norm_trace = mode.max_stalled_steps === nothing ? nothing :
             Vector{TT}(undef, mode.max_stalled_steps)
@@ -159,6 +193,7 @@ function CommonSolve.init(
         best_value = initial_objective
         max_stalled_steps = mode.max_stalled_steps
     else
+        residual_norm = scale = nothing
         initial_objective = nothing
         objectives_trace = nothing
         u0_norm = nothing
@@ -171,11 +206,12 @@ function CommonSolve.init(
     length(saved_value_prototype) == 0 && (saved_value_prototype = nothing)
 
     leastsq = typeof(prob) <: NonlinearLeastSquaresProblem
-    return NonlinearTerminationModeCache(
+    cache = NonlinearTerminationModeCache(
         u_unaliased, ReturnCode.Default, abstol, reltol, best_value, mode,
         initial_objective, objectives_trace, 0, saved_value_prototype,
         u0_norm, step_norm_trace, max_stalled_steps, u_diff_cache, leastsq
     )
+    return cache, residual_norm, scale
 end
 
 function SciMLBase.reinit!(
@@ -243,14 +279,8 @@ end
 function (cache::NonlinearTerminationModeCache)(
         mode::AbstractSafeNonlinearTerminationMode, du, u, uprev, abstol, reltol, args...
     )
-    if mode isa AbsNormSafeTerminationMode || mode isa AbsNormSafeBestTerminationMode
-        objective = Utils.apply_norm(mode.internalnorm, du)
-        criteria = abstol
-    else
-        objective = Utils.apply_norm(mode.internalnorm, du) /
-            (Utils.apply_norm(mode.internalnorm, du, u) + eps(reltol))
-        criteria = reltol
-    end
+    residual_norm, scale = safe_norms(mode, du, u)
+    objective, criteria = safe_objective(residual_norm, scale, abstol, reltol)
 
     # Protective Break
     if !isfinite(objective)
