@@ -518,7 +518,8 @@ override every accessor or driver method that otherwise reads the default field.
 - `CommonSolve.solve!(cache)`: run a stepping cache to termination and return a
   `SciMLBase.NonlinearSolution`.
 - `SciMLBase.reinit!(cache, u0; kwargs...)`: reset the cache for a new initial state and
-  solve options.
+  solve options. For a problem whose bounds are handled by the variable transform, `lb`
+  and `ub` keywords replace the bounds.
 - [`get_abstol`](@ref) and [`get_reltol`](@ref): return the active tolerances.
 - `SciMLBase.set_u!`, `set_fu!`, `SciMLBase.isinplace`, and the
   `SymbolicIndexingInterface` accessors: update or inspect the cache state.
@@ -727,12 +728,22 @@ _prepare_reinit_parameters(p, ::Any) = SciMLBase.unwrap_parameters(p)
 _prepare_reinit_parameters(p, ::SciMLBase.DespecializedParameters) =
     SciMLBase.DespecializedParameters(p)
 
-function SciMLBase.reinit!(cache::AbstractNonlinearSolveCache; p = cache.p, kwargs...)
+function SciMLBase.reinit!(
+        cache::AbstractNonlinearSolveCache; p = cache.p, lb = nothing, ub = nothing, kwargs...
+    )
     p = _prepare_reinit_parameters(p, cache.p)
+    if haskey(kwargs, :u0) || !isnothing(lb) || !isnothing(ub)
+        u0 = bounded_reinit_u0(cache, get(kwargs, :u0, nothing), lb, ub, get_u(cache))
+        kwargs = merge(values(kwargs), (; u0))
+    end
     return InternalAPI.reinit!(cache; u = get_u(cache), p, kwargs...)
 end
-function SciMLBase.reinit!(cache::AbstractNonlinearSolveCache, u0; p = cache.p, kwargs...)
+function SciMLBase.reinit!(
+        cache::AbstractNonlinearSolveCache, u0; p = cache.p, lb = nothing, ub = nothing,
+        kwargs...
+    )
     p = _prepare_reinit_parameters(p, cache.p)
+    u0 = bounded_reinit_u0(cache, u0, lb, ub, get_u(cache))
     return InternalAPI.reinit!(cache; u0, u = get_u(cache), p, kwargs...)
 end
 

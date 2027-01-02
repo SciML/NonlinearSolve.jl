@@ -947,10 +947,11 @@ get_u(cache::NonlinearSolveNoInitCache) = SII.state_values(cache.prob)
 # has_kwargs(::Type{T}) where {T} = __has_kwargs(T)
 
 function SciMLBase.reinit!(
-        cache::NonlinearSolveNoInitCache, u0 = cache.prob.u0; p = cache.prob.p, kwargs...
+        cache::NonlinearSolveNoInitCache, u0 = cache.prob.u0; p = cache.prob.p,
+        lb = cache.prob.lb, ub = cache.prob.ub, kwargs...
     )
     p = _prepare_reinit_parameters(p, cache.prob.p)
-    cache.prob = SciMLBase.remake(cache.prob; u0, p)
+    cache.prob = SciMLBase.remake(cache.prob; u0, p, lb, ub)
     cache.kwargs = merge(cache.kwargs, kwargs)
     return cache
 end
