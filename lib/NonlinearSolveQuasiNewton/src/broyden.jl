@@ -89,7 +89,10 @@ struct BadBroydenUpdateRule <: AbstractApproximateJacobianUpdateRule end
 
 Broyden Update Rule corresponding to "good broyden's method" [broyden1965class](@cite).
 """
-struct GoodBroydenUpdateRule <: AbstractApproximateJacobianUpdateRule end
+struct GoodBroydenUpdateRule{R} <: AbstractApproximateJacobianUpdateRule
+    reduction::R
+end
+GoodBroydenUpdateRule() = GoodBroydenUpdateRule(Val(:simple))
 
 for rType in (:BadBroydenUpdateRule, :GoodBroydenUpdateRule)
     @eval function Base.getproperty(rule::$(rType), sym::Symbol)
@@ -138,8 +141,13 @@ function InternalAPI.solve!(
     )
     T = eltype(u)
     @bb @. cache.dfu = fu - cache.dfu
+    # Both factors of the new secant update must use the same reduced inverse.
+    rule = cache.rule
+    if J⁻¹ isa BroydenLowRankJacobian && rule isa GoodBroydenUpdateRule
+        reduce_rank!(J⁻¹, rule.reduction)
+    end
     @bb cache.J⁻¹dfu = J⁻¹ × vec(cache.dfu)
-    if cache.rule isa GoodBroydenUpdateRule
+    if rule isa GoodBroydenUpdateRule
         # `rmul` is the row `du' * J⁻¹`. It is formed with `transpose` since the limited
         # memory operator has no complex `adjoint`.
         @bb @. cache.du_cache = conj(du)

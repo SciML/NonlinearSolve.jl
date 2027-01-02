@@ -1,7 +1,7 @@
 using NonlinearSolveQuasiNewton
 using NonlinearSolveBase: NonlinearSolveBase
 using SciMLBase: SciMLBase, NonlinearProblem, init, solve
-using LinearAlgebra: Diagonal, I, diag
+using LinearAlgebra: Diagonal, I, diag, svd
 using StaticArrays: SVector, SMatrix
 using Test
 
@@ -71,6 +71,44 @@ end
         dense = good_update(dense, du, dfu)
         @test H * dfu ≈ du
         @test H * dfu0 ≈ dense * dfu0
+    end
+end
+
+@testset "LimitedMemoryBroyden at capacity: $method" for method in (
+        :simple, :restart, :svd,
+    )
+    u = zeros(ComplexF64, 3)
+    alg = LimitedMemoryBroyden(;
+        threshold = 2, alpha = 2.0, reduction_method = Val(method),
+        to_retain = method === :svd ? 1 : nothing
+    )
+    H = init(NonlinearProblem(halfshift, u, u), alg).J
+    seed = H.alpha * Matrix{ComplexF64}(I, 3, 3)
+    first = good_update(seed, du0, dfu0)
+    full = good_update(first, dfu0, du0)
+    solver_update(alg, H, du0, dfu0)
+    solver_update(alg, H, dfu0, du0)
+    @test H.idx == 2
+    @test H * du0 ≈ full * du0
+
+    du, dfu = reverse(du0), reverse(dfu0)
+    solver_update(alg, H, du, dfu)
+    if method === :simple
+        # The original circular update uses the full operator, then overwrites column 1.
+        expected = good_update(full, du, dfu) - (first - seed)
+    else
+        reduced = seed
+        if method === :svd
+            U, S, V = svd(full - seed)
+            @test S[1] > S[2] > 1.0e-3
+            reduced += S[1] * U[:, 1] * V[:, 1]'
+        end
+        expected = good_update(reduced, du, dfu)
+        @test H * dfu ≈ du
+        @test H.idx == (method === :restart ? 1 : 2)
+    end
+    for e in eachcol(Matrix{ComplexF64}(I, 3, 3))
+        @test H * e ≈ expected * e
     end
 end
 

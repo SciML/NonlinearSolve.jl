@@ -1,5 +1,4 @@
 using Pkg, SciMLTesting, NonlinearSolveQuasiNewton, TOML, Test
-
 @testset "NonlinearSolveBase compatibility" begin
     project = TOML.parsefile(pkgdir(NonlinearSolveQuasiNewton, "Project.toml"))
     base = "NonlinearSolveBase"
@@ -87,3 +86,15 @@ run_qa(
         ),
     ),
 )
+
+# Loading JET before run_qa would also enable package-wide JET analysis.
+using AllocCheck, JET
+
+@testset "LimitedMemoryBroyden rank reduction" begin
+    QN = NonlinearSolveQuasiNewton
+    H = QN.BroydenLowRankJacobian(zeros(4), zeros(4); threshold = 2)
+    JET.@test_opt target_modules = (NonlinearSolveQuasiNewton,) QN.reduce_rank!(H, 1)
+    for method in (Val(:simple), Val(:restart))
+        @test isempty(AllocCheck.check_allocs(QN.reduce_rank!, (typeof(H), typeof(method))))
+    end
+end
