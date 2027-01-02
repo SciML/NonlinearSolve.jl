@@ -4236,3 +4236,124 @@ end
     @test !c_primal_p.p_has_dual
     @test_throws ArgumentError reinit!(c_primal_p, [2.5]; p = [D1(16.0, ForwardDiff.Partials((1.0,)))])
 end
+
+struct _ZeroBasedVecR66{T} <: AbstractVector{T}
+    data::Vector{T}
+end
+Base.size(v::_ZeroBasedVecR66) = size(v.data)
+Base.axes(v::_ZeroBasedVecR66) = (0:(length(v.data) - 1),)
+Base.getindex(v::_ZeroBasedVecR66, i::Int) = v.data[i + 1]
+Base.setindex!(v::_ZeroBasedVecR66, x, i::Int) = (v.data[i + 1] = x; v)
+Base.IndexStyle(::Type{<:_ZeroBasedVecR66}) = IndexLinear()
+Base.map(f, v::_ZeroBasedVecR66) = _ZeroBasedVecR66(map(f, v.data))
+
+@testset "R66 regressions" begin
+    FDExt_r66 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+
+    # P1-1: non-concrete Dual{T, Union{Float32, Float64}, 1} structured arrays + Complex{Union{...}}
+    Dnc66 = ForwardDiff.Dual{:r66_f1_nc, Union{Float32, Float64}, 1}
+    d4_66 = Dnc66(4.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,)))
+    d9_66 = Dnc66(9.0f0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0f0,)))
+    z0_66 = Dnc66(0.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,)))
+    M0_66 = Matrix{Dnc66}(undef, 2, 2)
+    M0_66[1, 1] = d4_66; M0_66[2, 2] = d4_66; M0_66[1, 2] = z0_66; M0_66[2, 1] = z0_66
+
+    c66_1 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[1, 1], u[2]^2 - p[2, 2]], [1.5, 1.5], M0_66
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c66_1; p = Diagonal(Dnc66[d9_66, d9_66]))
+    s66_1 = solve!(c66_1)
+    @test SciMLBase.successful_retcode(s66_1)
+    @test ForwardDiff.value(s66_1.u[1]) ≈ 3.0 atol = 1.0e-6
+    @test ForwardDiff.value(s66_1.u[2]) ≈ 3.0 atol = 1.0e-6
+    @test ForwardDiff.partials(s66_1.u[1], 1) ≈ 1 / 6 atol = 1.0e-6
+    @test ForwardDiff.partials(s66_1.u[2], 1) ≈ 1 / 6 atol = 1.0e-6
+
+    c66_2 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[1, 1], u[2]^2 - p[2, 2]], [1.5, 1.5], UpperTriangular(M0_66)
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c66_2; p = Diagonal(Dnc66[d9_66, d9_66]))
+    s66_2 = solve!(c66_2)
+    @test SciMLBase.successful_retcode(s66_2)
+    @test ForwardDiff.value(s66_2.u[1]) ≈ 3.0 atol = 1.0e-6
+    @test ForwardDiff.partials(s66_2.u[1], 1) ≈ 1 / 6 atol = 1.0e-6
+
+    c66_3 = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[1, 1], u[2]^2 - p[2, 2]],
+            [1.5, 1.5],
+            PermutedDimsArray(M0_66, (2, 1)),
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c66_3; p = PermutedDimsArray(Diagonal(Dnc66[d9_66, d9_66]), (2, 1)))
+    s66_3 = solve!(c66_3)
+    @test SciMLBase.successful_retcode(s66_3)
+    @test ForwardDiff.value(s66_3.u[1]) ≈ 3.0 atol = 1.0e-6
+    @test ForwardDiff.partials(s66_3.u[1], 1) ≈ 1 / 6 atol = 1.0e-6
+
+    v_diag66 = view(Diagonal(Dnc66[d9_66, d9_66]), 1:2, 1:2)
+    stripped_v66 = FDExt_r66._strip_duals(v_diag66)
+    @test !FDExt_r66._has_duals(stripped_v66)
+    @test stripped_v66[1, 1] == 9.0f0 && stripped_v66[1, 2] == 0.0
+
+    ok_cz66, cz66 = FDExt_r66._materialize_zero(Complex{Union{Float32, Float64}})
+    ok_co66, co66 = FDExt_r66._materialize_one(Complex{Union{Float32, Float64}})
+    @test ok_cz66 && cz66 isa Complex{Union{Float32, Float64}} && cz66 == 0
+    @test ok_co66 && co66 isa Complex{Union{Float32, Float64}} && co66 == 1
+
+    # P1-2: in-place InitialFailure with strippable Dual p and abstract Number resid_prototype
+    for proto in (Number[0.0], Real[0.0], Union{Float32, Float64}[0.0])
+        initprob = NonlinearProblem((u, p) -> [u[1]^2 + 1.0], [0.0], nothing)
+        initdata = SciMLBase.OverrideInitData(initprob, nothing, nothing, nothing)
+        f66! = NonlinearFunction{true}(
+            (du, u, p) -> (du[1] = u[1]^2 - p.a; nothing);
+            resid_prototype = copy(proto), initialization_data = initdata,
+        )
+        prob66 = NonlinearProblem(f66!, [1.0], (; a = ForwardDiff.Dual{:r66_f2}(2.0, 1.0)))
+        s66_if = solve(prob66, NewtonRaphson(); initializealg = SciMLBase.OverrideInit())
+        @test s66_if.retcode == SciMLBase.ReturnCode.InitialFailure
+        @test s66_if.resid[1] ≈ -1.0 atol = 1.0e-12
+    end
+
+    # P1-3: _lift_compatible checks field/value compatibility for NamedTuple, Tuple, and AbstractDict
+    d2_66 = ForwardDiff.Dual{:r66_f3}(2.0, 1.0)
+    d7_66 = ForwardDiff.Dual{:r66_f3}(7.0, 1.0)
+
+    p0_nt66 = Dict{Symbol, Any}(:a => (x = d2_66,), :b => (x = 1.0,))
+    c_nt66 = init(NonlinearProblem((u, p) -> [u[1]^2 - p[:a].x - p[:b].x], [1.5], p0_nt66), NewtonRaphson())
+    reinit!(c_nt66; p = Dict{Symbol, Any}(:a => (x = 2.0,), :b => (x = d7_66,)))
+    s_nt66 = solve!(c_nt66)
+    @test SciMLBase.successful_retcode(s_nt66)
+    @test ForwardDiff.value(s_nt66.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_nt66.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    p0_t66 = Any[(d2_66,), (1.0,)]
+    c_t66 = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1][1] - p[2][1]], [1.5], p0_t66), NewtonRaphson())
+    reinit!(c_t66; p = Any[(2.0,), (d7_66,)])
+    s_t66 = solve!(c_t66)
+    @test SciMLBase.successful_retcode(s_t66)
+    @test ForwardDiff.value(s_t66.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_t66.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    p0_d66 = Any[Dict(:x => d2_66), Dict(:x => 1.0)]
+    c_d66 = init(NonlinearProblem((u, p) -> [u[1]^2 - p[1][:x] - p[2][:x]], [1.5], p0_d66), NewtonRaphson())
+    reinit!(c_d66; p = Any[Dict(:x => 2.0), Dict(:x => d7_66)])
+    s_d66 = solve!(c_d66)
+    @test SciMLBase.successful_retcode(s_d66)
+    @test ForwardDiff.value(s_d66.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_d66.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    # P2-1: _tighten_col on non-1-based AbstractVector
+    zv66 = _ZeroBasedVecR66(Real[2.0, ForwardDiff.Dual{:r66_f4}(1.0, 1.0)])
+    tc66 = FDExt_r66._tighten_col(zv66)
+    @test eltype(tc66) === ForwardDiff.Dual{:r66_f4, Float64, 1}
+    @test ForwardDiff.value(tc66[0]) == 2.0 && ForwardDiff.partials(tc66[0], 1) == 0.0
+    @test ForwardDiff.value(tc66[1]) == 1.0 && ForwardDiff.partials(tc66[1], 1) == 1.0
+end

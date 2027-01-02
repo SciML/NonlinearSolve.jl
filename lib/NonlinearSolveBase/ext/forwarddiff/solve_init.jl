@@ -325,7 +325,7 @@ function InternalAPI.forwarddiff_solve(
                 T_fu = _safe_promote_type_or_unord(T_fu, typeof(d_ep))
             end
             T_fu === _UnorderableDual && (T_fu = Any)
-            fu = Utils.safe_similar(proto, T_fu)
+            fu = _is_concrete_num_type(T_fu) ? Utils.safe_similar(proto, T_fu) : similar(proto, T_fu)
             eval_prob.f(fu, eval_prob.u0, eval_prob.p)
             fu
         else

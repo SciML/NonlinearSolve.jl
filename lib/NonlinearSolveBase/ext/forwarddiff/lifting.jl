@@ -439,6 +439,7 @@ function _can_wrap_la_parent(pt::_LAStructuredParent, arr::AbstractArray)
     if !(pt isa LinearAlgebra.UpperHessenberg) && m != n
         return false
     end
+    arr = _has_union_sparse_or_la_parent(arr) ? _safe_materialize_array(arr) : arr
     D_t = _dual_type(eltype(pt))
     if pt isa LinearAlgebra.UpperTriangular
         for j in 1:n, i in (j + 1):m
@@ -793,10 +794,11 @@ function _materialize_zero(::Type{E}) where {E}
         ok, z = _materialize_zero(Vt)
         zv = ok ? z : 0.0
         return (true, Dual{Td, Vt, N}(zv, _nonconcrete_partials(Vt, Val(N), zv)))
-    elseif E isa DataType && E <: Complex{<:Dual}
-        ok, z = _materialize_zero(real(E))
+    elseif E isa DataType && E <: Complex
+        RE = real(E)
+        ok, z = _materialize_zero(RE)
         zv = ok ? z : 0.0
-        return (true, Complex(zv, zv))
+        return (true, Complex{RE}(zv, zv))
     elseif isconcretetype(E)
         applicable(zero, E) && return (true, zero(E))
         return (false, nothing)
@@ -831,13 +833,13 @@ function _materialize_one(::Type{E}) where {E}
         ov = ok_o ? o : 1.0
         zv = ok_z ? z : 0.0
         return (true, Dual{Td, Vt, N}(ov, _nonconcrete_partials(Vt, Val(N), zv)))
-    elseif E isa DataType && E <: Complex{<:Dual}
+    elseif E isa DataType && E <: Complex
         RE = real(E)
         ok_o, o = _materialize_one(RE)
         ok_z, z = _materialize_zero(RE)
         ov = ok_o ? o : 1.0
         zv = ok_z ? z : 0.0
-        return (true, Complex(ov, zv))
+        return (true, Complex{RE}(ov, zv))
     elseif isconcretetype(E)
         applicable(one, E) && return (true, one(E))
         return (false, nothing)
@@ -1402,8 +1404,7 @@ function _lift_permuted_dims(template::PermutedDimsArray, p::AbstractArray, st::
     end
     N = length(perm)
     iperm = ntuple(i -> findfirst(==(i), perm)::Int, Val(N))
-    src = (!isconcretetype(eltype(p)) && (_is_sparse_csc(p) || _has_union_sparse_or_la_parent(p))) ?
-        _safe_materialize_array(p) : p
+    src = _has_union_sparse_or_la_parent(p) ? _safe_materialize_array(p) : p
     p_inv = similar(src, ntuple(d -> axes(src, iperm[d]), Val(N)))
     for I in CartesianIndices(axes(src))
         isassigned(src, I) || continue
@@ -1479,10 +1480,10 @@ function _lift_compatible(tv, v)
     return (tv isa Dual && v isa Real) ||
         (tv isa Complex{<:Dual} && v isa Number) ||
         (SciMLStructures.isscimlstructure(tv) && SciMLStructures.isscimlstructure(v)) ||
-        (tv isa AbstractDict && v isa AbstractDict && (isempty(v) || keytype(v) <: keytype(tv))) ||
+        (tv isa AbstractDict && v isa AbstractDict && (isempty(v) || keytype(v) <: keytype(tv)) && all(val -> _val_branch_compat(valtype(tv), val), values(v))) ||
         (tv isa AbstractArray && v isa AbstractArray && ndims(tv) == ndims(v) && _elem_branch_compat(eltype(tv), v)) ||
-        (tv isa NamedTuple && v isa NamedTuple && keys(tv) === keys(v)) ||
-        (tv isa Tuple && v isa Tuple && length(tv) == length(v)) ||
+        (tv isa NamedTuple && v isa NamedTuple && _val_branch_compat(typeof(tv), v)) ||
+        (tv isa Tuple && v isa Tuple && _val_branch_compat(typeof(tv), v)) ||
         (typeof(tv) === typeof(v) && !(v isa Number))
 end
 
@@ -1561,7 +1562,7 @@ function _elem_branch_compat(@nospecialize(EV), v::AbstractArray)
         end
         return true
     end
-    if !_is_dense_indexable(v) && !isconcretetype(eltype(v))
+    if !_is_dense_indexable(v) && !_is_concrete_num_type(eltype(v))
         try
             for i in eachindex(v)
                 isassigned(v, i) || continue
@@ -3223,7 +3224,7 @@ function _coerce_prob_u0(target::T, u0) where {T}
             d_cur isa Dual || break
             _same_tag(d_target, d_cur) && break
             D_prom = _safe_promote_dual(typeof(d_cur), typeof(d_target))
-            D_prom !== _UnorderableDual && _same_tag(zero(D_prom), d_target) && break
+            D_prom !== _UnorderableDual && D_prom isa DataType && D_prom.parameters[1] === typeof(d_target).parameters[1] && break
             u0_next = _strip_duals(u0_clean)
             u0_next === u0_clean && break
             u0_clean = u0_next

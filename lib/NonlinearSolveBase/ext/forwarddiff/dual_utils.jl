@@ -827,7 +827,8 @@ const _AnyWrappedArray = Union{
 }
 
 @inline function _has_union_sparse_or_la_parent(p)
-    isconcretetype(eltype(p)) && return false
+    E = eltype(p)
+    (_is_concrete_num_type(E) || (isconcretetype(E) && !(E <: Number))) && return false
     cur = p
     while true
         (

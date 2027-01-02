@@ -516,7 +516,7 @@ function _map_tri_sym_hess_wrapper(g::G, x::_TriSymHessWrapper, state) where {G}
             end
             tmp = similar(Array{_is_open_scalar_type(E) ? E : Any}, m, n)
             changed = false
-            nested_la_p = !isconcretetype(eltype(p)) && _has_union_sparse_or_la_parent(p)
+            nested_la_p = _has_union_sparse_or_la_parent(p)
             try
                 for j in 1:n, i in 1:m
                     if nested_la_p

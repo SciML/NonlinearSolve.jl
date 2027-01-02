@@ -100,7 +100,7 @@ function _tighten_col(c::AbstractVector)
     P = foldl(
         (acc, x) -> acc === _UnorderableDual ? _UnorderableDual :
             _safe_promote_type_or_unord(acc, typeof(x)),
-        @view(ct[2:end]); init = typeof(first(ct)),
+        Iterators.drop(ct, 1); init = typeof(first(ct)),
     )
     if P !== _UnorderableDual && _is_concrete_num_type(P)
         return map(_ConvertEltype{P}(), ct)
