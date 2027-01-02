@@ -11,3 +11,4 @@
 @safetestset "verbose presets for every method" include("rootfind_tests__item11.jl")
 @safetestset "Bracketing methods reject problems without a bracket" include("rootfind_tests__item12.jl")
 @safetestset "NewtonBracket and NewtonBisection" include("rootfind_tests__item13.jl")
+@safetestset "ModAB with quantities" include("rootfind_tests__item14.jl")

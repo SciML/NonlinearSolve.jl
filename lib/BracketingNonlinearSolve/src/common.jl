@@ -136,6 +136,12 @@ end
     return nothing
 end
 
+@inline function bracketing_abstol(::AbstractBracketingAlgorithm, left, right, abstol)
+    return NonlinearSolveBase.get_tolerance(
+        left, abstol, promote_type(eltype(left), eltype(right))
+    )
+end
+
 function SciMLBase.__solve(
         prob::IntervalNonlinearProblem, alg::AbstractBracketingAlgorithm, args...;
         maxiters = 1000, abstol = nothing, verbose = NonlinearVerbosity(), kwargs...
@@ -147,9 +153,7 @@ function SciMLBase.__solve(
     f = Base.Fix2(prob.f, prob.p)
     left, right, exact_left, exact_right = ordered_bracket_endpoints(prob.tspan)
     left, right = prepare_endpoints(alg, left, right)
-    abstol = NonlinearSolveBase.get_tolerance(
-        left, abstol, promote_type(eltype(left), eltype(right))
-    )
+    abstol = bracketing_abstol(alg, left, right, abstol)
 
     return _solve_bracketing(
         prob, alg, f, df, left, right, exact_left, exact_right, abstol, maxiters, verbose

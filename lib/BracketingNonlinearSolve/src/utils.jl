@@ -23,7 +23,7 @@ function build_bracketing_solution(prob, alg, u, resid, bound1, bound2, retcode)
     end
 end
 
-@inline same_signs(x, y) = (x < 0 && y < 0) || (x > 0 && y > 0)
+@inline same_signs(x, y) = (x < zero(x) && y < zero(y)) || (x > zero(x) && y > zero(y))
 
 @inline safe_midpoint(x1, x2) = x1 / 2 + x2 / 2
 
