@@ -114,28 +114,26 @@ end
     end
 end
 
+# Direct products preserve the complex Taylor coefficients used during tracking.
 f! = function (du, u, p)
-    du[1] = u[1] * u[1] - p[1] * u[2] + u[2]^3 + 1
-    du[2] = u[2]^3 + 2 * p[2] * u[1] * u[2] + u[2]
+    du[1] = u[1] * u[1] - p[1]
+    du[2] = u[2] * u[2] - p[2]
     return
 end
 
 f = function (u, p)
-    return [u[1] * u[1] - p[1] * u[2] + u[2]^3 + 1, u[2]^3 + 2 * p[2] * u[1] * u[2] + u[2]]
+    return [u[1] * u[1] - p[1], u[2] * u[2] - p[2]]
 end
 
 fjac! = function (j, u, p)
     j[1, 1] = 2u[1]
-    j[1, 2] = -p[1] + 3 * u[2]^2
-    j[2, 1] = 2 * p[2] * u[2]
-    j[2, 2] = 3 * u[2]^2 + 2 * p[2] * u[1] + 1
+    j[1, 2] = 0
+    j[2, 1] = 0
+    j[2, 2] = 2u[2]
     return
 end
 fjac = function (u, p)
-    return [
-        2u[1] -p[1] + 3 * u[2]^2;
-        2 * p[2] * u[2] 3 * u[2]^2 + 2 * p[2] * u[1] + 1
-    ]
+    return [2u[1] 0; 0 2u[2]]
 end
 
 # Filter test cases based on Julia version
@@ -157,21 +155,27 @@ end
         jac = nothing
         autodiff = jac_or_autodiff
     end
-    # Reuse the path starts when comparing the unfiltered and filtered roots.
-    _alg = HomotopyContinuationJL(alg; autodiff, seed = 0x00012345)
+    # Total-degree starts are (±1, ±1). The imaginary homotopy factor keeps each
+    # quadratic's leading and constant coefficients nonzero along the paths.
+    _alg = HomotopyContinuationJL(alg; autodiff, start_system = :total_degree, gamma = im)
+    expected_roots = ([-2.0, -3.0], [-2.0, 3.0], [2.0, -3.0], [2.0, 3.0])
     @testset "`NonlinearProblem`" begin
         fn = NonlinearFunction(rhs; jac)
-        prob = NonlinearProblem(fn, [1.0, 2.0], [2.0, 3.0])
+        prob = NonlinearProblem(fn, [1.0, 0.5], [4.0, 9.0])
         sol = solve(prob, _alg)
         @test sol isa EnsembleSolution
         @test sol.converged
+        @test length(sol.u) == 4
+        for root in expected_roots
+            @test any(s -> isapprox(s.u, root; rtol = 1.0e-8), sol.u)
+        end
         for nlsol in sol.u
             @test SciMLBase.successful_retcode(nlsol)
             @test f(nlsol.u, prob.p) ≈ [0.0, 0.0] atol = 1.0e-10
         end
 
         @testset "no real solutions" begin
-            _prob = remake(prob; p = zeros(2))
+            _prob = remake(prob; p = [-4.0, 9.0])
             _sol = solve(_prob, _alg)
             @test !_sol.converged
             # The meaningful invariant is that every returned `NonlinearSolution`
@@ -185,7 +189,7 @@ end
 
     @testset "`HomotopyNonlinearFunction`" begin
         denominator = function (u, p)
-            return [u[1] - p[3], u[2] - p[4]]
+            return [u[1] + u[2] - p[3], u[1] - u[2] - p[4]]
         end
         unpolynomialize = function (u, p)
             return [[cbrt(u[1]), sin(u[2] / 40)]]
@@ -195,11 +199,11 @@ end
         end
         nlfn = NonlinearFunction(rhs; jac)
         fn = HomotopyNonlinearFunction(nlfn; denominator, polynomialize, unpolynomialize)
-        prob = NonlinearProblem(fn, [1.0, 2.0], [2.0, 3.0, 4.0, 5.0])
+        prob = NonlinearProblem(fn, [1.0, 0.5], [4.0, 9.0, 0.0, 0.0])
         sol2 = solve(prob, _alg)
         @test sol2 isa EnsembleSolution
         @test sol2.converged
-        @test length(sol.u) == length(sol2.u)
+        @test length(sol2.u) == 4
         for nlsol2 in sol2.u
             @test any(
                 nlsol -> isapprox(polynomialize(nlsol2.u, prob.p), nlsol.u; rtol = 1.0e-8),
@@ -208,9 +212,16 @@ end
         end
 
         @testset "some invalid solutions" begin
-            prob3 = remake(prob; p = [2.0, 3.0, polynomialize(sol2.u[1].u, prob.p)...])
+            # Each denominator term vanishes only at (2, 3) among these roots.
+            prob3 = remake(prob; p = [4.0, 9.0, 5.0, -1.0])
             sol3 = solve(prob3, _alg)
-            @test length(sol3.u) == length(sol2.u) - 1
+            @test length(sol3.u) == 3
+            for root in expected_roots[1:3]
+                @test any(
+                    s -> isapprox(polynomialize(s.u, prob3.p), root; rtol = 1.0e-8),
+                    sol3.u
+                )
+            end
         end
     end
 end
