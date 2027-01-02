@@ -161,6 +161,12 @@ end
     nlls_algs = [GaussNewton(), TrustRegion(), BoundedTrustRegion(), LevenbergMarquardt()]
 
     @compile_workload begin
+        # Caches the generator of this generated method. Out-of-place residuals and
+        # SCCNonlinearSolve's explicit functions are called through it, but no problem below
+        # is, so without this their first solve compiles it.
+        SciMLBase.invoke_with_despecialized_parameters(
+            Returns(nothing), (nothing, SciMLBase.DespecializedParameters(nothing))
+        )
         @sync begin
             for prob in nonlinear_problems, alg in nlp_algs
                 Threads.@spawn CommonSolve.solve(prob, alg; abstol = 1.0e-2, verbose = NonlinearVerbosity())

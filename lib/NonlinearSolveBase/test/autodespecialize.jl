@@ -130,6 +130,17 @@ function vector_residual!(resid, u, p)
     return nothing
 end
 
+residual_allocations(f, resid, u, p) = @allocated f(resid, u, p)
+
+@testset "a despecialized residual call does not allocate" begin
+    f = NonlinearFunction{true, SciMLBase.AutoDespecialize}(vector_residual!)
+    prob = NonlinearSolveBase.get_concrete_problem(NonlinearProblem(f, [1.0], [2.0]))
+    resid = zeros(1)
+    residual_allocations(prob.f, resid, prob.u0, prob.p)
+    @test residual_allocations(prob.f, resid, prob.u0, prob.p) == 0
+    @test resid == [-1.0]
+end
+
 @testset "unwrapped problem keeps concrete parameters and raw callables" begin
     # Under `AutoSpecialize`, concretization would wrap the residual again for either
     # parameter type; `AutoDespecialize` would also wrap the parameters.
