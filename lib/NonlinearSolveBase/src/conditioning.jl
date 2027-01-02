@@ -151,6 +151,7 @@ end
 
 """
     transform_conditioned_problem(prob, alg, kwargs)
+    transform_conditioned_problem(prob, kwargs)
 
 Compose the `precondition` option into the problem's residual and apply the
 `postcondition` option once to the initial guess as `H(u0, u0, p, nothing)`, so solves
@@ -161,6 +162,9 @@ does not apply it (see [`supports_postcondition`](@ref)) through the
 The initial guess is skipped only for a `PostconditionSpace.Transformed` corrector on a
 bounded problem: `prob.u0` is still in the original coordinates here, since this pass
 runs before the bounds transform.
+
+The two-argument form composes the residual for both solving and sensitivity evaluation.
+The solver still applies the iterate correction when it builds its cache.
 """
 function transform_conditioned_problem(prob, alg, kwargs)
     pre = get_precondition(prob, kwargs)
@@ -198,6 +202,14 @@ function transform_conditioned_problem(prob, alg, kwargs)
         _apply_postcondition!!(post, prob.u0, prob.u0, prob.p, nothing, Val(false))
     end
 
+    return condition_residual(prob, pre, u0)
+end
+
+function transform_conditioned_problem(prob, kwargs)
+    return condition_residual(prob, get_precondition(prob, kwargs))
+end
+
+function condition_residual(prob, pre, u0 = prob.u0)
     if pre === nothing || (hasfield(typeof(prob.f), :f) && prob.f.f isa PreconditionWrapper)
         return u0 === prob.u0 ? prob : remake(prob; u0)
     end

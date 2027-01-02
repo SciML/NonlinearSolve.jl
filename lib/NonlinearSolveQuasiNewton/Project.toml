@@ -1,7 +1,7 @@
 name = "NonlinearSolveQuasiNewton"
 uuid = "9a2c21bd-3a47-402d-9113-8faf9a0ee114"
 authors = ["Avik Pal <avikpal@mit.edu> and contributors"]
-version = "1.17.3"
+version = "1.17.4"
 
 [deps]
 ArrayInterface = "4fba245c-0d91-5ea0-9b3e-6abc04ee57a9"
@@ -18,14 +18,8 @@ SciMLLogging = "a6db7da4-7206-11f0-1eab-35f2a5dbe1d1"
 SciMLOperators = "c0aeaf25-5076-4817-a8d5-81caf7dfa961"
 StaticArraysCore = "1e83bf80-4336-4d27-bf5d-d5a4f845583c"
 
-[weakdeps]
-ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
-
 [sources]
 NonlinearSolveBase = {path = "../NonlinearSolveBase"}
-
-[extensions]
-NonlinearSolveQuasiNewtonForwardDiffExt = "ForwardDiff"
 
 [compat]
 ADTypes = "1.9.0"
@@ -43,7 +37,7 @@ LinearAlgebra = "1.10"
 LinearSolve = "5.21.0"
 MaybeInplace = "0.1.4"
 NonlinearProblemLibrary = "0.1.2"
-NonlinearSolveBase = "2.58"
+NonlinearSolveBase = "2.61"
 PrecompileTools = "1.2.1"
 Reexport = "1.2.2"
 SciMLBase = "3.59"

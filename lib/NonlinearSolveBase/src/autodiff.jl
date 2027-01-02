@@ -189,7 +189,9 @@ function additional_incompatible_backend_check(
         prob::AbstractNonlinearProblem, ::ADTypes.AutoPolyesterForwardDiff
     )
     prob.u0 isa SArray && return true # promotes to a mutable array
-    return false
+    # Polyester seeds the Jacobian with untagged Duals, which cannot combine with
+    # the caller's ForwardDiff tag when the solver is already propagating Duals.
+    return SciMLBase.isdualtype(eltype(prob.u0))
 end
 
 is_finite_differences_backend(ad::AbstractADType) = false
@@ -224,7 +226,7 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
             return @closure (
                 du, u, p,
             ) -> begin
-                resid = Utils.safe_similar(du, length(sol.resid))
+                resid = Utils.safe_similar(du, size(sol.resid))
                 prob.f(resid, u, p)
                 prob.f.vjp(du, resid, u, p)
                 du .*= 2
@@ -246,7 +248,7 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
             ) -> begin
                 J = Utils.safe_similar(du, length(sol.resid), length(u))
                 prob.f.jac(J, u, p)
-                resid = Utils.safe_similar(du, length(sol.resid))
+                resid = Utils.safe_similar(du, size(sol.resid))
                 prob.f(resid, u, p)
                 mul!(reshape(du, 1, :), vec(resid)', J, 2, false)
                 return nothing
@@ -281,13 +283,13 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
             if SciMLBase.isinplace(prob)
                 return @closure (du, u, p) -> begin
                     ff = @closure uu -> begin
-                        T = promote_type(eltype(uu), eltype(p))
-                        r = Utils.safe_similar(uu, T, length(sol.resid))
+                        T = promote_type(eltype(uu), eltype(du))
+                        r = Utils.safe_similar(uu, T, size(sol.resid))
                         raw_f(r, uu, p)
                         return r
                     end
                     J = DI.jacobian(ff, autodiff, u)
-                    mul!(du, J', ff(u), 2, false)
+                    mul!(vec(du), J', vec(ff(u)), 2, false)
                     return nothing
                 end
             else
@@ -297,14 +299,15 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
                         return 2 * LinearAlgebra.dot(J, raw_f(u, p))
                     end
                     J = DI.jacobian(Base.Fix2(raw_f, p), autodiff, u)
-                    return 2 .* (J' * raw_f(u, p))
+                    g = 2 .* (J' * vec(raw_f(u, p)))
+                    return u isa AbstractVector ? g : Utils.safe_reshape(g, size(u))
                 end
             end
         end
 
         if SciMLBase.isinplace(prob)
             return @closure (du, u, p) -> begin
-                resid = Utils.safe_similar(du, length(sol.resid))
+                resid = Utils.safe_similar(du, size(sol.resid))
                 raw_f(resid, u, p)
                 # Using `Constant` lead to dual ordering issues
                 ff = @closure (du, u) -> raw_f(du, u, p)
@@ -327,6 +330,174 @@ function nlls_generate_gradient_function(prob::NonlinearLeastSquaresProblem, sol
 end
 
 implicit_sensitivity_solve(A::Number, B) = A \ B
+function _mgs_min_norm_solve(A::AbstractMatrix, B::AbstractVecOrMat, ::Type{T}) where {T}
+    W = Matrix{T}(A)
+    B_arr = Array{T}(B)
+    m, n = size(W)
+    k = min(m, n)
+    z_out = zeros(T, n, size(B_arr, 2))
+    k == 0 && return ndims(B_arr) == 1 ? vec(z_out) : z_out
+
+    perm = collect(1:n)
+    Q = zeros(T, m, k)
+    R = zeros(T, k, n)
+    r = 0
+    tol2 = zero(real(one(T)))
+    for j in 1:k
+        piv = j
+        best_nrm2 = sum(abs2, view(W, :, j))
+        for l in (j + 1):n
+            nrm2 = sum(abs2, view(W, :, l))
+            if nrm2 > best_nrm2
+                best_nrm2 = nrm2
+                piv = l
+            end
+        end
+        if j == 1
+            iszero(best_nrm2) && break
+            tol = max(m, n) * eps(typeof(real(one(T)))) * sqrt(best_nrm2)
+            tol2 = tol * tol
+        elseif !(best_nrm2 > tol2)
+            break
+        end
+        if piv != j
+            for row in 1:m
+                W[row, j], W[row, piv] = W[row, piv], W[row, j]
+            end
+            for row in 1:(j - 1)
+                R[row, j], R[row, piv] = R[row, piv], R[row, j]
+            end
+            perm[j], perm[piv] = perm[piv], perm[j]
+        end
+        nrm = sqrt(best_nrm2)
+        r = j
+        R[j, j] = nrm
+        q = W[:, j] ./ nrm
+        Q[:, j] = q
+        for _ in 1:2
+            for l in (j + 1):n
+                c = LinearAlgebra.dot(q, view(W, :, l))
+                R[j, l] += c
+                @views W[:, l] .-= c .* q
+            end
+        end
+    end
+    r == 0 && return ndims(B_arr) == 1 ? vec(z_out) : z_out
+
+    QtB = view(Q, :, 1:r)' * B_arr
+    y = if r == n
+        LinearAlgebra.UpperTriangular(view(R, 1:r, 1:r)) \ QtB
+    else
+        G = Matrix{T}(view(R, 1:r, :)')
+        Q_g = zeros(T, n, r)
+        R_g = zeros(T, r, r)
+        rg = 0
+        for j in 1:r
+            nrm2 = sum(abs2, view(G, :, j))
+            iszero(nrm2) && break
+            nrm = sqrt(nrm2)
+            rg = j
+            R_g[j, j] = nrm
+            q = G[:, j] ./ nrm
+            Q_g[:, j] = q
+            for _ in 1:2
+                for l in (j + 1):r
+                    c = LinearAlgebra.dot(q, view(G, :, l))
+                    R_g[j, l] += c
+                    @views G[:, l] .-= c .* q
+                end
+            end
+        end
+        rg == 0 ? zeros(T, n, size(B_arr, 2)) :
+            view(Q_g, :, 1:rg) * (
+                LinearAlgebra.LowerTriangular(view(R_g, 1:rg, 1:rg)') \
+                (ndims(QtB) == 1 ? view(QtB, 1:rg) : view(QtB, 1:rg, :))
+            )
+    end
+    z_out[perm, :] = y
+    return ndims(B_arr) == 1 ? vec(z_out) : z_out
+end
+
+@noinline function _singular_static_sensitivity_solve(
+        A::StaticArray, B::StaticArray, ::Type{S}
+    ) where {S}
+    z_fb = if eltype(S) <: Union{Float32, Float64, ComplexF32, ComplexF64} &&
+            eltype(A) <: Union{Float32, Float64, ComplexF32, ComplexF64} &&
+            eltype(B) <: Union{Float32, Float64, ComplexF32, ComplexF64}
+        if Utils.is_extension_loaded(Val(:LinearSolve))
+            implicit_sensitivity_solve(Array(A), Array(B))
+        else
+            LinearAlgebra.pinv(Array(A)) * Array(B)
+        end
+    else
+        _mgs_min_norm_solve(Array(A), Array(B), eltype(S))
+    end
+    return S(z_fb)
+end
+
+function implicit_sensitivity_solve(
+        A::SMatrix{M, P}, B::SMatrix{M, K}
+    ) where {M, P, K}
+    T = typeof(one(eltype(A)) \ one(eltype(B)))
+    S = SMatrix{P, K, T}
+    if M != P && !(T <: Union{Float32, Float64, ComplexF32, ComplexF64})
+        return _singular_static_sensitivity_solve(A, B, S)
+    end
+    z = try
+        A \ B
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return _singular_static_sensitivity_solve(A, B, S)
+    end
+    (!all(isfinite, B) || all(isfinite, z)) && return z
+    return _singular_static_sensitivity_solve(A, B, typeof(z))
+end
+
+function implicit_sensitivity_solve(
+        A::SMatrix{M, P}, B::SVector{M}
+    ) where {M, P}
+    T = typeof(one(eltype(A)) \ one(eltype(B)))
+    S = SVector{P, T}
+    if M != P && !(T <: Union{Float32, Float64, ComplexF32, ComplexF64})
+        return _singular_static_sensitivity_solve(A, B, S)
+    end
+    z = try
+        A \ B
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return _singular_static_sensitivity_solve(A, B, S)
+    end
+    (!all(isfinite, B) || all(isfinite, z)) && return z
+    return _singular_static_sensitivity_solve(A, B, typeof(z))
+end
+
+function implicit_sensitivity_solve(A::StaticArray, B::StaticArray)
+    T = typeof(one(eltype(A)) \ one(eltype(B)))
+    if size(A, 1) != size(A, 2) && !(T <: Union{Float32, Float64, ComplexF32, ComplexF64})
+        S_static = B isa AbstractVector ? SVector{size(A, 2), T} :
+            SMatrix{size(A, 2), size(B, 2), T}
+        res = _singular_static_sensitivity_solve(A, B, S_static)
+        if ismutable(B) && eltype(B) === T && size(res) == size(B)
+            return typeof(B)(res)
+        end
+        return res
+    end
+    z = try
+        A \ B
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        T = typeof(one(eltype(A)) \ one(eltype(B)))
+        S_static = B isa AbstractVector ? SVector{size(A, 2), T} :
+            SMatrix{size(A, 2), size(B, 2), T}
+        res = _singular_static_sensitivity_solve(A, B, S_static)
+        if ismutable(B) && eltype(B) === T && size(res) == size(B)
+            return typeof(B)(res)
+        end
+        return res
+    end
+    (!all(isfinite, B) || all(isfinite, z)) && return z
+    return _singular_static_sensitivity_solve(A, B, typeof(z))
+end
 
 function implicit_sensitivity_solve(A, B)
     Utils.is_extension_loaded(Val(:LinearSolve)) || return A \ B
