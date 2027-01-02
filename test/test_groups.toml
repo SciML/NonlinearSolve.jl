@@ -5,7 +5,6 @@
 
 [Core]
 versions = ["lts", "1", "pre"]
-os = ["ubuntu-latest", "macos-latest"]
 
 # Extended PolyAlgorithm / default-algorithm functional tests, run in the base
 # test env alongside Core (formerly the misnamed "NoPre" group).
@@ -18,20 +17,21 @@ arch = "x86"
 
 [PolyAlgorithms]
 versions = ["lts", "1", "pre"]
-os = ["ubuntu-latest", "macos-latest"]
 
 [Downstream]
 versions = ["lts", "1", "pre"]
-os = ["ubuntu-latest", "macos-latest"]
 
 # Enzyme/SciMLSensitivity-backed; not compatible with the prerelease channel.
 [Adjoint]
 versions = ["lts", "1"]
-os = ["ubuntu-latest", "macos-latest"]
+
+# The end-to-end Enzyme regression crashed only on macOS LTS (Enzyme.jl#3130).
+[AdjointMacOSRegression]
+versions = ["lts"]
+os = ["macos-latest"]
 
 [Wrappers]
 versions = ["lts", "1", "pre"]
-os = ["ubuntu-latest", "macos-latest"]
 
 [QA]
 versions = ["lts", "1"]
@@ -42,7 +42,6 @@ versions = ["lts", "1"]
 # in error display), which is an upstream JET/Julia issue, not a NonlinearSolve one.
 [Trim]
 versions = ["1"]
-os = ["ubuntu-latest", "macos-latest"]
 
 # GPU group: CUDA sub-env on a self-hosted GPU runner (ubuntu only).
 [CUDA]

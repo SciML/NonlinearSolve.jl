@@ -162,6 +162,10 @@ else
                     return @time @safetestset "Bounds: nonlinear model" include("Bounds/bounds_tests__item3.jl")
                 end,
             ),
+            "AdjointMacOSRegression" => (;
+                env = joinpath(@__DIR__, "Adjoint"),
+                body = joinpath(@__DIR__, "Adjoint", "adjoint_tests__item3.jl"),
+            ),
             "Wrappers" => (;
                 env = joinpath(@__DIR__, "Wrappers"),
                 body = function ()
