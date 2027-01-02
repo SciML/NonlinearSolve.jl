@@ -22,10 +22,6 @@ function Base.showerror(io::IO, e::NoRecompileArgumentError)
     return print(io, e.args)
 end
 
-function unwrap_fw(fw::FunctionWrappers.FunctionWrapper)
-    return fw.obj[]
-end
-
 """
     AutoSpecializeCallable{FW}
 
