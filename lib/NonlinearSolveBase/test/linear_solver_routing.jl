@@ -39,8 +39,9 @@ lc_smat_sym = NonlinearSolveBase.construct_linear_solver(
             nothing, linsolve, A, b, u, nothing; stats = SciMLBase.NLStats(0, 0, 0, 0, 0)
         )
     end
-    function check_tall(A, b)
-        cache = tall_cache(A, b)
+    # Avoid boxed captures in the allocation measurement.
+    function check_tall(A, b, make_cache)
+        cache = make_cache(A, b)
         res = @inferred cache()
         @test res.u isa SVector{size(A, 2), eltype(A)}
         @test res.u ≈ Matrix(A) \ Vector(b)
@@ -49,16 +50,16 @@ lc_smat_sym = NonlinearSolveBase.construct_linear_solver(
 
     A = SA[2.0 1.0; 0.0 2.0; 1.0 0.0]
     b = SA[1.0, 2.0, 3.0]
-    check_tall(A, b)
-    check_tall(Float32.(A), Float32.(b))
-    cache = tall_cache(A, b)
+    check_tall(A, b, tall_cache)
+    check_tall(Float32.(A), Float32.(b), tall_cache)
+    bad_cache = tall_cache(A, b)
     for bad_A in (
             SA[1.0 1.0; 2.0 2.0; 3.0 3.0],
             SA[1.0 1.0; 0.0 1.0e-10; 0.0 0.0],
             SA[1.0 1.0e5; 0.0 1.0; 0.0 0.0],
         )
         @test NonlinearSolveBase.try_static_qr(bad_A, b) === nothing
-        @test cache(; A = bad_A).u == bad_A \ b
+        @test bad_cache(; A = bad_A).u == bad_A \ b
     end
     @test NonlinearSolveBase.try_static_qr(A, SA[1.0, Inf, 3.0]) === nothing
     @test NonlinearSolveBase.try_static_qr(A .* Inf, b) === nothing
