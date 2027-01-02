@@ -142,8 +142,9 @@ else
                 @time @safetestset "NLLS Analytic Jacobian" include("Core/core_tests__item1.jl")
                 @time @safetestset "Singular Exception: Issue #153" include("Core/core_tests__item8.jl")
                 @time @safetestset "Simple Scalar Problem: Issue #187" include("Core/core_tests__item9.jl")
-                @time @safetestset "23 Test Problems: Klement" include("Core/23_test_problems_tests__item7.jl")
-                return @time @safetestset "23 Test Problems: PseudoTransient" include("Core/23_test_problems_tests__item8.jl")
+                @time @safetestset "23 Test Problems: Broyden" include("Core/23_test_problems_tests__item7.jl")
+                @time @safetestset "23 Test Problems: Klement" include("Core/23_test_problems_tests__item8.jl")
+                return @time @safetestset "23 Test Problems: PseudoTransient" include("Core/23_test_problems_tests__item9.jl")
             end,
             # --- Dep-adding groups (isolated sub-envs; excluded from "All") ---
             "Downstream" => (;
