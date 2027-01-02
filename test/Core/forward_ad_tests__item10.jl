@@ -4580,3 +4580,241 @@ SciMLStructures.replace(::SciMLStructures.Discrete, s::_R67CycMixed, y) =
     @test FDExt_r67._lift_compatible(cyc_t67, cyc_pr67)
     @test !FDExt_r67._lift_compatible(cyc_t67, cyc_bad67)
 end
+
+struct _MinSciMLR68{T}
+    v::T
+end
+SciMLStructures.isscimlstructure(::_MinSciMLR68) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::_MinSciMLR68) = (
+    s.v, x -> _MinSciMLR68(x), false,
+)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::_MinSciMLR68, x) = _MinSciMLR68(x)
+
+struct _ZeroBasedMatR68{T, M <: AbstractMatrix{T}} <: AbstractMatrix{T}
+    data::M
+end
+Base.size(A::_ZeroBasedMatR68) = size(A.data)
+Base.axes(A::_ZeroBasedMatR68) = (0:(size(A.data, 1) - 1), 0:(size(A.data, 2) - 1))
+Base.IndexStyle(::Type{<:_ZeroBasedMatR68}) = IndexCartesian()
+Base.getindex(A::_ZeroBasedMatR68, i::Int, j::Int) = A.data[i + 1, j + 1]
+Base.setindex!(A::_ZeroBasedMatR68, v, i::Int, j::Int) = (A.data[i + 1, j + 1] = v)
+
+@testset "R68 regressions" begin
+    FDExt_r68 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    T68 = typeof(ForwardDiff.Tag(sin, Float64))
+    D1_68 = ForwardDiff.Dual{T68, Float64, 1}
+    d68(x, p = 1.0) = D1_68(x, ForwardDiff.Partials((p,)))
+
+    # P0-1: _materialize_zero / _materialize_one on UnionAll numeric types
+    for EU in (Complex, ForwardDiff.Dual{T68, Float64}, ForwardDiff.Dual{T68, BigFloat}, ForwardDiff.Dual{T68})
+        ok_z, zv = FDExt_r68._materialize_zero(EU)
+        ok_o, ov = FDExt_r68._materialize_one(EU)
+        @test ok_z && zv isa EU
+        @test ok_o && ov isa EU
+    end
+
+    M0_68 = ForwardDiff.Dual{T68, Float64}[
+        d68(4.0) D1_68(0.0, ForwardDiff.Partials((0.0,)));
+        D1_68(0.0, ForwardDiff.Partials((0.0,))) d68(4.0)
+    ]
+    c68_p0a = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1] - p[1, 2], u[2]^2 - p[2, 2]], [1.5, 1.5], M0_68),
+        NewtonRaphson(),
+    )
+    reinit!(c68_p0a; p = Diagonal(ForwardDiff.Dual{T68, Float64}[d68(9.0), d68(9.0)]))
+    @test isassigned(c68_p0a.p, 1, 2)
+    @test c68_p0a.values_p[1, 2] === 0.0
+    s68_p0a = solve!(c68_p0a)
+    @test SciMLBase.successful_retcode(s68_p0a)
+    @test ForwardDiff.value(s68_p0a.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s68_p0a.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    Dbf68 = ForwardDiff.Dual{T68, BigFloat, 1}
+    dbf68(x) = Dbf68(BigFloat(x), ForwardDiff.Partials((BigFloat(1),)))
+    Mbf_68 = ForwardDiff.Dual{T68, BigFloat}[
+        dbf68(4) Dbf68(BigFloat(0), ForwardDiff.Partials((BigFloat(0),)));
+        Dbf68(BigFloat(0), ForwardDiff.Partials((BigFloat(0),))) dbf68(4)
+    ]
+    c68_p0bf = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1, 1] - p[1, 2], u[2]^2 - p[2, 2]], BigFloat[1.5, 1.5], Mbf_68),
+        NewtonRaphson(),
+    )
+    reinit!(c68_p0bf; p = Diagonal(ForwardDiff.Dual{T68, BigFloat}[dbf68(9), dbf68(9)]))
+    @test isassigned(c68_p0bf.p, 1, 2)
+    @test iszero(c68_p0bf.values_p[1, 2])
+    s68_p0bf = solve!(c68_p0bf)
+    @test SciMLBase.successful_retcode(s68_p0bf)
+    @test ForwardDiff.value(s68_p0bf.u[1]) ≈ BigFloat(3) atol = 1.0e-10
+
+    M1_68 = Complex[
+        Complex(d68(4.0), d68(0.0, 0.0)) 0.0 + 0.0im;
+        0.0 + 0.0im Complex(d68(4.0), d68(0.0, 0.0))
+    ]
+    c68_p0b = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - real(p[1, 1]) - real(p[1, 2]), u[2]^2 - real(p[2, 2])],
+            [1.5, 1.5],
+            M1_68,
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c68_p0b; p = Diagonal(Complex[9.0 + 0.0im, 9.0 + 0.0im]))
+    @test isassigned(c68_p0b.p, 1, 2)
+    @test iszero(c68_p0b.values_p[1, 2])
+    s68_p0b = solve!(c68_p0b)
+    @test SciMLBase.successful_retcode(s68_p0b)
+    @test ForwardDiff.value(s68_p0b.u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P1-1: sibling scans must not promote Real to Complex
+    D0_68 = ForwardDiff.Dual{T68, Float64, 0}
+    p0_11a = Dict{Symbol, Any}(:a => D0_68(1.0), :b => Complex(d68(3.0, 1.0), d68(0.0, 0.0)))
+    c68_11a = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[:a] - real(p[:b])], [1.5], p0_11a),
+        NewtonRaphson(),
+    )
+    reinit!(c68_11a; p = Dict{Symbol, Any}(:a => d68(7.0, 1.0), :b => Complex(d68(2.0, 0.0), d68(0.0, 0.0))))
+    @test c68_11a.p[:a] isa Real
+    @test c68_11a.values_p[:a] isa Real
+    s68_11a = solve!(c68_11a)
+    @test SciMLBase.successful_retcode(s68_11a)
+    @test ForwardDiff.value(s68_11a.u[1]) ≈ 3.0 atol = 1.0e-10
+
+    p0_11v = Any[D0_68(1.0), Complex(d68(3.0, 1.0), d68(0.0, 0.0))]
+    c68_11v = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[1] - real(p[2])], [1.5], p0_11v),
+        NewtonRaphson(),
+    )
+    reinit!(c68_11v; p = Any[d68(7.0, 1.0), D0_68(2.0)])
+    @test c68_11v.p[1] isa Real
+    s68_11v = solve!(c68_11v)
+    @test SciMLBase.successful_retcode(s68_11v)
+    @test ForwardDiff.value(s68_11v.u[1]) ≈ 3.0 atol = 1.0e-10
+
+    c68_11iip = init(
+        NonlinearProblem{true}((du, u, p) -> (du[1] = u[1]^2 - p[:a] - real(p[:b])), [1.5], p0_11a),
+        NewtonRaphson(),
+    )
+    reinit!(c68_11iip; p = Dict{Symbol, Any}(:a => d68(7.0, 1.0), :b => Complex(d68(2.0, 0.0), d68(0.0, 0.0))))
+    @test c68_11iip.p[:a] isa Real
+    @test SciMLBase.successful_retcode(solve!(c68_11iip))
+
+    c68_11br = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[:a] - real(p[:b])], [1.5], p0_11a),
+        Broyden(),
+    )
+    reinit!(c68_11br; p = Dict{Symbol, Any}(:a => d68(7.0, 1.0), :b => Complex(d68(2.0, 0.0), d68(0.0, 0.0))))
+    @test c68_11br.p[:a] isa Real
+    @test SciMLBase.successful_retcode(solve!(c68_11br))
+
+    p0_11f = Dict{Symbol, Any}(:a => 1.0, :b => Complex(d68(3.0, 1.0), d68(0.0, 0.0)))
+    c68_11f = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - (p[:a] > 0 ? p[:a] : 0.0) - real(p[:b])], [1.5], p0_11f),
+        NewtonRaphson(),
+    )
+    reinit!(c68_11f; p = Dict{Symbol, Any}(:a => 5.0f0, :b => Complex(d68(4.0, 1.0), d68(0.0, 0.0))))
+    @test c68_11f.p[:a] isa Real
+    @test SciMLBase.successful_retcode(solve!(c68_11f))
+
+    c68_11k = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - get(p, :r, 0.0) - real(p[:z])], [1.5], Dict{Symbol, Any}(:z => Complex(d68(4.0, 1.0), d68(0.0, 0.0)))),
+        NewtonRaphson(),
+    )
+    reinit!(c68_11k; p = Dict{Symbol, Any}(:z => Complex(d68(3.0, 1.0), d68(0.0, 0.0)), :r => 6.0))
+    @test c68_11k.p[:r] isa Real && !(c68_11k.p[:r] isa Complex)
+    @test SciMLBase.successful_retcode(solve!(c68_11k))
+
+    U_11 = Union{Float64, Complex{D1_68}}
+    @test FDExt_r68._find_union_dual_target(U_11, 5.0f0) === Float64
+    c68_11arr = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - get(p, :r, [0.0])[1] - real(p[:b][1])], [1.5], Dict{Symbol, Any}(:a => [1.0], :b => [Complex(d68(4.0, 1.0), d68(0.0, 0.0))])),
+        NewtonRaphson(),
+    )
+    reinit!(c68_11arr; p = Dict{Symbol, Any}(:a => [1.0], :b => [Complex(d68(3.0, 1.0), d68(0.0, 0.0))], :r => [6.0]))
+    @test !(eltype(c68_11arr.p[:r]) <: Complex)
+    @test SciMLBase.successful_retcode(solve!(c68_11arr))
+
+    # P1-2: SciMLStructures nested inside Tuple, NamedTuple, Array, Dict
+    d1_68 = d68(4.0, 1.0)
+    for (p0, p1, f) in (
+            (Dict(:a => (_MinSciMLR68([d1_68]),)), Dict(:a => (_MinSciMLR68([9.0]),)), (u, p) -> [u[1]^2 - p[:a][1].v[1]]),
+            (Dict(:a => (; s = _MinSciMLR68([d1_68]))), Dict(:a => (; s = _MinSciMLR68([9.0]))), (u, p) -> [u[1]^2 - p[:a].s.v[1]]),
+            (Dict(:a => [_MinSciMLR68([d1_68])]), Dict(:a => [_MinSciMLR68([9.0])]), (u, p) -> [u[1]^2 - p[:a][1].v[1]]),
+            (Dict(:a => Dict(:s => _MinSciMLR68([d1_68]))), Dict(:a => Dict(:s => _MinSciMLR68([9.0]))), (u, p) -> [u[1]^2 - p[:a][:s].v[1]]),
+        )
+        c_s68 = init(NonlinearProblem{false}(f, [1.5], p0), NewtonRaphson())
+        reinit!(c_s68; p = p1)
+        s_s68 = solve!(c_s68)
+        @test SciMLBase.successful_retcode(s_s68)
+        @test ForwardDiff.value(s_s68.u[1]) ≈ 3.0 atol = 1.0e-10
+    end
+    Ti68 = typeof(ForwardDiff.Tag(sin, Float64))
+    To68 = typeof(ForwardDiff.Tag(cos, ForwardDiff.Dual{Ti68, Float64, 1}))
+    Di68 = ForwardDiff.Dual{Ti68, Float64, 1}
+    Don68 = ForwardDiff.Dual{To68, Di68, 1}
+    do_n68 = Don68(Di68(4.0, ForwardDiff.Partials((1.0,))), ForwardDiff.Partials((Di68(0.0, ForwardDiff.Partials((0.0,))),)))
+    @test FDExt_r68._lift_compatible(
+        Dict{Symbol, Any}(:a => (_MinSciMLR68([do_n68]),)),
+        Dict{Symbol, Any}(:a => (_MinSciMLR68([Di68(9.0, ForwardDiff.Partials((1.0,)))]),)),
+    )
+
+    # P1-3: non-concrete Dual / Complex{Union{...}} on Int/Float16/Complex{Int} and empty targets
+    Dnc68 = ForwardDiff.Dual{T68, Union{Float32, Float64}, 1}
+    CU68 = Complex{Union{Float32, Float64}}
+    dnc68(x, p) = Dnc68(x, ForwardDiff.Partials{1, Union{Float32, Float64}}((p,)))
+    c68_13a = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - p.a], [1.5], (; a = dnc68(4.0, 1.0))), NewtonRaphson())
+    reinit!(c68_13a; p = (; a = 9))
+    @test ForwardDiff.value(c68_13a.p.a) == 9.0
+    reinit!(c68_13a; p = (; a = Float16(16.0)))
+    @test ForwardDiff.value(c68_13a.p.a) == 16.0
+    reinit!(c68_13a; p = (; a = ForwardDiff.Dual{T68}(25, 1)))
+    @test ForwardDiff.value(c68_13a.p.a) == 25.0
+    reinit!(c68_13a; p = (; a = ForwardDiff.Dual{T68, Int, 0}(36)))
+    @test ForwardDiff.value(c68_13a.p.a) == 36.0
+
+    c68_13s = init(NonlinearProblem{false}((u, p) -> u^2 - p.a, dnc68(1.5, 0.0), (; a = dnc68(4.0, 1.0))), SimpleNewtonRaphson())
+    reinit!(c68_13s, 2; p = (; a = 9))
+    @test ForwardDiff.value(solve!(c68_13s).u) ≈ 3.0 atol = 1.0e-10
+
+    c68_13c = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p.a - real(p.b)], [1.5], (; a = d68(4.0, 1.0), b = CU68(1.0, 0.0))),
+        NewtonRaphson(),
+    )
+    reinit!(c68_13c; p = (; a = d68(4.0, 1.0), b = 5))
+    @test real(c68_13c.p.b) == 5.0
+    reinit!(c68_13c; p = (; a = d68(4.0, 1.0), b = Complex{Int}(5, 2)))
+    @test real(c68_13c.p.b) == 5.0 && imag(c68_13c.p.b) == 2.0
+    @test FDExt_r68._convert_dual_leaf(Complex{Dnc68}, Complex{Int}(5, 2)) isa Complex{Dnc68}
+
+    r_dnc68 = FDExt_r68._coerce_prob_u0(Dnc68[], [d68(1.0, 2.0)])
+    @test ForwardDiff.partials(r_dnc68[1], 1) == 2.0
+    r_cdnc68 = FDExt_r68._coerce_prob_u0(Complex{Dnc68}[], [d68(1.0, 2.0)])
+    @test ForwardDiff.partials(real(r_cdnc68[1]), 1) == 2.0
+    r_udnc68 = FDExt_r68._coerce_prob_u0(Union{Dnc68, Float64}[], [d68(1.0, 2.0)])
+    @test ForwardDiff.partials(r_udnc68[1], 1) == 2.0
+    r_ua68 = FDExt_r68._coerce_prob_u0(ForwardDiff.Dual{T68, Float64}[], [d68(1.0, 2.0)])
+    @test ForwardDiff.partials(r_ua68[1], 1) == 2.0
+
+    # P1-4: _apply_u0_kernel_partials_mat exact-zero DualMismatchError & non-1-based z / J
+    Da68 = ForwardDiff.Dual{:r68_p4_a, Float64, 1}
+    Db68 = ForwardDiff.Dual{:r68_p4_b, Float64, 1}
+    do68 = ForwardDiff.Dual{:r68_p4_o}(4.0, 1.0)
+    cj68 = Real[Da68(1.0, ForwardDiff.Partials((0.5,))), Db68(2.0, ForwardDiff.Partials((0.25,)))]
+    z68 = Matrix{Number}(undef, 2, 1)
+    z68[1, 1] = Da68(0.0, ForwardDiff.Partials((0.0,)))
+    z68[2, 1] = Da68(0.0, ForwardDiff.Partials((0.0,)))
+    out68_a = FDExt_r68._apply_u0_kernel_partials_mat([0.0 0.0; 0.0 0.0], z68, do68, [1.0, 1.0], (cj68,))
+    @test out68_a[1, 1] == -Da68(1.0, ForwardDiff.Partials((0.5,)))
+    @test out68_a[2, 1] == -Db68(2.0, ForwardDiff.Partials((0.25,)))
+    @test !FDExt_r68._is_exact_zero(Da68(0.0, ForwardDiff.Partials((1.0,))))
+    @test FDExt_r68._is_exact_zero(Da68(0.0, ForwardDiff.Partials((0.0,))))
+
+    z_off68 = _ZeroBasedMatR68(zeros(2, 1))
+    cj_off68 = _ZeroBasedVecR66(cj68)
+    out68_b = FDExt_r68._apply_u0_kernel_partials_mat([0.0 0.0; 0.0 0.0], z_off68, do68, [1.0, 1.0], (cj_off68,))
+    @test out68_b[1, 1] == -Da68(1.0, ForwardDiff.Partials((0.5,)))
+    @test out68_b[2, 1] == -Db68(2.0, ForwardDiff.Partials((0.25,)))
+
+    J_off68 = _ZeroBasedMatR68([0.0 0.0; 0.0 0.0])
+    out68_c = FDExt_r68._apply_u0_kernel_partials_mat(J_off68, z_off68, do68, [1.0, 1.0], ([1.0, 2.0],))
+    @test out68_c[1, 1] == -1.0 && out68_c[2, 1] == -2.0
+end

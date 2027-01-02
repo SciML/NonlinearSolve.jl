@@ -115,6 +115,21 @@ end
     return P !== _UnorderableDual && _is_concrete_num_type(P)
 end
 
+_is_exact_zero(x::Dual) =
+    _is_exact_zero(ForwardDiff.value(x)) && all(_is_exact_zero, ForwardDiff.partials(x))
+_is_exact_zero(x::Complex) = _is_exact_zero(real(x)) && _is_exact_zero(imag(x))
+_is_exact_zero(x) = iszero(x)
+
+function _to_one_based_mat(A::AbstractMatrix)
+    all(ax -> first(ax) == 1, axes(A)) && return A
+    m, n = size(A)
+    out = Matrix{eltype(A)}(undef, m, n)
+    for (oj, j) in enumerate(axes(A, 2)), (oi, i) in enumerate(axes(A, 1))
+        out[oi, oj] = A[i, j]
+    end
+    return out
+end
+
 function _matvec_skip_zero(A::AbstractMatrix, v::AbstractVector)
     m = size(A, 1)
     E_z = _is_concrete_num_type(eltype(A)) ? eltype(A) : Float64
@@ -124,7 +139,7 @@ function _matvec_skip_zero(A::AbstractMatrix, v::AbstractVector)
         for (k, vk_i) in zip(axes(A, 2), eachindex(v))
             aik = A[i, k]
             vk = v[vk_i]
-            if !iszero(aik) && !iszero(vk)
+            if !_is_exact_zero(aik) && !_is_exact_zero(vk)
                 prod = aik * vk
                 acc = acc === nothing ? prod : acc + prod
             end
@@ -135,10 +150,11 @@ function _matvec_skip_zero(A::AbstractMatrix, v::AbstractVector)
 end
 
 function _solve_abstract_col(Jᵤ, cj)
-    m = size(Jᵤ, 1)
-    E_j = _is_concrete_num_type(eltype(Jᵤ)) ? eltype(Jᵤ) : Float64
+    Jᵤ_1 = _to_one_based_mat(Jᵤ)
+    m = size(Jᵤ_1, 1)
+    E_j = _is_concrete_num_type(eltype(Jᵤ_1)) ? eltype(Jᵤ_1) : Float64
     Jinv = NonlinearSolveBase.implicit_sensitivity_solve(
-        Jᵤ, Matrix{E_j}(LinearAlgebra.I, m, m)
+        Jᵤ_1, Matrix{E_j}(LinearAlgebra.I, m, m)
     )
     return _matvec_skip_zero(Jinv, cj)
 end
@@ -146,41 +162,54 @@ end
 function _apply_u0_kernel_partials_mat(Jᵤ, z, d::Dual{T, V, N}, u0, u0_cols) where {T, V, N}
     nU0 = maximum(_dual_leaf_norm, u0_cols; init = 0.0)
     iszero(nU0) && return z
-    rows = size(z, 1)
+    z_rows = axes(z, 1)
+    z_cols = axes(z, 2)
+    rows = length(z_rows)
     out = Matrix{Number}(undef, rows, N)
+    Jᵤ_1 = _to_one_based_mat(Jᵤ)
     for j in 1:N
         cj = u0_cols[j]
         n_cj = _dual_leaf_norm(cj)
         if iszero(n_cj)
             for i in 1:rows
-                out[i, j] = z[i, j]
+                out[i, j] = z[z_rows[i], z_cols[j]]
             end
             continue
         end
-        E_j = eltype(Jᵤ)
+        E_j = eltype(Jᵤ_1)
         E_u = eltype(cj)
-        Jᵤ_j = Jᵤ
-        cj_mat = reshape(cj, :, 1)
+        Jᵤ_j = Jᵤ_1
+        cj_mat = if firstindex(cj) != 1
+            m_cj = Matrix{E_u}(undef, length(cj), 1)
+            for (oi, ik) in enumerate(eachindex(cj))
+                m_cj[oi, 1] = cj[ik]
+            end
+            m_cj
+        else
+            reshape(cj, :, 1)
+        end
         if E_j !== E_u
             E_raw = _safe_promote_type_or_unord(E_j, E_u)
             if E_raw !== _UnorderableDual
                 E_c = _safe_promote_val_type(E_j, E_u)
                 if _is_concrete_num_type(E_c)
-                    Jᵤ_j = E_j === E_c ? Jᵤ : map(_ConvertEltype{E_c}(), Jᵤ)
+                    Jᵤ_j = E_j === E_c ? Jᵤ_1 : map(_ConvertEltype{E_c}(), Jᵤ_1)
                     cj_mat = E_u === E_c ? cj_mat : map(_ConvertEltype{E_c}(), cj_mat)
                 end
             end
         end
         corr = if !_is_concrete_num_type(eltype(cj))
-            Jᵤ_c = _matvec_skip_zero(Jᵤ, cj)
+            Jᵤ_c = _matvec_skip_zero(Jᵤ_1, cj)
             cj_first = firstindex(cj)
-            if all(iszero, Jᵤ_c)
+            if all(_is_exact_zero, Jᵤ_c)
                 reshape(Number[cj[cj_first + i - 1] for i in 1:rows], :, 1)
             else
-                proj = _solve_abstract_col(Jᵤ, Jᵤ_c)
+                proj = _solve_abstract_col(Jᵤ_1, Jᵤ_c)
                 reshape(
                     Number[
-                        iszero(proj[i]) ? cj[cj_first + i - 1] : cj[cj_first + i - 1] - proj[i]
+                        let cj_i = cj[cj_first + i - 1], pi_v = proj[i]
+                            _is_exact_zero(pi_v) ? cj_i : (_is_exact_zero(cj_i) ? -pi_v : cj_i - pi_v)
+                        end
                             for i in 1:rows
                     ],
                     :, 1,
@@ -188,11 +217,11 @@ function _apply_u0_kernel_partials_mat(Jᵤ, z, d::Dual{T, V, N}, u0, u0_cols) w
             end
         else
             Jᵤ_U0 = Jᵤ_j * cj_mat
-            iszero(Jᵤ_U0) ? cj_mat : _nullspace_projection(Jᵤ_j, Jᵤ_U0, cj_mat)
+            all(_is_exact_zero, Jᵤ_U0) ? cj_mat : _nullspace_projection(Jᵤ_j, Jᵤ_U0, cj_mat)
         end
         if corr === nothing
             for i in 1:rows
-                out[i, j] = z[i, j]
+                out[i, j] = z[z_rows[i], z_cols[j]]
             end
             continue
         end
@@ -201,23 +230,29 @@ function _apply_u0_kernel_partials_mat(Jᵤ, z, d::Dual{T, V, N}, u0, u0_cols) w
         tol = sqrt(eps(float(real(base_zero))))
         if _dual_leaf_norm(corr) > tol * nU0
             for i in 1:rows
-                zi = z[i, j]
+                zi = z[z_rows[i], z_cols[j]]
                 ci = corr[i, 1]
-                if typeof(zi) !== typeof(ci) && (zi isa Dual || ci isa Dual)
-                    E_zraw = _safe_promote_type_or_unord(typeof(zi), typeof(ci))
-                    if E_zraw !== _UnorderableDual
-                        E_z = _safe_promote_val_type(typeof(zi), typeof(ci))
-                        if _is_concrete_num_type(E_z)
-                            zi = zi isa E_z ? zi : _convert_dual_leaf(E_z, zi)
-                            ci = ci isa E_z ? ci : _convert_dual_leaf(E_z, ci)
+                if _is_exact_zero(ci)
+                    out[i, j] = zi
+                elseif _is_exact_zero(zi)
+                    out[i, j] = -ci
+                else
+                    if typeof(zi) !== typeof(ci) && (zi isa Dual || ci isa Dual)
+                        E_zraw = _safe_promote_type_or_unord(typeof(zi), typeof(ci))
+                        if E_zraw !== _UnorderableDual
+                            E_z = _safe_promote_val_type(typeof(zi), typeof(ci))
+                            if _is_concrete_num_type(E_z)
+                                zi = zi isa E_z ? zi : _convert_dual_leaf(E_z, zi)
+                                ci = ci isa E_z ? ci : _convert_dual_leaf(E_z, ci)
+                            end
                         end
                     end
+                    out[i, j] = zi - ci
                 end
-                out[i, j] = zi - ci
             end
         else
             for i in 1:rows
-                out[i, j] = z[i, j]
+                out[i, j] = z[z_rows[i], z_cols[j]]
             end
         end
     end
@@ -242,8 +277,9 @@ function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N
             U0ₚ = E_u === E_c ? U0ₚ : map(_ConvertEltype{E_c}(), U0ₚ)
         end
     end
+    Jᵤ = _to_one_based_mat(Jᵤ)
     Jᵤ_U0 = Jᵤ * U0ₚ
-    corr = iszero(Jᵤ_U0) ? U0ₚ : _nullspace_projection(Jᵤ, Jᵤ_U0, U0ₚ)
+    corr = all(_is_exact_zero, Jᵤ_U0) ? U0ₚ : _nullspace_projection(Jᵤ, Jᵤ_U0, U0ₚ)
     corr === nothing && return z
     base_zero = _is_concrete_num_type(eltype(corr)) ? _strip_all_duals(zero(eltype(corr))) : zero(nU0)
     tol = sqrt(eps(float(real(base_zero))))

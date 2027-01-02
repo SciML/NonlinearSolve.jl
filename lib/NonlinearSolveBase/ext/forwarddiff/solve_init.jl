@@ -122,7 +122,21 @@ function InternalAPI.reinit!(
                 ArgumentError(lazy"cannot strip ForwardDiff Duals from u0 of type $(typeof(u0_state))")
             )
         end
-        _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache, u0_stripped; p = values_p, kwargs...)
+        u0_inner = u0_stripped
+        if !(cache.cache isa NonlinearSolveForwardDiffCache) &&
+                u0 !== nothing && !(cache.prob isa IntervalNonlinearProblem)
+            inner_u = NonlinearSolveBase.get_u(cache.cache)
+            if !(u0_stripped isa typeof(inner_u)) && (
+                    (inner_u isa Number && u0_stripped isa Number) ||
+                        (
+                        inner_u isa AbstractArray && u0_stripped isa AbstractArray &&
+                            typeof(inner_u).name.wrapper === typeof(u0_stripped).name.wrapper
+                    )
+                )
+                u0_inner = _coerce_prob_u0(inner_u, u0_stripped)
+            end
+        end
+        _invoke_with_tols(SciMLBase.reinit!, a, r, cache.cache, u0_inner; p = values_p, kwargs...)
     end
     cache.p = dual_p
     cache.values_p = values_p
