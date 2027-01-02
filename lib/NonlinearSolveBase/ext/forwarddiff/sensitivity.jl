@@ -5,7 +5,10 @@ function _dual_abs2(x::Dual)
 end
 _dual_abs2(x) = abs2(x)
 function _dual_leaf_norm(A)
-    isempty(A) && return zero(real(_strip_all_duals(zero(eltype(A)))))
+    if isempty(A)
+        E = eltype(A)
+        return _is_concrete_num_type(E) ? zero(real(_strip_all_duals(zero(E)))) : 0.0
+    end
     return sqrt(sum(_dual_abs2, A))
 end
 
@@ -78,10 +81,66 @@ function _cols_promotable_eltype(cols::Tuple)
         Base.tail(cols); init = eltype(first(cols)),
     )
 end
+function _tighten_leaf(x::Dual{T, V, N}) where {T, V, N}
+    _is_concrete_num_type(Dual{T, V, N}) && return x
+    v = _tighten_leaf(ForwardDiff.value(x))
+    ps = _make_partials(typeof(v), map(_tighten_leaf, Tuple(ForwardDiff.partials(x))))
+    return _SafeDualPair{T}()(v, ps)
+end
+function _tighten_leaf(x::Complex{<:Dual})
+    _is_concrete_num_type(typeof(x)) && return x
+    return Complex(_tighten_leaf(real(x)), _tighten_leaf(imag(x)))
+end
+_tighten_leaf(x) = x
+
+function _tighten_col(c::AbstractVector)
+    (_is_concrete_num_type(eltype(c)) || isempty(c)) && return c
+    ct = map(_tighten_leaf, c)
+    _is_concrete_num_type(eltype(ct)) && return ct
+    P = foldl(
+        (acc, x) -> acc === _UnorderableDual ? _UnorderableDual :
+            _safe_promote_type_or_unord(acc, typeof(x)),
+        @view(ct[2:end]); init = typeof(first(ct)),
+    )
+    if P !== _UnorderableDual && _is_concrete_num_type(P)
+        return map(_ConvertEltype{P}(), ct)
+    end
+    return ct
+end
+
 @inline function _cols_safe_for_hcat(cols::Tuple)
+    all(c -> _is_concrete_num_type(eltype(c)), cols) || return false
     _all_same_col_eltype(cols) && return true
     P = _cols_promotable_eltype(cols)
-    return P !== _UnorderableDual && !(P <: Dual && !(P isa DataType))
+    return P !== _UnorderableDual && _is_concrete_num_type(P)
+end
+
+function _matvec_skip_zero(A::AbstractMatrix, v::AbstractVector)
+    m, n = size(A)
+    E_z = _is_concrete_num_type(eltype(A)) ? eltype(A) : Float64
+    out = Vector{Number}(undef, m)
+    for i in 1:m
+        acc = nothing
+        for k in 1:n
+            aik = A[i, k]
+            vk = v[k]
+            if !iszero(aik) && !iszero(vk)
+                prod = aik * vk
+                acc = acc === nothing ? prod : acc + prod
+            end
+        end
+        out[i] = acc === nothing ? zero(E_z) : acc
+    end
+    return out
+end
+
+function _solve_abstract_col(Jᵤ, cj)
+    m = size(Jᵤ, 1)
+    E_j = _is_concrete_num_type(eltype(Jᵤ)) ? eltype(Jᵤ) : Float64
+    Jinv = NonlinearSolveBase.implicit_sensitivity_solve(
+        Jᵤ, Matrix{E_j}(LinearAlgebra.I, m, m)
+    )
+    return _matvec_skip_zero(Jinv, cj)
 end
 
 function _apply_u0_kernel_partials_mat(Jᵤ, z, d::Dual{T, V, N}, u0, u0_cols) where {T, V, N}
@@ -106,21 +165,31 @@ function _apply_u0_kernel_partials_mat(Jᵤ, z, d::Dual{T, V, N}, u0, u0_cols) w
             E_raw = _safe_promote_type_or_unord(E_j, E_u)
             if E_raw !== _UnorderableDual
                 E_c = _safe_promote_val_type(E_j, E_u)
-                if _is_concrete_num_type(E_c) || (E_c <: Dual && isconcretetype(E_c))
+                if _is_concrete_num_type(E_c)
                     Jᵤ_j = E_j === E_c ? Jᵤ : map(_ConvertEltype{E_c}(), Jᵤ)
                     cj_mat = E_u === E_c ? cj_mat : map(_ConvertEltype{E_c}(), cj_mat)
                 end
             end
         end
-        Jᵤ_U0 = Jᵤ_j * cj_mat
-        corr = iszero(Jᵤ_U0) ? cj_mat : _nullspace_projection(Jᵤ_j, Jᵤ_U0, cj_mat)
+        corr = if !_is_concrete_num_type(eltype(cj))
+            Jᵤ_c = _matvec_skip_zero(Jᵤ, cj)
+            if all(iszero, Jᵤ_c)
+                reshape(cj, :, 1)
+            else
+                proj = _solve_abstract_col(Jᵤ, Jᵤ_c)
+                reshape(Number[iszero(proj[i]) ? cj[i] : cj[i] - proj[i] for i in 1:rows], :, 1)
+            end
+        else
+            Jᵤ_U0 = Jᵤ_j * cj_mat
+            iszero(Jᵤ_U0) ? cj_mat : _nullspace_projection(Jᵤ_j, Jᵤ_U0, cj_mat)
+        end
         if corr === nothing
             for i in 1:rows
                 out[i, j] = z[i, j]
             end
             continue
         end
-        base_zero = (_is_concrete_num_type(eltype(corr)) || (eltype(corr) <: Dual && isconcretetype(eltype(corr)))) ?
+        base_zero = (_is_concrete_num_type(eltype(corr))) ?
             _strip_all_duals(zero(eltype(corr))) : zero(n_cj)
         tol = sqrt(eps(float(real(base_zero))))
         if _dual_leaf_norm(corr) > tol * nU0
@@ -131,7 +200,7 @@ function _apply_u0_kernel_partials_mat(Jᵤ, z, d::Dual{T, V, N}, u0, u0_cols) w
                     E_zraw = _safe_promote_type_or_unord(typeof(zi), typeof(ci))
                     if E_zraw !== _UnorderableDual
                         E_z = _safe_promote_val_type(typeof(zi), typeof(ci))
-                        if _is_concrete_num_type(E_z) || (E_z <: Dual && isconcretetype(E_z))
+                        if _is_concrete_num_type(E_z)
                             zi = zi isa E_z ? zi : _convert_dual_leaf(E_z, zi)
                             ci = ci isa E_z ? ci : _convert_dual_leaf(E_z, ci)
                         end
@@ -150,7 +219,7 @@ end
 
 function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N}
     (N == 0 || !_has_tag_duals(d, u0)) && return z
-    u0_cols = ntuple(j -> vec(map(x -> _partial_for_tag(d, x, j), u0)), Val(N))
+    u0_cols = ntuple(j -> _tighten_col(vec(map(x -> _partial_for_tag(d, x, j), u0))), Val(N))
     if !_cols_safe_for_hcat(u0_cols)
         return _apply_u0_kernel_partials_mat(Jᵤ, z, d, u0, u0_cols)
     end
@@ -161,7 +230,7 @@ function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N
     E_u = eltype(U0ₚ)
     if E_j !== E_u
         E_c = _safe_promote_val_type(E_j, E_u)
-        if _is_concrete_num_type(E_c) || (E_c <: Dual && isconcretetype(E_c))
+        if _is_concrete_num_type(E_c)
             Jᵤ = E_j === E_c ? Jᵤ : map(_ConvertEltype{E_c}(), Jᵤ)
             U0ₚ = E_u === E_c ? U0ₚ : map(_ConvertEltype{E_c}(), U0ₚ)
         end
@@ -169,7 +238,8 @@ function _apply_u0_kernel_partials(Jᵤ, z, d::Dual{T, V, N}, u0) where {T, V, N
     Jᵤ_U0 = Jᵤ * U0ₚ
     corr = iszero(Jᵤ_U0) ? U0ₚ : _nullspace_projection(Jᵤ, Jᵤ_U0, U0ₚ)
     corr === nothing && return z
-    tol = sqrt(eps(float(real(_strip_all_duals(zero(eltype(corr)))))))
+    base_zero = _is_concrete_num_type(eltype(corr)) ? _strip_all_duals(zero(eltype(corr))) : zero(nU0)
+    tol = sqrt(eps(float(real(base_zero))))
     if _dual_leaf_norm(corr) > tol * nU0
         if eltype(z) !== eltype(corr) && (eltype(z) <: Dual || eltype(corr) <: Dual)
             E_z = _safe_promote_val_type(eltype(z), eltype(corr))
@@ -257,8 +327,13 @@ _dual_npartials_val(::Dual{T, V, N}) where {T, V, N} = Val(N)
 end
 
 @inline function _zero_retag_dual(::Type{T_retag}, ::Type{V_tag}, ::Val{N}) where {T_retag, V_tag, N}
-    z = zero(V_tag)
-    return Dual{T_retag}(z, _make_partials(V_tag, ntuple(_ -> z, Val(N))))
+    if _is_concrete_num_type(V_tag)
+        z = zero(V_tag)
+        return Dual{T_retag}(z, _make_partials(V_tag, ntuple(_ -> z, Val(N))))
+    end
+    ok, z = _materialize_zero(V_tag)
+    zv = ok ? z : 0.0
+    return Dual{T_retag, V_tag, N}(zv, _nonconcrete_partials(V_tag, Val(N), zv))
 end
 
 function _dual_zero_bounds(prob)
@@ -469,19 +544,26 @@ function _implicit_partials_per_col(
             E_raw = _safe_promote_type_or_unord(eltype(Jᵤ), eltype(cj))
             if E_raw !== _UnorderableDual
                 E_s = _safe_promote_val_type(eltype(Jᵤ), eltype(cj))
-                if _is_concrete_num_type(E_s) || (E_s <: Dual && isconcretetype(E_s))
+                if _is_concrete_num_type(E_s)
                     Jᵤ_j = eltype(Jᵤ) === E_s ? Jᵤ : map(_ConvertEltype{E_s}(), Jᵤ)
                     cj = eltype(cj) === E_s ? cj : map(_ConvertEltype{E_s}(), cj)
                 end
             end
         end
-        zj = NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ_j, reshape(cj, :, 1))
-        for i in 1:rows
-            z[i, j] = zj[i, 1]
+        if !_is_concrete_num_type(eltype(cj))
+            zj_vec = _solve_abstract_col(Jᵤ, cj)
+            for i in 1:rows
+                z[i, j] = zj_vec[i]
+            end
+        else
+            zj = NonlinearSolveBase.implicit_sensitivity_solve(Jᵤ_j, reshape(cj, :, 1))
+            for i in 1:rows
+                z[i, j] = zj[i, 1]
+            end
         end
     end
     if !(N == 0 || !_has_tag_duals(d, u0))
-        u0_cols = ntuple(j -> vec(map(x -> _partial_for_tag(d, x, j), u0)), Val(N))
+        u0_cols = ntuple(j -> _tighten_col(vec(map(x -> _partial_for_tag(d, x, j), u0))), Val(N))
         z = _apply_u0_kernel_partials_mat(Jᵤ, z, d, u0, u0_cols)
     end
     if postcondition !== nothing
@@ -504,7 +586,7 @@ function _implicit_partials(
         postcondition, post_cache
     ) where {T, V, N}
     N == 0 && return _zero_partials(u, d)
-    cols = ntuple(j -> vec(map(r -> _partial_for_tag(dual, r, j), resid)), Val(N))
+    cols = ntuple(j -> _tighten_col(vec(map(r -> _partial_for_tag(dual, r, j), resid))), Val(N))
     if !_cols_safe_for_hcat(cols)
         return _implicit_partials_per_col(
             Jᵤ, cols, u, d, u0, dual, dual_p, prob, alg, postcondition, post_cache
@@ -513,7 +595,7 @@ function _implicit_partials(
     Jₚ = hcat(cols...)
     if eltype(Jᵤ) !== eltype(Jₚ) && Jᵤ isa AbstractArray && Jₚ isa AbstractArray
         E_s = _safe_promote_val_type(eltype(Jᵤ), eltype(Jₚ))
-        if _is_concrete_num_type(E_s) || (E_s <: Dual && isconcretetype(E_s))
+        if _is_concrete_num_type(E_s)
             Jᵤ = eltype(Jᵤ) === E_s ? Jᵤ : map(_ConvertEltype{E_s}(), Jᵤ)
             Jₚ = eltype(Jₚ) === E_s ? Jₚ : map(_ConvertEltype{E_s}(), Jₚ)
         end

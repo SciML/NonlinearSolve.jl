@@ -45,7 +45,7 @@ function InternalAPI.reinit!(
             ArgumentError(lazy"cannot strip ForwardDiff Duals from parameters of type $(typeof(p))")
         )
     end
-    if has_p_tag && !_has_tag_in_container(cache.dual, cache.p) && !(p isa typeof(cache.p))
+    if has_p_tag && !cache.p_has_dual && !(p isa typeof(cache.p))
         throw(
             ArgumentError(
                 lazy"cannot reinitialize a cache initialized with primal parameters of type $(typeof(cache.p)) using Dual-valued parameters of type $(typeof(p))"
@@ -402,6 +402,7 @@ function InternalAPI.forwarddiff_init(
     alias_u0 = _alias_u0(prob, kwargs)
     postcondition = NonlinearSolveBase.get_postcondition(prob, kwargs)
     u0_dual = _lift_u0_to_dual(ad_prob.u0, d, alias_u0)
+    p_has_dual = _has_tag_in_container(d, ad_prob.p)
     if newprob === nothing
         failed_primal = _primal_problem(ad_prob)
         if failed_primal === nothing
@@ -418,7 +419,7 @@ function InternalAPI.forwarddiff_init(
         alg = alg_in === nothing ? cache.alg : alg_in
         return NonlinearSolveForwardDiffCache(
             cache, ad_prob, alg, ad_prob.p, failed_primal.p, nothing, d,
-            Val(false), alias_u0, postcondition, u0_dual
+            Val(false), alias_u0, postcondition, u0_dual, p_has_dual
         )
     end
     unbounded = !hasproperty(ad_prob, :lb) || (ad_prob.lb === nothing && ad_prob.ub === nothing)
@@ -464,13 +465,13 @@ function InternalAPI.forwarddiff_init(
             alg = alg_in === nothing ? primal_cache.alg : alg_in
             return NonlinearSolveForwardDiffCache(
                 primal_cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d,
-                Val(false), alias_u0, postcondition, u0_dual
+                Val(false), alias_u0, postcondition, u0_dual, p_has_dual
             )
         end
         alg = alg_in === nothing ? cache.alg : alg_in
         return NonlinearSolveForwardDiffCache(
             cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d,
-            Val(true), alias_u0, postcondition, u0_dual
+            Val(true), alias_u0, postcondition, u0_dual, p_has_dual
         )
     end
     cache = _run_primal(
@@ -479,7 +480,7 @@ function InternalAPI.forwarddiff_init(
     alg = alg_in === nothing ? cache.alg : alg_in
     return NonlinearSolveForwardDiffCache(
         cache, ad_prob, alg, ad_prob.p, newprob.p, nothing, d,
-        Val(false), alias_u0, postcondition, u0_dual
+        Val(false), alias_u0, postcondition, u0_dual, p_has_dual
     )
 end
 

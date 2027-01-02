@@ -259,7 +259,7 @@ function _lift_subarray(template::SubArray, p::AbstractArray, st::_LiftState)
                         vj = pt[j]
                         if _dual_type(typeof(vj)) === Nothing ||
                                 (d_t isa Dual && _same_tag(vj, d_t))
-                            tmp_buf[j] = vj isa Number ? zero(vj) : _strip_duals(vj)
+                            tmp_buf[j] = vj isa Number ? _safe_zero_val(vj) : _strip_duals(vj)
                         end
                     end
                 end
@@ -786,8 +786,18 @@ function _match_offset_view_inds(
 end
 
 function _materialize_zero(::Type{E}) where {E}
-    if isconcretetype(E)
-        E <: Number && return (true, zero(E))
+    if _is_concrete_num_type(E)
+        return (true, zero(E))
+    elseif E isa DataType && E <: Dual
+        Td, Vt, N = E.parameters[1], E.parameters[2], E.parameters[3]
+        ok, z = _materialize_zero(Vt)
+        zv = ok ? z : 0.0
+        return (true, Dual{Td, Vt, N}(zv, _nonconcrete_partials(Vt, Val(N), zv)))
+    elseif E isa DataType && E <: Complex{<:Dual}
+        ok, z = _materialize_zero(real(E))
+        zv = ok ? z : 0.0
+        return (true, Complex(zv, zv))
+    elseif isconcretetype(E)
         applicable(zero, E) && return (true, zero(E))
         return (false, nothing)
     end
@@ -812,8 +822,23 @@ function _first_concrete_num_type(@nospecialize(U))
 end
 
 function _materialize_one(::Type{E}) where {E}
-    if isconcretetype(E)
-        E <: Number && return (true, one(E))
+    if _is_concrete_num_type(E)
+        return (true, one(E))
+    elseif E isa DataType && E <: Dual
+        Td, Vt, N = E.parameters[1], E.parameters[2], E.parameters[3]
+        ok_o, o = _materialize_one(Vt)
+        ok_z, z = _materialize_zero(Vt)
+        ov = ok_o ? o : 1.0
+        zv = ok_z ? z : 0.0
+        return (true, Dual{Td, Vt, N}(ov, _nonconcrete_partials(Vt, Val(N), zv)))
+    elseif E isa DataType && E <: Complex{<:Dual}
+        RE = real(E)
+        ok_o, o = _materialize_one(RE)
+        ok_z, z = _materialize_zero(RE)
+        ov = ok_o ? o : 1.0
+        zv = ok_z ? z : 0.0
+        return (true, Complex(ov, zv))
+    elseif isconcretetype(E)
         applicable(one, E) && return (true, one(E))
         return (false, nothing)
     end
@@ -1802,7 +1827,7 @@ end
 
 function _lift_dict_val(template, k, v, ::Type{V}, st::_LiftState) where {V}
     if v isa V && V isa Union && !(v isa Number) && _is_fixed_lift_type(typeof(v)) &&
-            !(haskey(template, k) && typeof(v).name.wrapper === typeof(template[k]).name.wrapper)
+            !(haskey(template, k) && typeof(v).name.wrapper === typeof(template[k]).name.wrapper && (_has_duals(template[k]) || !_has_duals(v)))
         return v
     end
     if haskey(template, k)
@@ -3072,6 +3097,9 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
         return LinearAlgebra.UniformScaling(_lift_to_dual_p(template.λ, p.λ, st))
     elseif SciMLStructures.isscimlstructure(template) && SciMLStructures.isscimlstructure(p)
         return _lift_sciml(template, p, st)
+    end
+    if p isa Dual || p isa Complex{<:Dual}
+        return _convert_dual_leaf(T, p)
     end
     return convert(T, p)
 end

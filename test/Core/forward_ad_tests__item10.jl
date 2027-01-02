@@ -4017,3 +4017,222 @@ SciMLStructures.replace(::SciMLStructures.Tunable, s::_SciMLAnyR64, v) = _SciMLA
     @test ForwardDiff.value(s_a2.u[1]) ≈ 4.0 atol = 1.0e-10
     @test ForwardDiff.partials(s_a2.u[1], 1) ≈ 0.125 atol = 1.0e-10
 end
+
+struct _UnstBoxR65{T}
+    val::T
+end
+
+@testset "R65 regressions" begin
+    FDExt_r65 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+    T1 = typeof(ForwardDiff.Tag(sin, Float64))
+    T2 = typeof(ForwardDiff.Tag(cos, ForwardDiff.Dual{T1, Float64, 1}))
+    T3 = typeof(ForwardDiff.Tag(tan, ForwardDiff.Dual{T2, Float64, 1}))
+    D1 = ForwardDiff.Dual{T1, Float64, 1}
+    Da = ForwardDiff.Dual{:r65_p_a, Float64, 1}
+    Db = ForwardDiff.Dual{:r65_p_b, Float64, 1}
+    Dc = ForwardDiff.Dual{:r65_p_c, Float64, 1}
+    da = Da(1.0, ForwardDiff.Partials((0.5,)))
+    db = Db(2.0, ForwardDiff.Partials((0.25,)))
+    dc = Dc(3.0, ForwardDiff.Partials((0.125,)))
+
+    # P0-1a: single-column Vector{Real} with orderable ForwardDiff.Tag
+    p0_a = ForwardDiff.Dual{T2, Float64, 1}(4.0, ForwardDiff.Partials((1.0,)))
+    f65_a(u, p) = p isa ForwardDiff.Dual ? [
+            ForwardDiff.Dual{typeof(p).parameters[1], Real, 1}(
+                u[1]^2 - ForwardDiff.value(p),
+                ForwardDiff.Partials{1, Real}((D1(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),)),
+            ),
+            ForwardDiff.Dual{typeof(p).parameters[1], Real, 1}(
+                u[2]^2 - ForwardDiff.value(p),
+                ForwardDiff.Partials{1, Real}((-ForwardDiff.partials(p, 1),)),
+            ),
+        ] : [u[1]^2 - p, u[2]^2 - p]
+    s65_a = solve(NonlinearProblem{false}(f65_a, [1.5, 1.5], p0_a), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s65_a)
+    @test ForwardDiff.value(s65_a.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s65_a.u[1], 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s65_a.u[1], 1), 1) ≈ -0.125 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s65_a.u[2], 1)) ≈ 0.25 atol = 1.0e-10
+
+    # P0-1b: single-column UnionAll <: Dual ([da, db])
+    p0_b = ForwardDiff.Dual{:r65_o_1, Float64, 1}(4.0, ForwardDiff.Partials((1.0,)))
+    f65_b(u, p) = p isa ForwardDiff.Dual ? [
+            ForwardDiff.Dual{typeof(p).parameters[1], Real, 1}(
+                u[1]^2 - ForwardDiff.value(p),
+                ForwardDiff.Partials{1, Real}((Da(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),)),
+            ),
+            ForwardDiff.Dual{typeof(p).parameters[1], Real, 1}(
+                u[2]^2 - ForwardDiff.value(p),
+                ForwardDiff.Partials{1, Real}((Db(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.25,))),)),
+            ),
+        ] : [u[1]^2 - p, u[2]^2 - p]
+    s65_b = solve(NonlinearProblem{false}(f65_b, [1.5, 1.5], p0_b), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s65_b)
+    @test ForwardDiff.value(ForwardDiff.partials(s65_b.u[1], 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s65_b.u[1], 1), 1) ≈ -0.125 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s65_b.u[2], 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s65_b.u[2], 1), 1) ≈ -0.0625 atol = 1.0e-10
+
+    # P0-1c: _implicit_partials_per_col with col1::Vector{Real} + col2::Vector{Db}
+    p0_c = ForwardDiff.Dual{:r65_o_2, Float64, 2}(4.0, ForwardDiff.Partials((1.0, 2.0)))
+    f65_c(u, p) = p isa ForwardDiff.Dual ? [
+            ForwardDiff.Dual{typeof(p).parameters[1], Real, 2}(
+                u[1]^2 - ForwardDiff.value(p),
+                ForwardDiff.Partials{2, Real}(
+                    (
+                        Da(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),
+                        Db(-ForwardDiff.partials(p, 2), ForwardDiff.Partials((0.25,))),
+                    )
+                ),
+            ),
+            ForwardDiff.Dual{typeof(p).parameters[1], Real, 2}(
+                u[2]^2 - ForwardDiff.value(p),
+                ForwardDiff.Partials{2, Real}(
+                    (
+                        -ForwardDiff.partials(p, 1),
+                        Db(-ForwardDiff.partials(p, 2), ForwardDiff.Partials((0.75,))),
+                    )
+                ),
+            ),
+        ] : [u[1]^2 - p, u[2]^2 - p]
+    s65_c = solve(NonlinearProblem{false}(f65_c, [1.5, 1.5], p0_c), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s65_c)
+    @test ForwardDiff.value(ForwardDiff.partials(s65_c.u[1], 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s65_c.u[1], 1), 1) ≈ -0.125 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s65_c.u[1], 2)) ≈ 0.5 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s65_c.u[1], 2), 1) ≈ -0.0625 atol = 1.0e-10
+    @test ForwardDiff.partials(s65_c.u[2], 1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s65_c.u[2], 2), 1) ≈ -0.1875 atol = 1.0e-10
+
+    # P0-1d: _apply_u0_kernel_partials with singular Jᵤ and Vector{Real} u0 column
+    Do1_65 = ForwardDiff.Dual{T2, Real, 1}
+    u0_d65 = [
+        Do1_65(2.0, ForwardDiff.Partials{1, Real}((da,))),
+        Do1_65(3.0, ForwardDiff.Partials{1, Real}((1.0,))),
+    ]
+    s65_d = solve(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p, zero(u[1] - p)], u0_d65, p0_a),
+        TrustRegion(),
+    )
+    @test SciMLBase.successful_retcode(s65_d)
+    @test ForwardDiff.value(s65_d.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s65_d.u[1], 1) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.value(s65_d.u[2]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s65_d.u[2], 1) ≈ 1.0 atol = 1.0e-10
+
+    # P0-2a & P0-2b: _make_partials with Complex + unorderable Duals
+    mp65_a = FDExt_r65._make_partials(Float64, (Complex(da, da), db, dc))
+    @test mp65_a isa ForwardDiff.Partials{3, Number}
+    @test mp65_a[1] == Complex(da, da) && mp65_a[2] == db && mp65_a[3] == dc
+    mp65_b = FDExt_r65._make_partials(Float64, (da, db, 1.0 + 2.0im))
+    @test mp65_b isa ForwardDiff.Partials{3, Number}
+    @test mp65_b[1] == da && mp65_b[2] == db && mp65_b[3] == 1.0 + 2.0im
+
+    # P0-2c: InitialFailure with resid_prototype = Any[0.0] or Number[0.0]
+    for rp in (Any[0.0], Number[0.0])
+        f65!(du, u, p) = (du[1] = u[1]^2 - p.a - p.w.val; nothing)
+        initprob = NonlinearProblem((v, p) -> [v[1]^2 + 1.0], [1.0])
+        initdata = SciMLBase.OverrideInitData(initprob, nothing, nothing, nothing)
+        fn = NonlinearFunction(f65!; resid_prototype = rp, initialization_data = initdata)
+        p0_if = (; a = ForwardDiff.Dual{T2}(4.0, 1.0), w = _UnstBoxR65(D1(1.0, ForwardDiff.Partials((1.0,)))))
+        s_if = solve(NonlinearProblem(fn, [1.5], p0_if), NewtonRaphson())
+        @test s_if.retcode == SciMLBase.ReturnCode.InitialFailure
+    end
+
+    # P0-3a & P0-3b: _SafeDualPair with Union{Float64, <:Dual} and nested non-concrete Dual Partials
+    sd65_a = FDExt_r65._SafeDualPair{:r65_outer}()(
+        db, ForwardDiff.Partials{1, Union{Float64, Da}}((da,))
+    )
+    @test sd65_a isa ForwardDiff.Dual{:r65_outer, Real, 1}
+    @test ForwardDiff.value(sd65_a) == db && ForwardDiff.partials(sd65_a, 1) == da
+
+    D1_u = ForwardDiff.Dual{T1, Union{Float32, Float64}, 1}
+    d1 = D1(1.0, ForwardDiff.Partials((0.5,)))
+    d1_u = D1_u(4.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,)))
+    Do_u = ForwardDiff.Dual{T2, D1_u, 1}
+    p_el = Do_u(d1_u, ForwardDiff.Partials{1, D1_u}((d1_u,)))
+    sd65_b = FDExt_r65._SafeDualPair{T3}()(d1, ForwardDiff.Partials{1, Do_u}((p_el,)))
+    @test sd65_b isa ForwardDiff.Dual{T3, Do_u, 1}
+    @test ForwardDiff.value(ForwardDiff.value(ForwardDiff.value(sd65_b))) == 1.0
+    sd65_b2 = FDExt_r65._SafeDualPair{T3}()(d1_u, ForwardDiff.Partials{1, Do_u}((p_el,)))
+    @test sd65_b2 isa ForwardDiff.Dual{T3, Do_u, 1}
+
+    # P1-1: non-concrete Dual{T, Union{Float32, Float64}, 1} across sensitivity.jl & lifting.jl
+    z_u = D1_u(0.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,)))
+    Do1_u = ForwardDiff.Dual{T2, D1_u, 1}
+    u0_u = [
+        Do1_u(D1_u(2.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,))), ForwardDiff.Partials{1, D1_u}((z_u,))),
+        Do1_u(D1_u(3.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,))), ForwardDiff.Partials{1, D1_u}((d1_u,))),
+    ]
+    res_1a = FDExt_r65._apply_u0_kernel_partials(
+        [4.0 0.0; 0.0 0.0], zeros(2, 1), ForwardDiff.Dual{T2, Float64, 1}(4.0, ForwardDiff.Partials((1.0,))), u0_u
+    )
+    @test size(res_1a) == (2, 1)
+    res_1b = FDExt_r65._apply_u0_kernel_partials_mat(
+        [4.0 0.0; 0.0 0.0],
+        zeros(2, 2),
+        ForwardDiff.Dual{T2, Float64, 2}(4.0, ForwardDiff.Partials((1.0, 2.0))),
+        [2.0, 3.0],
+        (D1_u[z_u, d1_u], Db[Db(0.0, ForwardDiff.Partials((0.0,))), db]),
+    )
+    @test size(res_1b) == (2, 2)
+    @test FDExt_r65._dual_leaf_norm(D1_u[]) == 0.0
+    zret = FDExt_r65._zero_retag_dual(T2, D1_u, Val(1))
+    @test zret isa ForwardDiff.Dual{T2, D1_u, 1}
+    mat_sp = FDExt_r65._safe_materialize_array(sparse([1], [1], D1_u[d1_u], 2, 2))
+    @test size(mat_sp) == (2, 2) && mat_sp[1, 1] == d1_u
+    ok_mz, mz_u = FDExt_r65._materialize_zero(D1_u)
+    ok_mo, mo_u = FDExt_r65._materialize_one(D1_u)
+    @test ok_mz && ForwardDiff.value(mz_u) == 0.0
+    @test ok_mo && ForwardDiff.value(mo_u) == 1.0
+    lsv = FDExt_r65._lift_to_dual_p(view(SVector{3, D1_u}(d1_u, d1_u, d1_u), 1:2), [9.0, 16.0])
+    @test length(lsv) == 2 && ForwardDiff.value(lsv[1]) == 9.0 && ForwardDiff.value(lsv[2]) == 16.0
+
+    # P1-2: concrete non-Dual scalar templates throw ArgumentError on incompatible Dual lifts
+    d_ti = D1(2.0, ForwardDiff.Partials((1.0,)))
+    d_ti0 = D1(2.0, ForwardDiff.Partials((0.0,)))
+    d_nest = ForwardDiff.Dual{T2}(d_ti, ForwardDiff.Partials((D1(1.0, ForwardDiff.Partials((0.0,))),)))
+    c_12a = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.5], (; a = d_nest, b = 1.0)), NewtonRaphson())
+    @test_throws ArgumentError reinit!(c_12a; p = (; a = d_nest, b = d_ti))
+    @test_throws ArgumentError reinit!(c_12a; p = (; a = d_nest, b = d_ti0))
+    c_12c = init(NonlinearProblem((u, p) -> [u[1]^2 - p.a], [1.5], (; a = d_nest, b = 1.0 + 0.0im)), NewtonRaphson())
+    @test_throws ArgumentError reinit!(c_12c; p = (; a = d_nest, b = d_ti))
+
+    # P1-3: Dual-initialized cache survives intermediate primal reinit!
+    p0_13a = Dict{Symbol, Union{Vector{Float64}, Vector{D1}}}(:a => [D1(4.0, ForwardDiff.Partials((1.0,)))])
+    c_13a = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - (haskey(p, :b) ? p[:b][1] : p[:a][1])], [1.5], p0_13a), NewtonRaphson())
+    reinit!(c_13a, [2.5]; p = Dict{Symbol, Union{Vector{Float64}, Vector{D1}}}(:b => [9.0]))
+    reinit!(c_13a, [3.5]; p = Dict{Symbol, Vector{D1}}(:b => [D1(16.0, ForwardDiff.Partials((1.0,)))]))
+    s_13a = solve!(c_13a)
+    @test ForwardDiff.value(s_13a.u[1]) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_13a.u[1], 1) ≈ 0.125 atol = 1.0e-10
+
+    p0_13b = Any[D1(4.0, ForwardDiff.Partials((1.0,)))]
+    c_13b = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - (isempty(p) ? 9.0 : p[1])], [1.5], p0_13b), NewtonRaphson())
+    reinit!(c_13b, [2.5]; p = Any[])
+    reinit!(c_13b, [3.5]; p = [D1(16.0, ForwardDiff.Partials((1.0,)))])
+    s_13b = solve!(c_13b)
+    @test ForwardDiff.value(s_13b.u[1]) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_13b.u[1], 1) ≈ 0.125 atol = 1.0e-10
+
+    p0_13c = Dict{Symbol, Any}(:a => D1(4.0, ForwardDiff.Partials((1.0,))))
+    c_13c = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - (haskey(p, :a) ? p[:a] : 9.0)], [1.5], p0_13c), NewtonRaphson())
+    reinit!(c_13c, [2.5]; p = Dict{Symbol, Any}(:s => "x"))
+    reinit!(c_13c, [3.5]; p = Dict(:a => D1(16.0, ForwardDiff.Partials((1.0,)))))
+    s_13c = solve!(c_13c)
+    @test ForwardDiff.value(s_13c.u[1]) ≈ 4.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s_13c.u[1], 1) ≈ 0.125 atol = 1.0e-10
+
+    # Genuinely primal-p cache (Dual only in bounds) still rejects Dual p reinit!
+    c_primal_p = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p[1]], [1.5], Any[4.0];
+            lb = [D1(0.0, ForwardDiff.Partials((1.0,)))],
+            ub = [D1(10.0, ForwardDiff.Partials((0.0,)))],
+        ),
+        TrustRegion(),
+    )
+    @test c_primal_p isa NonlinearSolveBase.NonlinearSolveForwardDiffCache
+    @test !c_primal_p.p_has_dual
+    @test_throws ArgumentError reinit!(c_primal_p, [2.5]; p = [D1(16.0, ForwardDiff.Partials((1.0,)))])
+end
