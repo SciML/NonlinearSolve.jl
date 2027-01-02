@@ -129,6 +129,28 @@ algorithms whose `solve!` has an in-place refactorization path on the given `A` 
 """
 alias_A_for_refactorization(linsolve, A) = false
 
+# `ReturnCode.Singular` is missing from some SciMLBase versions in the compat range
+const NATIVE_SINGULAR_RETCODE = @static isdefined(ReturnCode, :Singular) ?
+    ReturnCode.Singular : ReturnCode.Failure
+
+const StaticDiagonalInteger = Union{
+    Bool, Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128, BigInt,
+}
+const StaticDiagonalReal = Union{
+    StaticDiagonalInteger, Rational{<:StaticDiagonalInteger}, Float16, Float32, Float64, BigFloat,
+}
+const StaticDiagonalScalar = Union{StaticDiagonalReal, Complex{<:StaticDiagonalReal}}
+
+has_native_static_zero_pivot(A, b) = false
+function has_native_static_zero_pivot(
+        A::Diagonal{<:StaticDiagonalScalar, <:SVector},
+        b::Union{Array{<:StaticDiagonalScalar}, SArray{<:Tuple, <:StaticDiagonalScalar}},
+    )
+    # StaticArrays broadcasts scalar division for SDiagonal, so a zero pivot may not throw.
+    any(iszero, diag(A)) || return false
+    return nameof(parentmodule(which(\, Tuple{typeof(A), typeof(b)}))) === :StaticArrays
+end
+
 use_static_qr(A, b) = Val(false)
 function use_static_qr(
         ::SMatrix{M, N, T}, ::SVector{M, T}
@@ -173,11 +195,35 @@ function (cache::NativeJLLinearSolveCache)(;
 
     if linu !== nothing && ArrayInterface.can_setindex(linu) &&
             applicable(ldiv!, linu, cache.A, cache.b) && applicable(ldiv!, cache.A, linu)
-        ldiv!(linu, cache.A, cache.b)
+        try
+            ldiv!(linu, cache.A, cache.b)
+        catch err
+            if cache.A isa Diagonal && err isa LinearAlgebra.SingularException
+                return LinearSolveResult(;
+                    u = linu, success = false, retcode = NATIVE_SINGULAR_RETCODE
+                )
+            end
+            rethrow()
+        end
         res = linu
     else
-        res = cache.static_qr isa Val{true} ? try_static_qr(cache.A, cache.b) : nothing
-        res === nothing && (res = cache.A \ cache.b)
+        try
+            res = cache.static_qr isa Val{true} ? try_static_qr(cache.A, cache.b) : nothing
+            res === nothing && (res = cache.A \ cache.b)
+        catch err
+            if cache.A isa Diagonal && err isa LinearAlgebra.SingularException
+                return LinearSolveResult(;
+                    u = zero(cache.b) ./ oneunit(eltype(cache.A)),
+                    success = false, retcode = NATIVE_SINGULAR_RETCODE
+                )
+            end
+            rethrow()
+        end
+        if has_native_static_zero_pivot(cache.A, cache.b)
+            return LinearSolveResult(;
+                u = zero.(res), success = false, retcode = NATIVE_SINGULAR_RETCODE
+            )
+        end
     end
     return LinearSolveResult(; u = res)
 end
