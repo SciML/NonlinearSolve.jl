@@ -41,3 +41,10 @@ quadratic_f!(du, u, p) = (du .= u .* u .- p)
         @test false broken = (alg isa SimpleHalley)
     end
 end
+
+@testset "Limited-memory Broyden rollover allocations" begin
+    @check_allocs rollout(prob, alg) = SciMLBase.solve(prob, alg; abstol = 1.0e-8)
+    u0 = @SVector[1.5931459992967048, 0.5629489409468937, 1.5867473814408304, 0.31593019059258665]
+    prob = NonlinearProblem{false}((u, p) -> sin.(u) .- p, u0, 0.2)
+    @test SciMLBase.successful_retcode(rollout(prob, SimpleLimitedMemoryBroyden(; threshold = 2)))
+end

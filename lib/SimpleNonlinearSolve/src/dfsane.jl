@@ -164,7 +164,7 @@ function SciMLBase.__solve(
         if history_f_k isa SVector
             history_f_k = Base.setindex(history_f_k, fx_norm_new, idx)
         elseif history_f_k isa NTuple
-            @set! history_f_k[idx] = fx_norm_new
+            @reset history_f_k[idx] = fx_norm_new
         else
             history_f_k[idx] = fx_norm_new
         end

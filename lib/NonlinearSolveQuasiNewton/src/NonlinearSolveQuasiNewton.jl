@@ -24,7 +24,7 @@ using PrecompileTools: @compile_workload, @setup_workload
 using Reexport: @reexport
 
 using ArrayInterface: ArrayInterface
-using StaticArraysCore: StaticArray, Size, MArray
+using StaticArraysCore: StaticArray, Size, MArray, SMatrix
 
 using CommonSolve: CommonSolve
 using LinearAlgebra: LinearAlgebra, Diagonal, dot, diag
