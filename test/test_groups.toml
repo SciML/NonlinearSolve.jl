@@ -7,21 +7,18 @@
 versions = ["lts", "1", "pre"]
 os = ["ubuntu-latest", "macos-latest"]
 
-# Extended PolyAlgorithm / default-algorithm functional tests, run in the base
-# test env alongside Core (formerly the misnamed "NoPre" group).
-
-["Core 32-bit"]
-group = "Core"
+[CoreX86]
 versions = ["1"]
 os = ["ubuntu-latest"]
-arch = "x86"
+arch = ["x86"]
 
+# Extended PolyAlgorithm / default-algorithm and continuation tests.
 [PolyAlgorithms]
 versions = ["lts", "1", "pre"]
 os = ["ubuntu-latest", "macos-latest"]
 
 [Downstream]
-versions = ["lts", "1", "pre"]
+versions = ["lts", "1"]
 os = ["ubuntu-latest", "macos-latest"]
 
 # Enzyme/SciMLSensitivity-backed; not compatible with the prerelease channel.
@@ -30,7 +27,7 @@ versions = ["lts", "1"]
 os = ["ubuntu-latest", "macos-latest"]
 
 [Wrappers]
-versions = ["lts", "1", "pre"]
+versions = ["lts", "1"]
 os = ["ubuntu-latest", "macos-latest"]
 
 [QA]

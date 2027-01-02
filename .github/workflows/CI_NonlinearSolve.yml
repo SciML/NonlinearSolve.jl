@@ -31,4 +31,5 @@ jobs:
     with:
       group-env-name: NONLINEARSOLVE_TEST_GROUP
       check-bounds: auto
+      cache: true
     secrets: "inherit"
