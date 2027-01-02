@@ -291,15 +291,7 @@ function SciMLBase.__init(
         alias_u0 = false  # If immutable don't care about aliasing
     end
 
-    if verbose isa Bool
-        if verbose
-            verbose = NonlinearVerbosity()
-        else
-            verbose = NonlinearVerbosity(None())
-        end
-    elseif verbose isa AbstractVerbosityPreset
-        verbose = NonlinearVerbosity(verbose)
-    end
+    verbose = _normalize_verbosity(verbose)
 
     # Native child caches evaluate the residual and validate bounds during construction.
     initialize_before_cache = has_box_bounds(prob) && SciMLBase.allowsbounds(alg)

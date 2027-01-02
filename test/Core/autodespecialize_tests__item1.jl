@@ -46,3 +46,32 @@ for alg in (NewtonRaphson(), SimpleNewtonRaphson(), nothing)
     @test SciMLBase.successful_retcode(sol)
     @test sol.u[1] ≈ 2.0
 end
+
+# Postcondition correctors on AutoDespecialize problems must consistently receive the
+# concrete unwrapped parameters on initial calls, step updates, and after reinit!.
+let
+    seen_init = Float64[]
+    seen_step = Float64[]
+    function typed_post!(
+            u, uprev, p::Union{SolveDynamicParameters, SolveOtherDynamicParameters}, cache
+        )
+        push!(cache === nothing ? seen_init : seen_step, p.rate)
+        u[1] = max(u[1], 0.1)
+        return nothing
+    end
+
+    cache = init(first_prob, NewtonRaphson(); postcondition = typed_post!)
+    sol1 = solve!(cache)
+    @test SciMLBase.successful_retcode(sol1)
+    @test sol1.u[1] ≈ sqrt(2.0) atol = 1.0e-8
+    @test !isempty(seen_init) && all(==(2.0), seen_init)
+    @test !isempty(seen_step) && all(==(2.0), seen_step)
+
+    empty!(seen_init)
+    empty!(seen_step)
+    reinit!(cache, [1.0]; p = replacement_parameters)
+    sol2 = solve!(cache)
+    @test SciMLBase.successful_retcode(sol2)
+    @test sol2.u[1] ≈ 2.0 atol = 1.0e-8
+    @test !isempty(seen_step) && all(==(4.0), seen_step)
+end

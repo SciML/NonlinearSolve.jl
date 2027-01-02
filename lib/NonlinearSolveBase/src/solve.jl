@@ -43,7 +43,10 @@ These tolerances are interpreted by the termination condition.
   evaluates and differentiates, so termination and `sol.resid` are measured on it. `G`
   must be root-preserving: `G(r, u, p) = 0` if and only if `r = 0`.
 * `postcondition`: an iterate corrector `H` applied to every accepted iterate before the
-  residual is evaluated or convergence tested there, and once to the initial guess.
+  residual is evaluated or convergence tested there, and once to the initial guess
+  (homotopy continuation drivers may re-apply the initial-guess correction on fresh
+  anchor, retry, or landing solves and for un-snapshotted mutable or large dictionary
+  parameter containers).
   Out-of-place problems return the corrected iterate,
   `u_new = postcondition(u_proposed, u_prev, p, cache)`; in-place problems overwrite the
   first argument, `postcondition(u_proposed, u_prev, p, cache) -> nothing`. The fourth
@@ -81,17 +84,7 @@ function solve(
         sensealg = prob.kwargs[:sensealg]
     end
 
-    if verbose isa Bool
-        # @warn "Using `true` or `false` for `verbose` is being deprecated. Please use a `NonlinearVerbosity` type to specify verbosity settings.
-        # For details see the verbosity section of the common solver options documentation page."
-        if verbose
-            verbose = NonlinearVerbosity()
-        else
-            verbose = NonlinearVerbosity(None())
-        end
-    elseif verbose isa AbstractVerbosityPreset
-        verbose = NonlinearVerbosity(verbose)
-    end
+    verbose = _normalize_verbosity(verbose)
 
     alias_spec = if haskey(kwargs, :alias) && kwargs[:alias] isa NonlinearAliasSpecifier
         kwargs[:alias]
@@ -163,20 +156,29 @@ function solve_up(
     end
 end
 
-function solve_call(
-        _prob, args...; merge_callbacks = true, kwargshandle = nothing,
-        kwargs...
-    )
+function _check_nonlinear_kwargs(_prob, kwargs; kwargshandle = nothing)
+    if kwargshandle === nothing && haskey(kwargs, :kwargshandle)
+        kwargshandle = kwargs[:kwargshandle]
+    end
     kwargshandle = kwargshandle === nothing ? KeywordArgError : kwargshandle
     kwargshandle = has_kwargs(_prob) && haskey(_prob.kwargs, :kwargshandle) ?
         _prob.kwargs[:kwargshandle] : kwargshandle
 
     if has_kwargs(_prob)
         # `::NamedTuple` assert keeps dispatch off the invalidation-prone `merge(::Any, ::Pairs)` path
-        kwargs = isempty(_prob.kwargs) ? kwargs : merge(values(_prob.kwargs)::NamedTuple, kwargs)
+        kwargs = isempty(_prob.kwargs) ? kwargs :
+            merge(values(_prob.kwargs)::NamedTuple, kwargs)
     end
 
     checkkwargs(kwargshandle; kwargs...)
+    return kwargs
+end
+
+function solve_call(
+        _prob, args...; merge_callbacks = true, kwargshandle = nothing,
+        kwargs...
+    )
+    kwargs = _check_nonlinear_kwargs(_prob, kwargs; kwargshandle)
 
     _prob = prepare_default_bounds(_prob, length(args) > 0 ? args[1] : nothing)
 
@@ -254,17 +256,7 @@ function init(
         NonlinearAliasSpecifier(alias_u0 = false)
     end
 
-    if verbose isa Bool
-        # @warn "Using `true` or `false` for `verbose` is being deprecated. Please use a `NonlinearVerbosity` type to specify verbosity settings.
-        # For details see the verbosity section of the common solver options documentation page."
-        if verbose
-            verbose = NonlinearVerbosity()
-        else
-            verbose = NonlinearVerbosity(None())
-        end
-    elseif verbose isa AbstractVerbosityPreset
-        verbose = NonlinearVerbosity(verbose)
-    end
+    verbose = _normalize_verbosity(verbose)
 
     u0 = u0 !== nothing ? u0 : prob.u0
     p = p !== nothing ? p : prob.p
@@ -303,15 +295,7 @@ function init_call(
         _prob, args...; merge_callbacks = true, kwargshandle = nothing,
         kwargs...
     )
-    kwargshandle = kwargshandle === nothing ? KeywordArgError : kwargshandle
-    kwargshandle = has_kwargs(_prob) && haskey(_prob.kwargs, :kwargshandle) ?
-        _prob.kwargs[:kwargshandle] : kwargshandle
-    if has_kwargs(_prob)
-        # `::NamedTuple` assert keeps dispatch off the invalidation-prone `merge(::Any, ::Pairs)` path
-        kwargs = isempty(_prob.kwargs) ? kwargs : merge(values(_prob.kwargs)::NamedTuple, kwargs)
-    end
-
-    checkkwargs(kwargshandle; kwargs...)
+    kwargs = _check_nonlinear_kwargs(_prob, kwargs; kwargshandle)
 
     _prob = prepare_default_bounds(_prob, length(args) > 0 ? args[1] : nothing)
 
@@ -672,15 +656,7 @@ end
         initializealg = NonlinearSolveDefaultInit(), kwargs...
     ) where {N}
 
-    if verbose isa Bool
-        if verbose
-            verbose = NonlinearVerbosity()
-        else
-            verbose = NonlinearVerbosity(None())
-        end
-    elseif verbose isa AbstractVerbosityPreset
-        verbose = NonlinearVerbosity(verbose)
-    end
+    verbose = _normalize_verbosity(verbose)
 
     sol_syms = [gensym("sol") for _ in 1:N]
     prob_syms = [gensym("prob") for _ in 1:N]
@@ -1063,6 +1039,18 @@ function maybe_wrap_f(prob::AbstractNonlinearProblem)
 end
 
 
+function _prepare_concrete_state(prob::NonlinearProblem, kwargs)
+    oldprob = prob
+    prob = get_updated_symbolic_problem(get_root_indp(prob), prob; kwargs...)
+    if prob !== oldprob
+        kwargs = (; kwargs..., u0 = SII.state_values(prob), p = SII.parameter_values(prob))
+    end
+    p = get_concrete_p(prob, kwargs)
+    u0 = get_concrete_u0(prob, true, nothing, kwargs)
+    u0 = promote_u0(u0, p, nothing)
+    return prob, u0, p
+end
+
 """
     get_concrete_problem(prob; kwargs...)
 
@@ -1072,14 +1060,7 @@ specialization policy. Solver packages can use this developer API before constru
 cache or composing nonlinear subproblems.
 """
 function get_concrete_problem(prob::NonlinearProblem; kwargs...)
-    oldprob = prob
-    prob = get_updated_symbolic_problem(get_root_indp(prob), prob; kwargs...)
-    if prob !== oldprob
-        kwargs = (; kwargs..., u0 = SII.state_values(prob), p = SII.parameter_values(prob))
-    end
-    p = get_concrete_p(prob, kwargs)
-    u0 = get_concrete_u0(prob, true, nothing, kwargs)
-    u0 = promote_u0(u0, p, nothing)
+    prob, u0, p = _prepare_concrete_state(prob, kwargs)
     prob = remake(prob; u0, p, prob.lb, prob.ub)
     return maybe_wrap_f(prob)
 end
