@@ -363,7 +363,7 @@ end
                             # a wrapped-around ladder stops where the original
                             # (retained) start already ran; every subalgorithm has
                             # now been attempted
-                            minfu, idx = findmin_caches(cache.prob, cache.caches)
+                            idx = best_cache(cache.prob, cache.caches)
                             cache.best = idx
                             cache.retcode = cache.caches[idx].retcode
                             cache.force_stop = true
@@ -399,7 +399,7 @@ end
                     deferred_subcache_reinit!(cache, cache.caches[cache.current])
                     return
                 end
-                minfu, idx = findmin_caches(cache.prob, cache.caches)
+                idx = best_cache(cache.prob, cache.caches)
                 cache.best = idx
                 cache.retcode = cache.caches[idx].retcode
                 cache.force_stop = true
@@ -444,12 +444,25 @@ function build_solution_less_specialize(
     )
 end
 
-function findmin_caches(prob::AbstractNonlinearProblem, caches)
-    resids = map(caches) do cache
-        cache === nothing && return nothing
-        return NonlinearSolveBase.get_fu(cache)
+function best_cache(prob::AbstractNonlinearProblem, caches)
+    return best_stage(prob, map(NonlinearSolveBase.get_fu, caches), caches)
+end
+
+# The stage with the lowest residual wins. Stages at the same minimum differ only by
+# rounding, so there a stage that reported success beats one that did not. `stages` are
+# the caches or solutions that carry the return codes of `resids`.
+function best_stage(prob::AbstractNonlinearProblem, resids, stages)
+    minfu, idx = findmin_resids(prob, resids)
+    SciMLBase.successful_retcode(stages[idx].retcode) && return idx
+    norm_fn = prob isa NonlinearLeastSquaresProblem ? Base.Fix2(norm, 2) :
+        Base.Fix2(norm, Inf)
+    bound = minfu * (1 + sqrt(eps(typeof(minfu))))
+    for i in eachindex(resids)
+        resids[i] === nothing && continue
+        SciMLBase.successful_retcode(stages[i].retcode) && norm_fn(resids[i]) ≤ bound &&
+            return i
     end
-    return findmin_resids(prob, resids)
+    return idx
 end
 
 @views function findmin_resids(prob::AbstractNonlinearProblem, caches)
