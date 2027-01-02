@@ -30,15 +30,15 @@ const cache = OncePerProcess() do
     alg = TrustRegion(; autodiff, linsolve = LS.CholeskyFactorization())
     prob = NonlinearLeastSquaresProblem{false}(
         f,
-        rand(2),
-        MyParams(rand(), hermitianpart(rand(2, 2) + 2I))
+        [0.25, 0.75],
+        MyParams(0.5, hermitianpart([2.5 0.25; 0.25 2.75]))
     )
     init(prob, alg)
 end
 
 function minimize(x)
-    ps = MyParams(x, hermitianpart(rand(2, 2) + 2I))
-    reinit!(cache(), rand(2); p = ps)
+    ps = MyParams(x, hermitianpart([2.75 0.5; 0.5 2.5]))
+    reinit!(cache(), [0.75, 0.25]; p = ps)
     solve!(cache())
     return cache
 end

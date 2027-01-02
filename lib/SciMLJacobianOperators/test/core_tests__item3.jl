@@ -37,12 +37,15 @@ analytic_jac(u, p) = [2 * u[1] + u[2] u[1]; u[2] 2 * u[2] + u[1]]
 analytic_jvp(v, u, p) = analytic_jac(u, p) * v
 analytic_vjp(v, u, p) = analytic_jac(u, p)' * v
 
+states = ([0.1, 0.3], [0.2, 0.7], [0.6, 0.4], [0.9, 0.8])
+directions = ([0.2, 0.8], [0.3, 0.4], [0.7, 0.6], [0.8, 0.1])
+
 @testset "AutoDiff" begin
     @testset for jvp_autodiff in forward_ADs, vjp_autodiff in reverse_ADs
 
         jac_op = JacobianOperator(prob, [2.0, 3.0], prob.u0; jvp_autodiff, vjp_autodiff)
 
-        @testset for u in [rand(2) for _ in 1:4], v in [rand(2) for _ in 1:4]
+        @testset for u in states, v in directions
 
             sop = StatefulJacobianOperator(jac_op, u, prob.p)
             @test (sop * v) ≈ analytic_jvp(v, u, prob.p) atol = 1.0e-5
@@ -67,7 +70,7 @@ prob = NonlinearProblem(
 @testset "Analytic JVP/VJP" begin
     jac_op = JacobianOperator(prob, [2.0, 3.0], prob.u0)
 
-    @testset for u in [rand(2) for _ in 1:4], v in [rand(2) for _ in 1:4]
+    @testset for u in states, v in directions
 
         sop = StatefulJacobianOperator(jac_op, u, prob.p)
         @test (sop * v) ≈ analytic_jvp(v, u, prob.p) atol = 1.0e-5
@@ -91,7 +94,7 @@ prob = NonlinearProblem(
 @testset "Analytic Jacobian" begin
     jac_op = JacobianOperator(prob, [2.0, 3.0], prob.u0)
 
-    @testset for u in [rand(2) for _ in 1:4], v in [rand(2) for _ in 1:4]
+    @testset for u in states, v in directions
 
         sop = StatefulJacobianOperator(jac_op, u, prob.p)
         @test (sop * v) ≈ analytic_jvp(v, u, prob.p) atol = 1.0e-5

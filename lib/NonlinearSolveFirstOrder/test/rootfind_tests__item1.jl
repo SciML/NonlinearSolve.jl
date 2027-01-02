@@ -1,7 +1,7 @@
 using NonlinearSolveFirstOrder
 include("setup_corerootfindtesting.jl")
 
-using LinearAlgebra, Random, LinearSolve
+using LinearAlgebra, Random, LinearSolve, StableRNGs
 using StaticArrays: @SVector
 
 @testset for (concrete_jac, linsolve) in (
@@ -14,7 +14,7 @@ using StaticArrays: @SVector
                     A,
                     p = nothing,
                 ) -> (
-                    Diagonal(randn!(similar(A, size(A, 1)))), LinearAlgebra.I,
+                    Diagonal(randn!(StableRNG(0), similar(A, size(A, 1)))), LinearAlgebra.I,
                 )
             ),
         ),

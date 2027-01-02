@@ -3,6 +3,7 @@ using ArrayInterface
 using LinearSolve  # linsolve_identity!! routes matrices through the LinearSolve default
 using LinearAlgebra
 using Test
+using StableRNGs
 
 struct NoFastScalarMatrix{T} <: AbstractMatrix{T}
     data::Matrix{T}
@@ -15,9 +16,10 @@ ArrayInterface.fast_scalar_indexing(::Type{<:NoFastScalarMatrix}) = false
 
 @testset "nonsingular input matches inv" begin
     n = 20
-    A_general = rand(n, n) + n * I
-    A_triu = triu(rand(n, n) + n * I)
-    A_tril = tril(rand(n, n) + n * I)
+    rng = StableRNG(0)
+    A_general = rand(rng, n, n) + n * I
+    A_triu = triu(rand(rng, n, n) + n * I)
+    A_tril = tril(rand(rng, n, n) + n * I)
 
     for A in (A_general, A_triu, A_tril)
         A_orig = copy(A)
@@ -40,7 +42,7 @@ ArrayInterface.fast_scalar_indexing(::Type{<:NoFastScalarMatrix}) = false
 end
 
 @testset "arrays without fast scalar indexing use pinv" begin
-    A = NoFastScalarMatrix(rand(5, 5))
+    A = NoFastScalarMatrix(reshape(collect(1.0:25.0), 5, 5) + 5I)
     workspace, A_ret = Utils.linsolve_workspace(A)
     @test workspace === nothing && A_ret === A
     @test Utils.linsolve_identity!!(workspace, A) ≈ pinv(A.data)
@@ -52,11 +54,12 @@ end
     # intentional semantics change: same fitness for quasi-Newton initialization,
     # different finite matrix).
     n = 20
-    A_singular = let B = rand(n, n)
+    rng = StableRNG(1)
+    A_singular = let B = rand(rng, n, n)
         B[:, 1] .= 0
         B
     end
-    A_singular_triu = triu(rand(n, n) + n * I)
+    A_singular_triu = triu(rand(rng, n, n) + n * I)
     A_singular_triu[1, 1] = 0.0
 
     for A in (A_singular, A_singular_triu)
@@ -69,14 +72,14 @@ end
         @test A * X * A ≈ A atol = 1.0e-8 * norm(A)
         @test A == A_orig
         # a subsequent nonsingular solve with the same workspace is unaffected
-        B = rand(n, n) + n * I
+        B = rand(rng, n, n) + n * I
         @test Utils.linsolve_identity!!(workspace, B) ≈ inv(B)
     end
 end
 
 @testset "workspace reuse does not allocate a matrix copy" begin
     n = 51
-    A = rand(n, n) + n * I
+    A = rand(StableRNG(2), n, n) + n * I
     workspace, _ = Utils.linsolve_workspace(A)
     Utils.linsolve_identity!!(workspace, A)  # compile
     # Steady state is the LinearSolve refactorization floor (`lu!` ipiv + wrapper); the
