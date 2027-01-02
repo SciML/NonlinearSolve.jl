@@ -184,7 +184,7 @@ end
     qrhs        # q-solve rhs buffer, else `nothing`
     p           # current trial step
     gn_step     # Gauss-Newton step, reused while `J` and `fu` are unchanged
-    gn_norm     # scaled norm `‖D δu_gn‖`; `Inf` when the GN solve failed
+    gn_norm     # scaled norm `‖D δu_gn‖`; `NaN` when the GN solve failed
     gn_valid::Bool
     dtd         # `Jacobian`/`Auto`-scaling diagonal of `D²`, else `nothing`
     Dp
@@ -1522,8 +1522,9 @@ function InternalAPI.solve!(
             idx1 && (cache.gn_step = gn)
             gn_norm = _more_scaled_norm(cache, dtd, gn)
         else
+            # `NaN <= Δ` is false for every radius, an overflowed `Δ = Inf` included
             gn = nothing
-            gn_norm = T(Inf)
+            gn_norm = T(NaN)
         end
         idx1 && (cache.gn_valid = true; cache.gn_norm = gn_norm)
         (Jᵀfu, gn, gn_norm)

@@ -43,7 +43,7 @@ end
         cache_rank = more_descent_cache(f_rank, u0, A_rank, -b_rank; opts...)
         res_rank = IAPI.solve!(cache_rank, A_rank, -b_rank, u0; trust_region = Δ)
         @test res_rank.success
-        @test isinf(cache_rank.gn_norm)
+        @test isnan(cache_rank.gn_norm)
         @test res_rank.δu ≈ b_rank atol = cache_rank.θ * Δ
         @test cache_rank.lincache.stats.nsolve <= 4
     end
