@@ -34,7 +34,7 @@ function configure_autodiff(prob, alg::SimpleNewtonRaphson)
     autodiff = something(alg.autodiff, AutoForwardDiff())
     autodiff = SciMLBase.has_jac(prob.f) ? autodiff :
         NonlinearSolveBase.select_jacobian_autodiff(prob, autodiff)
-    @set! alg.autodiff = autodiff
+    @reset alg.autodiff = autodiff
     return alg
 end
 
@@ -44,7 +44,7 @@ function maybe_autospecialize(prob, alg::SimpleNewtonRaphson)
     prob, ad = NonlinearSolveBase.prepare_autospecialized_problem(
         prob, alg.autodiff, true; jacobian_uses_ad = !SciMLBase.has_jac(prob.f)
     )
-    @set! alg.autodiff = ad
+    @reset alg.autodiff = ad
     return prob, alg
 end
 
@@ -65,10 +65,19 @@ function SciMLBase.__solve(
     iszero(fx) &&
         return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)
 
-    abstol, reltol,
-        tc_cache = NonlinearSolveBase.init_termination_cache(
-        prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
-    )
+    if termination_condition isa Union{
+            NonlinearSolveBase.AbsNormSafeBestTerminationMode,
+            NonlinearSolveBase.RelNormSafeBestTerminationMode,
+        } && maxiters > 0
+        tc_cache, converged = NonlinearSolveBase.init_safebest_cache(
+            prob, termination_condition, fx, x; abstol, reltol
+        )
+        converged && return SciMLBase.build_solution(prob, alg, x, fx; retcode = ReturnCode.Success)
+    else
+        _, _, tc_cache = NonlinearSolveBase.init_termination_cache(
+            prob, abstol, reltol, fx, x, termination_condition, Val(:simple)
+        )
+    end
 
     @bb xo = similar(x)
     fx_cache = Utils.should_cache_fx(prob, prob.f) ?
@@ -80,11 +89,11 @@ function SciMLBase.__solve(
         @bb copyto!(xo, x)
         δx = NLBUtils.restructure(x, J \ NLBUtils.safe_vec(fx))
         @bb x .-= δx
+        fx = NLBUtils.evaluate_f!!(prob, fx, x)
 
         solved, retcode, fx_sol, x_sol = Utils.check_termination(tc_cache, fx, x, xo, prob)
         solved && return SciMLBase.build_solution(prob, alg, x_sol, fx_sol; retcode)
 
-        fx = NLBUtils.evaluate_f!!(prob, fx, x)
         J = Utils.compute_jacobian!!(J, prob, autodiff, fx_cache, x, jac_cache)
     end
 
