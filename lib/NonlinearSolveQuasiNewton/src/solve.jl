@@ -140,6 +140,8 @@ function InternalAPI.reinit_self!(
         maxtime = hasproperty(cache, :maxtime) ? cache.maxtime : nothing, kwargs...
     )
     Utils.reinit_common!(cache, u0, p, alias_u0)
+    # `step!` measures the step it took from `u_cache`.
+    @bb copyto!(cache.u_cache, cache.u)
 
     NonlinearSolveBase.reset_update_rule_state!(
         cache.update_rule_cache, NonlinearSolveBase.get_fu(cache)
@@ -434,6 +436,7 @@ function InternalAPI.step!(
                 linesearch_sol = CommonSolve.solve!(cache.linesearch_cache, cache.u, δu)
                 needs_reset = !SciMLBase.successful_retcode(linesearch_sol.retcode)
                 α = linesearch_sol.step_size
+                step_fraction = α
             end
             if needs_reset && cache.steps_since_last_reset > 5 # Reset after a burn-in period
                 cache.force_reinit = true
@@ -470,6 +473,7 @@ function InternalAPI.step!(
                 end
             end
             α = true
+            step_fraction = tr_accepted
         elseif cache.globalization isa Val{:None}
             @static_timeit cache.timer "step" begin
                 @bb axpy!(1, δu, cache.u)
@@ -479,6 +483,7 @@ function InternalAPI.step!(
                 Utils.evaluate_f!(cache, cache.u, cache.p)
             end
             α = true
+            step_fraction = true
         else
             error("Unknown Globalization Strategy: $(cache.globalization). Allowed values \
                    are (:LineSearch, :TrustRegion, :None)")
@@ -487,6 +492,7 @@ function InternalAPI.step!(
         NonlinearSolveBase.check_and_update!(cache, cache.fu, cache.u, cache.u_cache)
     else
         α = false
+        step_fraction = false
         cache.force_reinit = true
     end
 
@@ -494,6 +500,14 @@ function InternalAPI.step!(
         cache, α;
         uses_jac_inverse = NonlinearSolveBase.store_inverse_jacobian(cache.update_rule_cache)
     )
+    # The update rules difference the residuals at the last two iterates, so they need the
+    # step between those iterates. Scale `δu` where possible: differencing the iterates loses
+    # the digits of a small step, and Klement divides by each component of it.
+    if NonlinearSolveBase.get_postcondition(cache) === nothing
+        @bb @. δu *= step_fraction
+    else
+        @bb @. δu = cache.u - cache.u_cache
+    end
     @bb copyto!(cache.u_cache, cache.u)
 
     if (
