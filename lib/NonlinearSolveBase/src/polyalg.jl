@@ -65,8 +65,8 @@ residual cost from one evaluation per subalgorithm to one per subalgorithm actua
 attempted (usually just the retained one). A consequence is that the shared `stats`
 of a solution produced after mid-solve escalation only reflect the subalgorithms run
 since the last deferred reinitialization, i.e. effectively the winning subalgorithm's
-own effort. Updating solver options in the same `reinit!` eagerly updates every
-subcache so that later escalation observes the new values.
+own effort. Updating solver options in the same `reinit!` updates constructed
+subcaches immediately and saves the options for fallbacks constructed later.
 """
 @concrete struct NonlinearSolvePolyAlgorithm <: AbstractNonlinearSolveAlgorithm
     static_length <: Val
@@ -95,25 +95,34 @@ end
     static_length <: Val
     prob <: AbstractNonlinearProblem
 
-    caches <: Tuple
+    caches::Vector{Union{Nothing, AbstractNonlinearSolveCache}}
+    start_cache <: AbstractNonlinearSolveCache
     alg <: NonlinearSolvePolyAlgorithm
+    init_args <: Tuple
+    init_kwargs <: NamedTuple
+    reinit_args::Tuple
+    reinit_kwargs::NamedTuple
+    reinit_seeds
 
     best::Int
     current::Int
     nsteps::Int
+    stage_prepared::Bool
 
     # Best-subalgorithm retention (see the algorithm docstring): `retain_best` arms it
     # for the next solve, `start_current` records where that solve's ladder started
     # (so wrap-around knows where the already-attempted stretch begins), and `wrapped`
     # marks that the ladder already wrapped past the end back to index 1.
-    # `deferred_u0`/`deferred_p` carry the `reinit!` arguments for the subcaches whose
-    # reinitialization was deferred until escalation reaches them.
+    # The owned `deferred_u0` snapshot and `deferred_p` carry the restart values for
+    # subcaches whose reinitialization was deferred until escalation reaches them.
     retain_best::Bool
     start_current::Int
     wrapped::Bool
     retain_count::Int
+    defer_reinit::Bool
     deferred_u0
     deferred_p
+    staged_u0
 
     stats::NLStats
     total_time::Float64
@@ -126,7 +135,6 @@ end
     internalnorm
 
     u0
-    u0_aliased
     alias_u0::Bool
 
     initializealg
@@ -134,40 +142,131 @@ end
     verbose
 end
 
+@inline function Base.getproperty(cache::NonlinearSolvePolyAlgorithmCache, name::Symbol)
+    name === :caches && return ntuple(i -> polyalg_subcache!(cache, i), cache.static_length)
+    return invoke(getproperty, Tuple{AbstractNonlinearSolveCache, Symbol}, cache, name)
+end
+
+@inline function polyalg_subcache!(cache::NonlinearSolvePolyAlgorithmCache, i::Int)
+    i == cache.alg.start_index && return cache.start_cache
+    caches = getfield(cache, :caches)
+    child = caches[i]
+    return child === nothing ? init_polyalg_subcache!(cache, caches, i) : child
+end
+
+@noinline function init_polyalg_subcache!(
+        cache, caches, i, u0 = cache.deferred_u0, p = cache.deferred_p,
+        args = cache.reinit_args, kwargs = cache.reinit_kwargs
+    )
+    prob = cache.prob
+    if cache.alias_u0 || u0 !== prob.u0 || p !== prob.p
+        prob = SciMLBase.remake(prob; u0 = Utils.maybe_unaliased(u0, false), p)
+    end
+    child = SciMLBase.__init(prob, cache.alg.algs[i], cache.init_args...; cache.init_kwargs...)
+    if !isempty(args) || !isempty(kwargs)
+        stats = cache.stats
+        counts = (stats.nf, stats.njacs, stats.nfactors, stats.nsolve, stats.nsteps)
+        reinit_polyalg_child!(cache, child, i, u0, p, args...; kwargs...)
+        stats.nf, stats.njacs, stats.nfactors, stats.nsolve, stats.nsteps = counts
+    end
+    return caches[i] = child
+end
+
+@inline current_polyalg_subcache(cache) = polyalg_subcache!(cache, cache.current)
+
 # A polyalgorithm holds no termination cache of its own; the subsolver it is currently
 # running owns one. Forwarding lets `solve_cache!`, `get_abstol` and `get_reltol` work on a
 # polyalgorithm cache instead of throwing `has no field termination_cache`.
 function get_termination_cache(cache::NonlinearSolvePolyAlgorithmCache)
-    return get_termination_cache(cache.caches[cache.current])
+    return get_termination_cache(current_polyalg_subcache(cache))
 end
 
 function get_trace(cache::NonlinearSolvePolyAlgorithmCache)
-    return get_trace(cache.caches[cache.current])
+    return get_trace(current_polyalg_subcache(cache))
 end
 
 function update_initial_values!(cache::NonlinearSolvePolyAlgorithmCache, u0, p)
-    foreach(cache.caches) do subcache
-        update_initial_values!(subcache, u0, p)
+    seed = stage_polyalg_u0!(cache, u0)
+    for (i, subcache) in enumerate(getfield(cache, :caches))
+        subcache === nothing || update_initial_values!(
+            subcache, polyalg_child_seed!(cache, i, get_u(subcache), seed), p
+        )
     end
     cache.prob = SciMLBase.remake(cache.prob; u0, p)
+    commit_polyalg_restart!(cache, seed, p)
+    cache.stage_prepared = true
     return cache
 end
 
+@inline function reuse_polyalg_seed(buf, u0)
+    if buf isa Array && typeof(buf) === typeof(u0) && axes(buf) == axes(u0)
+        buf === u0 || copyto!(buf, u0)
+        return buf
+    end
+    return Utils.maybe_unaliased(u0, false)
+end
+
+@inline function snapshot_polyalg_u0!(cache, u0)
+    return cache.deferred_u0 = reuse_polyalg_seed(cache.deferred_u0, u0)
+end
+
+@inline function stage_polyalg_u0!(cache, u0)
+    buf = cache.staged_u0
+    # The staging and committed buffers initially share storage until the first reset.
+    return cache.staged_u0 = reuse_polyalg_seed(buf === cache.deferred_u0 ? nothing : buf, u0)
+end
+
+@inline function commit_polyalg_restart!(cache, seed, p)
+    cache.staged_u0 = cache.deferred_u0
+    cache.deferred_u0 = seed
+    cache.deferred_p = p
+    return nothing
+end
+
+"""
+    copies_polyalg_restart_seed(cache) -> Bool
+
+Whether the child copies the restart seed into its own state without modifying or
+retaining the seed. The default is `false`; children that return `true` may be passed
+the polyalgorithm's reusable restart snapshot.
+"""
+copies_polyalg_restart_seed(::AbstractNonlinearSolveCache) = false
+
+@inline function polyalg_child_seed!(cache, i, u, u0)
+    buffers = cache.reinit_seeds
+    (buffers === nothing || !(u isa Array)) && return Utils.maybe_unaliased(u0, false)
+    buf, spare = buffers[i]
+    # An out-of-place child may keep the seed as its iterate until the next reset.
+    swap = buf !== nothing && pointer(buf) == pointer(u)
+    if swap
+        buf, spare = spare, buf
+    end
+    seed = reuse_polyalg_seed(buf, u0)
+    (swap || seed !== buf) && (buffers[i] = (seed, spare))
+    return seed
+end
+
+@inline function reinit_polyalg_child!(cache, child, i, u0, p, args...; kwargs...)
+    u = get_u(child)
+    seed = copies_polyalg_restart_seed(child) ? u0 : polyalg_child_seed!(cache, i, u, u0)
+    return InternalAPI.reinit!(child, args...; u, u0 = seed, p, kwargs...)
+end
+
 function NonlinearSolveBase.get_abstol(cache::NonlinearSolvePolyAlgorithmCache)
-    return NonlinearSolveBase.get_abstol(cache.caches[cache.current])
+    return NonlinearSolveBase.get_abstol(current_polyalg_subcache(cache))
 end
 function NonlinearSolveBase.get_reltol(cache::NonlinearSolvePolyAlgorithmCache)
-    return NonlinearSolveBase.get_reltol(cache.caches[cache.current])
+    return NonlinearSolveBase.get_reltol(current_polyalg_subcache(cache))
 end
 function NonlinearSolveBase.get_u(cache::NonlinearSolvePolyAlgorithmCache)
-    return NonlinearSolveBase.get_u(cache.caches[cache.current])
+    return NonlinearSolveBase.get_u(current_polyalg_subcache(cache))
 end
 function NonlinearSolveBase.get_fu(cache::NonlinearSolvePolyAlgorithmCache)
-    return NonlinearSolveBase.get_fu(cache.caches[cache.current])
+    return NonlinearSolveBase.get_fu(current_polyalg_subcache(cache))
 end
 
 function SII.symbolic_container(cache::NonlinearSolvePolyAlgorithmCache)
-    return cache.caches[cache.current]
+    return current_polyalg_subcache(cache)
 end
 function SII.state_values(cache::NonlinearSolvePolyAlgorithmCache)
     return SII.state_values(SII.symbolic_container(cache))
@@ -187,7 +286,7 @@ function Base.show(io::IO, ::MIME"text/plain", cache::NonlinearSolvePolyAlgorith
     println(io, lazy"    nsteps: $(cache.nsteps)")
     println(io, lazy"    retcode: $(cache.retcode)")
     print(io, "    Current Cache: ")
-    return NonlinearSolveBase.show_nonlinearsolve_cache(io, cache.caches[cache.current], 4)
+    return NonlinearSolveBase.show_nonlinearsolve_cache(io, current_polyalg_subcache(cache), 4)
 end
 
 function SciMLBase.reinit!(
@@ -216,34 +315,49 @@ function InternalAPI.reinit!(
         cache::NonlinearSolvePolyAlgorithmCache, args...; p = cache.prob.p, u0 = cache.u0,
         retain_best::Bool = false, kwargs...
     )
-    # `solve!` seeds every attempt from `cache.u0` when aliasing
-    cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, u0)
-    cache.retain_best = retain_best
-    cache.retain_count = retain_best ? cache.retain_count + 1 : 0
+    seed = stage_polyalg_u0!(cache, u0)
+    retain_count = retain_best ? cache.retain_count + 1 : 0
     retained = retain_best && 1 ≤ cache.best ≤ Utils.unwrap_val(cache.static_length)
     reprobe = retained && cache.best > cache.alg.start_index &&
-        cache.retain_count % RETAIN_REPROBE_INTERVAL == 0
-    cache.current = (retained && !reprobe) ? cache.best : cache.alg.start_index
-    cache.start_current = cache.current
-    cache.wrapped = false
-    if retain_best
-        cache.deferred_u0 = u0
-        cache.deferred_p = p
-    end
-    if retain_best && isempty(kwargs)
+        retain_count % RETAIN_REPROBE_INTERVAL == 0
+    start = cache.alg.start_index
+    current = (retained && !reprobe) ? cache.best : start
+    reinit_args = isempty(args) ? cache.reinit_args : args
+    reinit_kwargs = isempty(kwargs) ? cache.reinit_kwargs : merge(cache.reinit_kwargs, (; kwargs...))
+    defer_reinit = retain_best && isempty(args) && isempty(kwargs)
+    caches = getfield(cache, :caches)
+    starting_child = current == start ? cache.start_cache : caches[current]
+    if defer_reinit
         # Lazy subcache reinitialization: every subcache `reinit!` evaluates the
         # residual at the new `u0` (`Utils.reinit_common!`), so eagerly
         # reinitializing all N subcaches costs N residual calls per warm-started
         # solve even though a retained solve usually runs only the starting
         # subalgorithm. Reinitialize just that one here and defer the rest to the
-        # moment escalation actually reaches them (`deferred_subcache_reinit!`).
-        subcache = cache.caches[cache.current]
-        InternalAPI.reinit!(subcache, args...; u = get_u(subcache), p, u0, kwargs...)
+        # moment escalation actually reaches them.
+        starting_child === nothing ||
+            reinit_polyalg_child!(cache, starting_child, current, seed, p)
     else
-        foreach(cache.caches) do cache
-            InternalAPI.reinit!(cache, args...; u = get_u(cache), p, u0, kwargs...)
+        subcache = cache.start_cache
+        reinit_polyalg_child!(cache, subcache, start, seed, p, args...; kwargs...)
+        for (i, subcache) in enumerate(caches)
+            i == start && continue
+            subcache === nothing && continue
+            reinit_polyalg_child!(cache, subcache, i, seed, p, args...; kwargs...)
         end
     end
+    starting_child === nothing &&
+        init_polyalg_subcache!(cache, caches, current, seed, p, reinit_args, reinit_kwargs)
+    cache.alias_u0 && u0 !== cache.u0 && copyto!(cache.u0, seed)
+    commit_polyalg_restart!(cache, seed, p)
+    cache.retain_best = retain_best
+    cache.retain_count = retain_count
+    cache.current = current
+    cache.start_current = current
+    cache.wrapped = false
+    cache.stage_prepared = true
+    cache.reinit_args = reinit_args
+    cache.reinit_kwargs = reinit_kwargs
+    cache.defer_reinit = defer_reinit
     InternalAPI.reinit!(cache.stats)
     cache.nsteps = 0
     cache.force_stop = false
@@ -254,11 +368,14 @@ end
 # Reinitializes a subcache whose reinitialization was deferred by a
 # `retain_best = true` `reinit!`, at the moment ladder escalation reaches it.
 # Mirrors the kwargs of the eager loop in `reinit!` above.
-function deferred_subcache_reinit!(cache::NonlinearSolvePolyAlgorithmCache, subcache)
-    InternalAPI.reinit!(
-        subcache; u = get_u(subcache), p = cache.deferred_p, u0 = cache.deferred_u0
-    )
-    return nothing
+function prepare_polyalg_subcache!(cache::NonlinearSolvePolyAlgorithmCache, i::Int)
+    caches = getfield(cache, :caches)
+    child = caches[i]
+    child === nothing && return init_polyalg_subcache!(cache, caches, i)
+    if cache.defer_reinit && i != cache.start_current
+        reinit_polyalg_child!(cache, child, i, cache.deferred_u0, cache.deferred_p)
+    end
+    return child
 end
 
 # `reinit!` with best-subalgorithm retention when the cache supports it (see the
@@ -309,26 +426,28 @@ function SciMLBase.__init(
     end
 
     u0 = prob.u0
-    u0_aliased = alias_u0 ? copy(u0) : u0
-    alias_u0 && (prob = SciMLBase.remake(prob; u0 = u0_aliased))
+    alias_u0 && (prob = SciMLBase.remake(prob; u0 = copy(u0)))
+    seed = Utils.maybe_unaliased(u0, false)
 
+    init_kwargs = (;
+        stats, maxtime, maxiters, internalnorm, alias, verbose,
+        initializealg = SciMLBase.NoInit(), kwargs...,
+    )
+    start = alg.start_index
+    start_cache = SciMLBase.__init(prob, alg.algs[start], args...; init_kwargs...)
+    caches = Vector{Union{Nothing, AbstractNonlinearSolveCache}}(nothing, length(alg.algs))
+    caches[start] = start_cache
+    reinit_seeds = if seed isa Array
+        fill!(Vector{NTuple{2, Union{Nothing, typeof(seed)}}}(undef, length(caches)), (nothing, nothing))
+    else
+        nothing
+    end
     cache = NonlinearSolvePolyAlgorithmCache(
-        alg.static_length, prob,
-        map(alg.algs) do solver
-            # `maxiters` must reach the subcaches: the polyalg's `solve!` runs each
-            # subcache to ITS termination, so a cap kept only at the polyalg level is
-            # silently ignored on the init/solve! path (the one-shot `__solve` path
-            # forwards it to every subsolver, and this must match).
-            SciMLBase.__init(
-                prob, solver, args...;
-                stats, maxtime, maxiters, internalnorm, alias, verbose,
-                initializealg = SciMLBase.NoInit(), kwargs...
-            )
-        end,
-        alg, -1, alg.start_index, 0, false, alg.start_index, false, 0, u0, prob.p,
+        alg.static_length, prob, caches, start_cache, alg, args, init_kwargs, (), (;), reinit_seeds,
+        -1, start, 0, false, false, start, false, 0, false, seed, prob.p, seed,
         stats, 0.0, maxtime,
         ReturnCode.Default, false, maxiters, internalnorm,
-        u0, u0_aliased, alias_u0, initializealg, verbose
+        u0, alias_u0, initializealg, verbose
     )
     if initialize_before_cache
         success || (cache.retcode = ReturnCode.InitialFailure)
@@ -338,77 +457,54 @@ function SciMLBase.__init(
     return cache
 end
 
-@generated function InternalAPI.step!(
+function InternalAPI.step!(
         cache::NonlinearSolvePolyAlgorithmCache{Val{N}}, args...; kwargs...
     ) where {N}
-    calls = []
-    cache_syms = [gensym("cache") for i in 1:N]
-    for i in 1:N
-        push!(
-            calls,
-            quote
-                $(cache_syms[i]) = cache.caches[$(i)]
-                if $(i) == cache.current
-                    InternalAPI.step!($(cache_syms[i]), args...; kwargs...)
-                    $(cache_syms[i]).nsteps += 1
-                    if !NonlinearSolveBase.not_terminated($(cache_syms[i]))
-                        # If a NonlinearLeastSquaresProblem StalledSuccess, try the next
-                        # solver to see if you get a lower residual
-                        if SciMLBase.successful_retcode($(cache_syms[i]).retcode) &&
-                                $(cache_syms[i]).retcode != ReturnCode.StalledSuccess
-                            cache.best = $(i)
-                            cache.force_stop = true
-                            cache.retcode = $(cache_syms[i]).retcode
-                        elseif cache.wrapped && $(i + 1) ≥ cache.start_current
-                            # a wrapped-around ladder stops where the original
-                            # (retained) start already ran; every subalgorithm has
-                            # now been attempted
-                            minfu, idx = findmin_caches(cache.prob, cache.caches)
-                            cache.best = idx
-                            cache.retcode = cache.caches[idx].retcode
-                            cache.force_stop = true
-                        else
-                            cache.current = $(i + 1)
-                            $(
-                                i == N ? :(nothing) : quote
-                                        if cache.retain_best
-                                            deferred_subcache_reinit!(
-                                                cache, cache.caches[$(i + 1)]
-                                            )
-                                    end
-                                    end
-                            )
-                        end
-                    end
-                    return
-                end
-            end
-        )
+    i = cache.current
+    if i == cache.alg.start_index
+        step_polyalg_child!(cache, cache.start_cache, i, N, args...; kwargs...)
+    elseif 1 ≤ i ≤ N
+        step_polyalg_child!(cache, polyalg_subcache!(cache, i), i, N, args...; kwargs...)
     end
+    return nothing
+end
 
-    push!(
-        calls, quote
-            if !(1 ≤ cache.current ≤ length(cache.caches))
-                if cache.retain_best && !cache.wrapped &&
-                        cache.start_current > cache.alg.start_index
-                    # retention started the ladder mid-way; wrap around to the
-                    # skipped cheaper subalgorithms (never below the algorithm's own
-                    # `start_index`) before giving up
-                    cache.wrapped = true
-                    cache.current = cache.alg.start_index
-                    deferred_subcache_reinit!(cache, cache.caches[cache.current])
-                    return
-                end
-                minfu, idx = findmin_caches(cache.prob, cache.caches)
-                cache.best = idx
-                cache.retcode = cache.caches[idx].retcode
-                cache.force_stop = true
-                return
-            end
+@inline function step_polyalg_child!(cache, child::C, i, last, args...; kwargs...) where {C}
+    cache.stage_prepared = true
+    InternalAPI.step!(child, args...; kwargs...)
+    child.nsteps += 1
+    if !NonlinearSolveBase.not_terminated(child)
+        # If a NonlinearLeastSquaresProblem StalledSuccess, try the next
+        # solver to see if you get a lower residual
+        if SciMLBase.successful_retcode(child.retcode) && child.retcode != ReturnCode.StalledSuccess
+            cache.best = i
+            cache.force_stop = true
+            cache.retcode = child.retcode
+        else
+            advance_polyalg_step!(cache, i + 1, last)
         end
-    )
+    end
+    return nothing
+end
 
-    return Expr(:block, calls...)
+function advance_polyalg_step!(cache, next, last)
+    if next > last && cache.retain_best && !cache.wrapped &&
+            cache.start_current > cache.alg.start_index
+        cache.wrapped = true
+        next = cache.alg.start_index
+    end
+    if next > last || (cache.wrapped && next ≥ cache.start_current)
+        caches = getfield(cache, :caches)
+        _, idx = findmin_caches(cache.prob, caches, cache.alg.start_index)
+        cache.current = cache.best = idx
+        cache.retcode = caches[idx].retcode
+        cache.force_stop = true
+    else
+        prepare_polyalg_subcache!(cache, next)
+        cache.current = next
+        cache.stage_prepared = true
+    end
+    return nothing
 end
 
 # `original` is determined by runtime polyalg branch choice, so we deliberately
@@ -444,9 +540,10 @@ function build_solution_less_specialize(
     )
 end
 
-function findmin_caches(prob::AbstractNonlinearProblem, caches)
-    resids = map(caches) do cache
-        cache === nothing && return nothing
+function findmin_caches(prob::AbstractNonlinearProblem, caches, start = 1)
+    resids = map(eachindex(caches)) do i
+        cache = caches[i]
+        (i < start || cache === nothing) && return nothing
         return NonlinearSolveBase.get_fu(cache)
     end
     return findmin_resids(prob, resids)

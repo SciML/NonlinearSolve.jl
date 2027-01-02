@@ -46,6 +46,8 @@ examples include [`Broyden`](@ref)'s Method.
     inverse_linsolve
 end
 
+NonlinearSolveBase.shares_polyalg_stats(::QuasiNewtonAlgorithm) = true
+
 function QuasiNewtonAlgorithm(
         linesearch, trustregion, descent, update_rule, reinit_rule, initialization,
         max_resets, max_shrink_times, concrete_jac, name
@@ -132,6 +134,9 @@ end
 function NonlinearSolveBase.get_reltol(cache::QuasiNewtonCache)
     return NonlinearSolveBase.get_reltol(cache.termination_cache)
 end
+
+NonlinearSolveBase.copies_polyalg_restart_seed(cache::QuasiNewtonCache) =
+    SciMLBase.isinplace(cache)
 
 function InternalAPI.reinit_self!(
         cache::QuasiNewtonCache, args...; p = cache.p, u0 = cache.u,

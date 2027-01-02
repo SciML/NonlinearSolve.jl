@@ -31,4 +31,5 @@ jobs:
     with:
       group-env-name: NONLINEARSOLVE_TEST_GROUP
       check-bounds: auto
+      coverage-directories: "src,ext,lib/NonlinearSolveBase/src"
     secrets: "inherit"

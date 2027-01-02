@@ -1,6 +1,56 @@
 using NonlinearSolve, NonlinearSolveBase, SciMLBase, StaticArrays, SparseArrays
 using LinearSolve, SciMLOperators, LinearAlgebra, ForwardDiff
 
+@testset "Aliased reflective stage keeps its prepared boundary start" begin
+    p = sqrt(eps(Float64))
+    f(u, p) = u ./ p .- 1
+    reflective = TrustRegionReflective()
+    alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = true)
+    prob = NonlinearProblem(f, [0.0], p; lb = [0.0], ub = [1.0])
+    direct = solve!(init(prob, reflective))
+    @test direct.retcode == ReturnCode.Success
+    @test direct.u == [p]
+    @test direct.resid == f(direct.u, p)
+
+    alg = NonlinearSolvePolyAlgorithm((reflective, reflective))
+    @testset for use_steps in (false, true)
+        cache = init(prob, alg; alias)
+        for restart in (false, true)
+            restart && reinit!(cache, [0.0]; p)
+            @test NonlinearSolveBase.get_u(cache) == direct.u
+            @test NonlinearSolveBase.get_fu(cache) == direct.resid
+            if use_steps
+                step!(cache)
+                @test cache.retcode == direct.retcode
+                @test NonlinearSolveBase.get_u(cache) == direct.u
+                @test NonlinearSolveBase.get_fu(cache) == direct.resid
+            end
+            sol = solve!(cache)
+            @test sol.retcode == direct.retcode
+            @test sol.u === prob.u0
+            @test sol.u == direct.u
+            @test sol.resid == f(sol.u, p) == direct.resid
+        end
+        prob.u0[1] = 0.0
+    end
+end
+
+@testset "Rejected reflective restart preserves the aliased solution" begin
+    f(u, p) = u .- p
+    p = 0.2
+    prob = NonlinearProblem(f, [0.5], p; lb = [0.0], ub = [1.0])
+    alg = NonlinearSolvePolyAlgorithm((TrustRegionReflective(),))
+    alias = SciMLBase.NonlinearAliasSpecifier(; alias_u0 = true)
+    cache = init(prob, alg; alias)
+    @test solve!(cache).u ≈ [p]
+    @test_throws ArgumentError reinit!(cache, [2.0])
+    sol = solve!(cache)
+    @test sol.u === prob.u0
+    @test sol.u ≈ [p]
+    @test sol.resid == f(sol.u, p)
+    @test sol.retcode == ReturnCode.Success
+end
+
 @testset "Bounded defaults preserve physical coordinates" begin
     for constructor in (NonlinearProblem, NonlinearLeastSquaresProblem),
             u0 in (0.0, [0.0, 1.0], @SVector([0.0, 1.0]), zeros(2, 2), Float32[0, 1])

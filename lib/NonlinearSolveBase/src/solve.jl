@@ -468,15 +468,56 @@ end
     return SciMLBase.successful_retcode(_solve_result_retcode(result))
 end
 
-@generated function CommonSolve.solve!(cache::NonlinearSolvePolyAlgorithmCache{Val{N}}) where {N}
+function CommonSolve.solve!(cache::NonlinearSolvePolyAlgorithmCache)
+    if cache.current == cache.alg.start_index && cache.retcode != ReturnCode.InitialFailure
+        child = cache.start_cache
+        sol = CommonSolve.solve!(child)
+        if SciMLBase.successful_retcode(sol) && sol.retcode != ReturnCode.StalledSuccess
+            return successful_polyalg_solution!(cache, child, sol)
+        end
+        return solve_polyalg_fallback!(cache, sol)
+    end
+    return solve_polyalg_fallback!(cache, nothing)
+end
+
+"""
+    shares_polyalg_stats(alg) -> Bool
+
+Whether a polyalgorithm rung always returns the same `NLStats` object passed to
+its cache initializer. The default is `false`, so a custom rung's solution supplies
+its own stats, which may be `nothing`.
+"""
+shares_polyalg_stats(::AbstractNonlinearAlgorithm) = false
+
+@inline function successful_polyalg_solution!(cache, child, sol, stats = sol.stats)
+    cache.best = cache.current
+    u = if cache.alias_u0
+        copyto!(cache.u0, sol.u)
+        snapshot_polyalg_u0!(cache, cache.u0)
+        cache.u0
+    else
+        sol.u
+    end
+    return build_solution_less_specialize(
+        cache.prob, cache.alg, u::typeof(cache.u0),
+        get_fu(child)::typeof(get_fu(cache.start_cache));
+        retcode = sol.retcode::ReturnCode.T, stats,
+        original = sol, trace = sol.trace::typeof(get_trace(cache.start_cache)),
+        cache.alg.store_original
+    )
+end
+
+@noinline @generated function solve_polyalg_fallback!(
+        cache::NonlinearSolvePolyAlgorithmCache{Val{N}}, start_sol
+    ) where {N}
     calls = [
         quote
             1 ≤ cache.current ≤ $(N) || error("Current choices shouldn't get here!")
             # Compute concrete types from the cache to help inference on Julia 1.10
             # where the compiler can't track them across branches.
             _uType = typeof(cache.u0)
-            _fuType = typeof(NonlinearSolveBase.get_fu(cache.caches[1]))
-            _traceType = typeof(cache.caches[1].trace)
+            _fuType = typeof(NonlinearSolveBase.get_fu(cache.start_cache))
+            _traceType = typeof(get_trace(cache.start_cache))
         end,
     ]
 
@@ -496,7 +537,7 @@ end
                     cache.prob, cache.alg, u,
                     $(Utils.evaluate_f)(cache.prob, u)::_fuType;
                     cache.retcode, cache.stats,
-                    trace = (cache.caches[1].trace::_traceType),
+                    trace = (get_trace(cache.start_cache)::_traceType),
                     cache.alg.store_original
                 )
             end
@@ -504,47 +545,35 @@ end
     )
 
     # The per-subalgorithm attempt body, shared by the normal in-order pass and the
-    # retention wrap-around pass below (`cache_syms[i]` is assigned unconditionally in
-    # the first pass, and a given `i` runs in at most one of the two passes, so the
-    # `sol`/`u_result` symbols can be shared).
+    # retention wrap-around pass below.
     attempt_block = i -> quote
-        if cache.retain_best && $(i) != cache.start_current
-            # a `retain_best` reinit! only reinitialized the starting subcache;
-            # escalation freshens each further subcache right before its attempt
-            deferred_subcache_reinit!(cache, $(cache_syms[i]))
+        $(cache_syms[i]), $(sol_syms[i]) = if $(i) == cache.alg.start_index
+            !cache.stage_prepared && cache.defer_reinit && $(i) != cache.start_current &&
+                prepare_polyalg_subcache!(cache, $(i))
+            child = cache.start_cache
+            child, start_sol === nothing ? CommonSolve.solve!(child) : start_sol
+        else
+            child = cache.stage_prepared ? polyalg_subcache!(cache, $(i)) :
+                prepare_polyalg_subcache!(cache, $(i))
+            child, CommonSolve.solve!(child)
         end
-        cache.alias_u0 && copyto!(cache.u0_aliased, cache.u0)
-        $(sol_syms[i]) = CommonSolve.solve!($(cache_syms[i]))
         $(attempted_syms[i]) = true
         if SciMLBase.successful_retcode($(sol_syms[i])) &&
                 $(sol_syms[i]).retcode != ReturnCode.StalledSuccess
-            stats = $(sol_syms[i]).stats
-            cache.best = $(i)
-            if cache.alias_u0
-                copyto!(cache.u0, $(sol_syms[i]).u)
-                $(u_result_syms[i]) = cache.u0::_uType
-            else
-                $(u_result_syms[i]) = $(sol_syms[i]).u::_uType
-            end
-            fu = NonlinearSolveBase.get_fu($(cache_syms[i]))::_fuType
-            return build_solution_less_specialize(
-                cache.prob, cache.alg, $(u_result_syms[i]), fu;
-                retcode = $(sol_syms[i]).retcode, stats,
-                original = $(sol_syms[i]), trace = ($(sol_syms[i]).trace::_traceType),
-                store_original = cache.alg.store_original
-            )
+            stats = shares_polyalg_stats(cache.alg.algs[$(i)]) ? cache.stats : $(sol_syms[i]).stats
+            return successful_polyalg_solution!(cache, $(cache_syms[i]), $(sol_syms[i]), stats)
         elseif cache.alias_u0
             # For safety we need to maintain a copy of the solution
             $(u_result_syms[i]) = copy($(sol_syms[i]).u)
         end
         cache.current = $(i + 1)
+        cache.stage_prepared = false
     end
 
     for i in 1:N
         push!(
             calls,
             quote
-                $(cache_syms[i]) = cache.caches[$(i)]
                 if $(i) == cache.current
                     $(attempt_block(i))
                 end
@@ -567,6 +596,7 @@ end
                     cache.start_current > cache.alg.start_index
                 cache.wrapped = true
                 cache.current = cache.alg.start_index
+                cache.stage_prepared = false
             end
         end
     )
@@ -601,7 +631,7 @@ end
             quote
                 if idx == $(i)
                     u = cache.alias_u0 ? $(u_result_syms[i]) :
-                        NonlinearSolveBase.get_u(cache.caches[$(i)])
+                        NonlinearSolveBase.get_u($(cache_syms[i]))
                 end
             end
         )
@@ -609,12 +639,16 @@ end
     push!(
         calls,
         quote
-            retcode = cache.caches[idx].retcode::ReturnCode.T
+            cache.current = idx
+            cache.stage_prepared = true
+            child = getfield(cache, :caches)[idx]
+            retcode = child.retcode::ReturnCode.T
             if cache.alias_u0
                 copyto!(cache.u0, u)
+                snapshot_polyalg_u0!(cache, cache.u0)
                 u = cache.u0
             end
-            _trace = cache.caches[idx].trace::_traceType
+            _trace = get_trace(child)::_traceType
             return build_solution_less_specialize(
                 cache.prob, cache.alg, u::_uType, fus[idx]::_fuType;
                 retcode, cache.stats, trace = _trace,

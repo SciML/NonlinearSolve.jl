@@ -80,6 +80,13 @@ NonlinearSolveBase.apply_postcondition!!
 NonlinearSolveBase.supports_postcondition
 ```
 
+## Polyalgorithm Caches
+
+```@docs
+NonlinearSolveBase.shares_polyalg_stats
+NonlinearSolveBase.copies_polyalg_restart_seed
+```
+
 ## Descent Directions
 
 ```@docs

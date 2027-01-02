@@ -40,6 +40,8 @@ order of convergence.
     name::Symbol
 end
 
+NonlinearSolveBase.shares_polyalg_stats(::GeneralizedFirstOrderAlgorithm) = true
+
 function GeneralizedFirstOrderAlgorithm(;
         descent, linesearch = missing, trustregion = missing, autodiff = nothing,
         vjp_autodiff = nothing, jvp_autodiff = nothing, max_shrink_times::Int = typemax(Int),
@@ -132,6 +134,9 @@ end
 function NonlinearSolveBase.set_du!(cache::GeneralizedFirstOrderAlgorithmCache, δu)
     return NonlinearSolveBase.set_du!(cache.descent_cache, δu)
 end
+
+NonlinearSolveBase.copies_polyalg_restart_seed(cache::GeneralizedFirstOrderAlgorithmCache) =
+    SciMLBase.isinplace(cache)
 
 function InternalAPI.reinit_self!(
         cache::GeneralizedFirstOrderAlgorithmCache, args...; p = cache.p, u0 = cache.u,

@@ -18,6 +18,9 @@ good choice. It is a polyalgorithm that attempts to use a fast algorithm ([`Klem
 [`TrustRegion`](@ref). For basic problems this will be very fast, for harder problems it
 will make sure to work.
 
+When using `init` with a [`NonlinearSolvePolyAlgorithm`](@ref), fallback caches are built
+on demand. Errors from initializing a fallback can surface when `solve!` or `step!` reaches it.
+
 If one is looking for more robustness then [`RobustMultiNewton`](@ref) is a good choice. It
 attempts a set of the most robust methods in succession and only fails if all of the methods
 fail to converge. Additionally,
