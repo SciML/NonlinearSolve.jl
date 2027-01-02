@@ -117,6 +117,34 @@ run_tests(;
                 @test cache.retcode == SciMLBase.ReturnCode.Stalled
             end
 
+            @testset "patience check compares max against min_max_factor * min" begin
+                mode = NonlinearSolveBase.AbsNormSafeBestTerminationMode(
+                    Base.Fix1(maximum, abs); patience_steps = 5,
+                    patience_objective_multiplier = 3, min_max_factor = 1.3
+                )
+                prob = SciMLBase.NonlinearProblem((u, p) -> u, [1.0])
+                # Decreasing residual that enters (criteria, 3 * criteria] after patience_steps
+                # must not be flagged as stalled.
+                cache = SciMLBase.init(
+                    prob, mode, [1.0], [1.0]; abstol = 1.0e-3, reltol = 1.0e-3
+                )
+                for r in (1.0, 0.5, 0.25, 0.1, 0.02, 0.002)
+                    @test !cache([r], [r], [r + 0.01])
+                    @test cache.retcode != SciMLBase.ReturnCode.Stalled
+                end
+
+                # Flat residual within min_max_factor inside (criteria, 3 * criteria] must stall.
+                cache_flat = SciMLBase.init(
+                    prob, mode, [0.002], [1.0]; abstol = 1.0e-3, reltol = 1.0e-3
+                )
+                terminated = false
+                for _ in 1:6
+                    terminated = cache_flat([0.002], [1.0], [1.0])
+                end
+                @test terminated
+                @test cache_flat.retcode == SciMLBase.ReturnCode.Stalled
+            end
+
             @testset "protective_threshold measures against the initial residual" begin
                 mode = NonlinearSolveBase.AbsNormSafeTerminationMode(
                     Base.Fix1(maximum, abs); protective_threshold = 1.0
@@ -263,6 +291,21 @@ run_tests(;
             @test outp === adp
         end
 
+        @safetestset "AutoSpecialize preparation preserves explicit ForwardDiff tags" begin
+            using ADTypes, DifferentiationInterface, ForwardDiff, NonlinearSolveBase, SciMLBase
+
+            resid!(r, u, p) = (r .= u .^ 2 .- p; nothing)
+            prob = NonlinearProblem(resid!, ones(2), [4.0, 9.0])
+            ad = AutoForwardDiff(; tag = ForwardDiff.Tag(identity, Float64))
+            prepared, prepared_ad = NonlinearSolveBase.prepare_autospecialized_problem(
+                prob, ad, true
+            )
+            @test prepared_ad === ad
+            @test DifferentiationInterface.jacobian(
+                (r, u) -> prepared.f(r, u, prepared.p), zeros(2), prepared_ad, ones(2)
+            ) == [2.0 0.0; 0.0 2.0]
+        end
+
         @safetestset "AutoDePSpecialize opaque-p" include("autodepspecialize.jl")
 
         @safetestset "AutoDespecialize dynamic-p" include("autodespecialize.jl")
@@ -311,6 +354,13 @@ run_tests(;
             @test NonlinearSolveBase.is_fw_wrapped(
                 NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_3d)
             )
+
+            # Solver buffers are not `typeof(u0)` — must NOT wrap: a view state is
+            # copied into an `Array`, and the residual is allocated from `resid_prototype`.
+            prob_view = NonlinearProblem(f3, view([1.0, 2.0, 3.0], 1:2), [0.5, 0.25])
+            @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_view) === f3.f
+            prob_mixed = NonlinearLeastSquaresProblem(f, Float32[1, 2], [0.5, 0.25])
+            @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_mixed) === f.f
         end
 
         @safetestset "maybe_wrap_nonlinear_f rebuilds a pre-wrapped f whose signatures do not match u0" begin
@@ -319,6 +369,10 @@ run_tests(;
             # types the wrapper must not be reused as-is: it is rebuilt for a new value
             # eltype, and dropped in favour of the raw callable for an outer-AD Dual eltype.
             using NonlinearSolveBase, SciMLBase, ForwardDiff
+
+            if isdefined(Base, :ispublic)
+                @test Base.ispublic(NonlinearSolveBase, :prepare_autospecialized_problem)
+            end
 
             resid!(du, u, p) = (du .= u .^ 2 .- p.k; nothing)
             DualF = ForwardDiff.Dual{ForwardDiff.Tag{typeof(identity), Float64}, Float64, 1}
@@ -333,6 +387,12 @@ run_tests(;
                     wrapped.f.f, (wrapped.u0, wrapped.u0, wrapped.p)
                 )
                 @test NonlinearSolveBase.maybe_wrap_f(wrapped) === wrapped
+
+                if spec === SciMLBase.AutoSpecialize
+                    f_matrix = SciMLBase.remake(wrapped.f; resid_prototype = zeros(2, 1))
+                    prob_matrix = NonlinearLeastSquaresProblem(f_matrix, wrapped.u0, wrapped.p)
+                    @test NonlinearSolveBase.maybe_wrap_nonlinear_f(prob_matrix) === resid!
+                end
 
                 # Different value eltype: the old wrapper has no signature, a new one is built.
                 u0 = Float32[1, 2]

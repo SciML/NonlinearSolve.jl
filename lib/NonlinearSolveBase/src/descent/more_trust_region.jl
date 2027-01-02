@@ -551,7 +551,7 @@ end
 # inside, everything is concrete and the per-λ sweep stays allocation-free.
 # `cache.λ` is written in place and only `got_step` is returned.
 function _more_lmpar_λloop!(
-        cache, ws::_MoreLmparWorkspace{T}, Jᵀfu, dtd, idx1, trust_region
+        cache, ws::_MoreLmparWorkspace{T}, Jᵀfu, dtd, idx1, gn_outside, trust_region
     ) where {T}
     Δ = T(trust_region)
     if dtd === nothing
@@ -581,7 +581,7 @@ function _more_lmpar_λloop!(
     cache.λ = λ
     qtb = idx1 ? ws.qtbf : ws.qtbf2
     got_step = false
-    pos_bound = l > zero(l)
+    pos_bound = gn_outside || l > zero(l)
     ϕ_prev, λ_prev = zero(λ), λ
     for i in 1:cache.maxiters
         if !_more_lmpar_qrsolv!(ws, qtb, ws.wout, λ, dtd) || !_all_finite(ws.wout)
@@ -774,7 +774,7 @@ end
 # (and the scalar setup) behind a barrier narrows `dtd` to its runtime type, which
 # keeps `λ_of_p` (and so the `extras` NamedTuple fields) concretely inferred.
 function _more_generic_λloop!(
-        cache, lincache, J_, Jᵀfu, fu, u, dtd, idx1, trust_region, kwargs
+        cache, lincache, J_, Jᵀfu, fu, u, dtd, idx1, gn_outside, trust_region, kwargs
     )
     T = promote_type(eltype(u), eltype(fu))
     Δ = T(trust_region)
@@ -810,7 +810,7 @@ function _more_generic_λloop!(
     uλ = max(uλ, λ)
     cache.λ = λ
     got_step = false
-    pos_bound = l > zero(l)
+    pos_bound = gn_outside || l > zero(l)
     ϕ_prev, λ_prev = zero(λ), λ
     for i in 1:cache.maxiters
         linres = _more_damped_solve(cache, lincache, J_, Jᵀfu, fu, λ, u, kwargs)
@@ -1539,16 +1539,18 @@ function InternalAPI.solve!(
     # Moré's safeguarded Newton iteration on the damping parameter (MINPACK `lmpar`):
     # λ* ∈ (0, u₀] with u₀ = ‖D⁻¹ Jᵀfu‖ / Δ, since ‖D δu(λ)‖ ≤ ‖D⁻¹ Jᵀfu‖ / λ.
     # Both loops leave λ* in `cache.λ` and return whether a step was produced.
+    # A finite Gauss-Newton norm above Δ supplies a positive residual at λ = 0.
+    gn_outside = isfinite(gn_norm) && gn_norm > Δ
     @static_timeit cache.timer "more iteration" begin
         got_step = if (lincache = cache.lincache) isa _MoreLmparWorkspace
             if lincache.gram
                 _more_gram_λloop!(cache, lincache, Jᵀfu, fu, dtd, trust_region)
             else
-                _more_lmpar_λloop!(cache, lincache, Jᵀfu, dtd, idx1, trust_region)
+                _more_lmpar_λloop!(cache, lincache, Jᵀfu, dtd, idx1, gn_outside, trust_region)
             end
         else
             _more_generic_λloop!(
-                cache, lincache, J_, Jᵀfu, fu, u, dtd, idx1, trust_region, kwargs
+                cache, lincache, J_, Jᵀfu, fu, u, dtd, idx1, gn_outside, trust_region, kwargs
             )
         end
     end

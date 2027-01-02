@@ -9,7 +9,7 @@ using StaticArraysCore: SArray
 using NonlinearSolveBase: NonlinearSolveBase, is_fw_wrapped, get_raw_f
 using NonlinearSolve: NonlinearSolve, FastLevenbergMarquardtJL
 using SciMLBase: SciMLBase, AbstractNonlinearProblem, ReturnCode
-using Setfield: @set
+using Accessors: @set
 
 const FastLM = FastLevenbergMarquardt
 

@@ -7,7 +7,13 @@ run_qa(
     aqua_kwargs = (;
         stale_deps = (; ignore = [:SciMLJacobianOperators, :NonlinearSolveBase]),
         deps_compat = (; ignore = [:SciMLJacobianOperators, :NonlinearSolveBase]),
-        piracies = (; treat_as_own = [SCCNonlinearSolve.SciMLBase.solve]),
+        # `initialization_alg` is the hook NonlinearSolveBase leaves to its solver packages.
+        piracies = (;
+            treat_as_own = [
+                SCCNonlinearSolve.SciMLBase.solve,
+                SCCNonlinearSolve.NonlinearSolveBase.initialization_alg,
+            ],
+        ),
         ambiguities = (; recursive = false),
     ),
     ei_kwargs = (;

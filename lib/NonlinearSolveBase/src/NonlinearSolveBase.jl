@@ -51,7 +51,7 @@ using SciMLBase: SciMLBase, ReturnCode, AbstractODEIntegrator, AbstractNonlinear
 import SciMLBase: solve, init, __init, __solve, wrap_sol, get_root_indp, isinplace, remake
 
 using SciMLJacobianOperators: JacobianOperator, StatefulJacobianOperator
-using SciMLOperators: AbstractSciMLOperator, IdentityOperator, isconvertible,
+using SciMLOperators: AbstractSciMLOperator, isconvertible,
     update_coefficients!, FunctionOperator, MatrixOperator
 using SciMLLogging: SciMLLogging, @SciMLMessage, @verbosity_specifier,
     AbstractVerbositySpecifier, AbstractVerbosityPreset, MessageLevel,
@@ -61,7 +61,7 @@ using PreallocationTools: FixedSizeDiffCache, get_tmp
 
 using SymbolicIndexingInterface: SymbolicIndexingInterface
 import SciMLStructures
-using Setfield: @set!, @set
+using Accessors: @reset, @set
 
 using LinearAlgebra: LinearAlgebra, BLAS, Diagonal, Symmetric, norm, ldiv!, diag,
     diagind, mul!
@@ -152,6 +152,7 @@ include("forward_diff.jl")
 @compat(public, (residual_only_termination_mode, trace_is_active))
 @compat(public, (NonlinearSolveNoInitCache,))
 @compat(public, (get_concrete_problem, initialization_alg))
+@compat(public, (prepare_autospecialized_problem,))
 @compat(public, (solve_call,))
 @compat(public, (nlls_solve_adjoint_dp,))
 @compat(public, (construct_linear_solver, needs_square_A, needs_concrete_A, get_linear_cache))
