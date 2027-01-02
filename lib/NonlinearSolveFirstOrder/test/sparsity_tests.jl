@@ -2,3 +2,4 @@
 @safetestset "Structured Jacobians" include("sparsity_tests__item2.jl")
 @safetestset "Sparse normal-form LevenbergMarquardt" include("sparsity_tests__item3.jl")
 @safetestset "TrustRegion sparse normal-form" include("sparsity_tests__item4.jl")
+@safetestset "Sparse prototype under ForwardDiff" include("sparsity_tests__item5.jl")

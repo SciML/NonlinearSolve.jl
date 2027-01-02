@@ -120,11 +120,9 @@ function construct_jacobian_cache(
                 DI.jacobian(jacobian_residual_args(f, fu_cache)..., di_extras, autodiff, u, Constant(p))
             end
         else
-            if eltype(f.jac_prototype) <: Bool
-                Utils.safe_similar(f.jac_prototype, promote_type(eltype(fu), eltype(u)))
-            else
-                Utils.safe_similar(f.jac_prototype)
-            end
+            # The prototype gives the structure only. Its eltype can be wrong for `u`, for
+            # example without the duals that an outer ForwardDiff pass puts into `u`.
+            Utils.safe_similar(f.jac_prototype, promote_type(eltype(fu), eltype(u)))
         end
     end
 
