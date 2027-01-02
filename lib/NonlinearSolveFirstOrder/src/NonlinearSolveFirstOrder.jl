@@ -83,9 +83,9 @@ end
 
 @setup_workload begin
     nonlinear_functions = (
-        (NonlinearFunction{false, NoSpecialize}((u, p) -> u .* u .- p), 0.1),
-        (NonlinearFunction{false, NoSpecialize}((u, p) -> u .* u .- p), [0.1]),
-        (NonlinearFunction{true, NoSpecialize}((du, u, p) -> du .= u .* u .- p), [0.1]),
+        (NonlinearFunction{false}((u, p) -> u .* u .- p), 0.1),
+        (NonlinearFunction{false}((u, p) -> u .* u .- p), [0.1]),
+        (NonlinearFunction{true}((du, u, p) -> du .= u .* u .- p), [0.1]),
     )
 
     nonlinear_problems = NonlinearProblem[]
@@ -94,9 +94,9 @@ end
     end
 
     nonlinear_functions = (
-        (NonlinearFunction{false, NoSpecialize}((u, p) -> (u .^ 2 .- p)[1:1]), [0.1, 0.0]),
+        (NonlinearFunction{false}((u, p) -> (u .^ 2 .- p)[1:1]), [0.1, 0.0]),
         (
-            NonlinearFunction{false, NoSpecialize}(
+            NonlinearFunction{false}(
                 (
                     u, p,
                 ) -> vcat(u .* u .- p, u .* u .- p)
@@ -104,13 +104,13 @@ end
             [0.1, 0.1],
         ),
         (
-            NonlinearFunction{true, NoSpecialize}(
+            NonlinearFunction{true}(
                 (du, u, p) -> du[1] = u[1] * u[1] - p, resid_prototype = zeros(1)
             ),
             [0.1, 0.0],
         ),
         (
-            NonlinearFunction{true, NoSpecialize}(
+            NonlinearFunction{true}(
                 (du, u, p) -> du .= vcat(u .* u .- p, u .* u .- p), resid_prototype = zeros(4)
             ),
             [0.1, 0.1],
@@ -149,12 +149,12 @@ end
         @sync begin
             for prob in nonlinear_problems, alg in nlp_algs
 
-                Threads.@spawn CommonSolve.solve(prob, alg; abstol = 1.0e-2, verbose = false)
+                Threads.@spawn CommonSolve.solve(prob, alg; abstol = 1.0e-2)
             end
 
             for prob in nlls_problems, alg in nlls_algs
 
-                Threads.@spawn CommonSolve.solve(prob, alg; abstol = 1.0e-2, verbose = false)
+                Threads.@spawn CommonSolve.solve(prob, alg; abstol = 1.0e-2)
             end
         end
     end
