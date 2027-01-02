@@ -116,20 +116,20 @@ end
 end
 
 function _matvec_skip_zero(A::AbstractMatrix, v::AbstractVector)
-    m, n = size(A)
+    m = size(A, 1)
     E_z = _is_concrete_num_type(eltype(A)) ? eltype(A) : Float64
     out = Vector{Number}(undef, m)
-    for i in 1:m
+    for (oi, i) in enumerate(axes(A, 1))
         acc = nothing
-        for k in 1:n
+        for (k, vk_i) in zip(axes(A, 2), eachindex(v))
             aik = A[i, k]
-            vk = v[k]
+            vk = v[vk_i]
             if !iszero(aik) && !iszero(vk)
                 prod = aik * vk
                 acc = acc === nothing ? prod : acc + prod
             end
         end
-        out[i] = acc === nothing ? zero(E_z) : acc
+        out[oi] = acc === nothing ? zero(E_z) : acc
     end
     return out
 end
@@ -173,11 +173,18 @@ function _apply_u0_kernel_partials_mat(Jᵤ, z, d::Dual{T, V, N}, u0, u0_cols) w
         end
         corr = if !_is_concrete_num_type(eltype(cj))
             Jᵤ_c = _matvec_skip_zero(Jᵤ, cj)
+            cj_first = firstindex(cj)
             if all(iszero, Jᵤ_c)
-                reshape(cj, :, 1)
+                reshape(Number[cj[cj_first + i - 1] for i in 1:rows], :, 1)
             else
                 proj = _solve_abstract_col(Jᵤ, Jᵤ_c)
-                reshape(Number[iszero(proj[i]) ? cj[i] : cj[i] - proj[i] for i in 1:rows], :, 1)
+                reshape(
+                    Number[
+                        iszero(proj[i]) ? cj[cj_first + i - 1] : cj[cj_first + i - 1] - proj[i]
+                            for i in 1:rows
+                    ],
+                    :, 1,
+                )
             end
         else
             Jᵤ_U0 = Jᵤ_j * cj_mat

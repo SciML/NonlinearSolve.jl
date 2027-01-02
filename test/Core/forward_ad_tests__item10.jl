@@ -4244,7 +4244,7 @@ Base.size(v::_ZeroBasedVecR66) = size(v.data)
 Base.axes(v::_ZeroBasedVecR66) = (0:(length(v.data) - 1),)
 Base.getindex(v::_ZeroBasedVecR66, i::Int) = v.data[i + 1]
 Base.setindex!(v::_ZeroBasedVecR66, x, i::Int) = (v.data[i + 1] = x; v)
-Base.IndexStyle(::Type{<:_ZeroBasedVecR66}) = IndexLinear()
+Base.IndexStyle(::Type{<:_ZeroBasedVecR66}) = IndexCartesian()
 Base.map(f, v::_ZeroBasedVecR66) = _ZeroBasedVecR66(map(f, v.data))
 
 @testset "R66 regressions" begin
@@ -4356,4 +4356,227 @@ Base.map(f, v::_ZeroBasedVecR66) = _ZeroBasedVecR66(map(f, v.data))
     @test eltype(tc66) === ForwardDiff.Dual{:r66_f4, Float64, 1}
     @test ForwardDiff.value(tc66[0]) == 2.0 && ForwardDiff.partials(tc66[0], 1) == 0.0
     @test ForwardDiff.value(tc66[1]) == 1.0 && ForwardDiff.partials(tc66[1], 1) == 1.0
+end
+
+struct _ReproSciMLPrimalR67
+    x::Float64
+end
+SciMLStructures.isscimlstructure(::_ReproSciMLPrimalR67) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_ReproSciMLPrimalR67) = (
+    [p.x], v -> _ReproSciMLPrimalR67(v[1]), false,
+)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::_ReproSciMLPrimalR67, v) =
+    _ReproSciMLPrimalR67(v[1])
+
+struct _ReproSciMLDualR67{T}
+    x::T
+end
+SciMLStructures.isscimlstructure(::_ReproSciMLDualR67) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, p::_ReproSciMLDualR67) = (
+    [p.x], v -> _ReproSciMLDualR67(v[1]), false,
+)
+SciMLStructures.replace(::SciMLStructures.Tunable, p::_ReproSciMLDualR67, v) =
+    _ReproSciMLDualR67(v[1])
+
+mutable struct _R67CycMixed{T}
+    a::T
+    c::Any
+    self::Any
+end
+SciMLStructures.isscimlstructure(::_R67CycMixed) = true
+SciMLStructures.canonicalize(::SciMLStructures.Tunable, s::_R67CycMixed) = (
+    [s.a], y -> _R67CycMixed(y[1], s.c, s.self), false,
+)
+SciMLStructures.replace(::SciMLStructures.Tunable, s::_R67CycMixed, y) =
+    _R67CycMixed(y[1], s.c, s.self)
+SciMLStructures.canonicalize(::SciMLStructures.Discrete, s::_R67CycMixed) = (
+    Any[s.c, s.self], y -> _R67CycMixed(s.a, y[1], y[2]), false,
+)
+SciMLStructures.replace(::SciMLStructures.Discrete, s::_R67CycMixed, y) =
+    _R67CycMixed(s.a, y[1], y[2])
+
+@testset "R67 regressions" begin
+    FDExt_r67 = Base.get_extension(NonlinearSolveBase, :NonlinearSolveBaseForwardDiffExt)
+
+    # P1-1a: reinit! with concrete Float64 u0 on non-concrete Dual u0 cache
+    Dnc67 = ForwardDiff.Dual{:r67_f1a, Union{Float32, Float64}, 1}
+    u0_67 = Dnc67[Dnc67(1.5, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,)))]
+    dp_67 = Dnc67(4.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,)))
+    c67_1a = init(NonlinearProblem{false}((u, p) -> [u[1]^2 - p.a], u0_67, (; a = dp_67)), NewtonRaphson())
+    reinit!(c67_1a, [2.5]; p = (; a = Dnc67(9.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,)))))
+    s67_1a = solve!(c67_1a)
+    @test SciMLBase.successful_retcode(s67_1a)
+    @test ForwardDiff.value(s67_1a.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s67_1a.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    # P1-1b & P1-1c: reinit! lifting Float64 / Vector{Float64} into Complex{Union{Float32, Float64}}
+    CU67 = Complex{Union{Float32, Float64}}
+    d4_67 = ForwardDiff.Dual{:r67_f1b}(4.0, 1.0)
+    c67_1b = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p.a - real(p.b)], [1.5], (; a = d4_67, b = CU67(1.0, 0.0))
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c67_1b; p = (; a = d4_67, b = 5.0))
+    s67_1b = solve!(c67_1b)
+    @test SciMLBase.successful_retcode(s67_1b)
+    @test ForwardDiff.value(s67_1b.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s67_1b.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    c67_1c = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p.a - real(p.b[1])], [1.5], (; a = d4_67, b = CU67[CU67(1.0, 0.0)])
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c67_1c; p = (; a = d4_67, b = [5.0]))
+    s67_1c = solve!(c67_1c)
+    @test SciMLBase.successful_retcode(s67_1c)
+    @test ForwardDiff.value(s67_1c.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s67_1c.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    c67_1d = init(
+        NonlinearProblem{false}(
+            (u, p) -> [u[1]^2 - p.a - (isempty(p.b) ? 0.0 : real(p.b[1]))],
+            [1.5],
+            (; a = d4_67, b = CU67[]),
+        ),
+        NewtonRaphson(),
+    )
+    reinit!(c67_1d; p = (; a = d4_67, b = [5.0]))
+    s67_1d = solve!(c67_1d)
+    @test SciMLBase.successful_retcode(s67_1d)
+    @test ForwardDiff.value(s67_1d.u[1]) ≈ 3.0 atol = 1.0e-10
+
+    # P1-2: _lift_compatible checks Dual, Complex{<:Dual}, and SciMLStructures compatibility
+    D0_67 = ForwardDiff.Dual{:r67_f2a, Float64, 0}
+    D1_67 = ForwardDiff.Dual{:r67_f2a, Float64, 1}
+    p0_2a = Dict{Symbol, Any}(:a => D0_67(1.0), :b => D1_67(3.0, ForwardDiff.Partials((1.0,))))
+    c67_2a = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[:a] - p[:b]], [1.5], p0_2a), NewtonRaphson()
+    )
+    reinit!(c67_2a; p = Dict{Symbol, Any}(:a => D1_67(7.0, ForwardDiff.Partials((1.0,))), :b => D0_67(2.0)))
+    s67_2a = solve!(c67_2a)
+    @test SciMLBase.successful_retcode(s67_2a)
+    @test ForwardDiff.value(s67_2a.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s67_2a.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    Ti67 = typeof(ForwardDiff.Tag(sin, Float64))
+    To67 = typeof(ForwardDiff.Tag(cos, ForwardDiff.Dual{Ti67, Float64, 1}))
+    Di67 = ForwardDiff.Dual{Ti67, Float64, 1}
+    Do_s67 = ForwardDiff.Dual{To67, Float64, 1}
+    Do_n67 = ForwardDiff.Dual{To67, Di67, 1}
+    p0_2b = Dict{Symbol, Any}(
+        :a => Do_s67(1.0, ForwardDiff.Partials((1.0,))),
+        :b => Do_n67(
+            Di67(3.0, ForwardDiff.Partials((1.0,))),
+            ForwardDiff.Partials((Di67(0.0, ForwardDiff.Partials((0.0,))),)),
+        ),
+    )
+    c67_2b = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[:a] - p[:b]], [1.5], p0_2b), NewtonRaphson()
+    )
+    reinit!(
+        c67_2b;
+        p = Dict{Symbol, Any}(
+            :a => Do_n67(
+                Di67(7.0, ForwardDiff.Partials((1.0,))),
+                ForwardDiff.Partials((Di67(0.0, ForwardDiff.Partials((0.0,))),)),
+            ),
+            :b => Do_s67(2.0, ForwardDiff.Partials((1.0,))),
+        ),
+    )
+    s67_2b = solve!(c67_2b)
+    @test SciMLBase.successful_retcode(s67_2b)
+    @test ForwardDiff.value(ForwardDiff.value(s67_2b.u[1])) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.value(s67_2b.u[1]), 1) ≈ 1 / 6 atol = 1.0e-10
+
+    D1c_67 = ForwardDiff.Dual{:r67_f2c, Float64, 1}
+    p0_2c = Dict{Symbol, Any}(
+        :a => _ReproSciMLDualR67(D1c_67(3.0, ForwardDiff.Partials((1.0,)))),
+        :b => _ReproSciMLPrimalR67(1.0),
+    )
+    c67_2c = init(
+        NonlinearProblem{false}((u, p) -> [u[1]^2 - p[:a].x - p[:b].x], [1.5], p0_2c), NewtonRaphson()
+    )
+    reinit!(
+        c67_2c;
+        p = Dict{Symbol, Any}(
+            :a => _ReproSciMLPrimalR67(2.0),
+            :b => _ReproSciMLDualR67(D1c_67(7.0, ForwardDiff.Partials((1.0,)))),
+        ),
+    )
+    s67_2c = solve!(c67_2c)
+    @test SciMLBase.successful_retcode(s67_2c)
+    @test ForwardDiff.value(s67_2c.u[1]) ≈ 3.0 atol = 1.0e-10
+    @test ForwardDiff.partials(s67_2c.u[1], 1) ≈ 1 / 6 atol = 1.0e-10
+
+    Dnc_t67 = ForwardDiff.Dual{Ti67, Union{Float32, Float64}, 1}
+    @test FDExt_r67._lift_compatible(
+        Dnc_t67(1.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,))),
+        Di67(2.0, ForwardDiff.Partials((1.0,))),
+    )
+
+    # P1-3: _matvec_skip_zero & _apply_u0_kernel_partials_mat with non-1-based residual vector
+    Da67 = ForwardDiff.Dual{:r67_f3_a, Float64, 1}
+    Db67 = ForwardDiff.Dual{:r67_f3_b, Float64, 1}
+    p0_3 = ForwardDiff.Dual{:r67_f3_o}(4.0, 1.0)
+    f67_3(u, p) = p isa ForwardDiff.Dual ? _ZeroBasedVecR66(
+            [
+                ForwardDiff.Dual{typeof(p).parameters[1], Real, 1}(
+                    u[1]^2 - ForwardDiff.value(p),
+                    ForwardDiff.Partials{1, Real}((Da67(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.5,))),)),
+                ),
+                ForwardDiff.Dual{typeof(p).parameters[1], Real, 1}(
+                    u[2]^2 - ForwardDiff.value(p),
+                    ForwardDiff.Partials{1, Real}((Db67(-ForwardDiff.partials(p, 1), ForwardDiff.Partials((0.25,))),)),
+                ),
+            ]
+        ) : [u[1]^2 - p, u[2]^2 - p]
+    s67_3 = solve(NonlinearProblem{false}(f67_3, [1.5, 1.5], p0_3), NewtonRaphson())
+    @test SciMLBase.successful_retcode(s67_3)
+    @test ForwardDiff.value(s67_3.u[1]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(s67_3.u[2]) ≈ 2.0 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s67_3.u[1], 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s67_3.u[1], 1), 1) ≈ -0.125 atol = 1.0e-10
+    @test ForwardDiff.value(ForwardDiff.partials(s67_3.u[2], 1)) ≈ 0.25 atol = 1.0e-10
+    @test ForwardDiff.partials(ForwardDiff.partials(s67_3.u[2], 1), 1) ≈ -0.0625 atol = 1.0e-10
+
+    zv_u0 = _ZeroBasedVecR66(Real[Da67(1.0, ForwardDiff.Partials((0.5,))), Db67(2.0, ForwardDiff.Partials((0.25,)))])
+    kp67 = FDExt_r67._apply_u0_kernel_partials_mat(
+        [0.0 0.0; 0.0 0.0], zeros(2, 1), p0_3, [1.0, 1.0], (zv_u0,)
+    )
+    @test size(kp67) == (2, 1)
+    @test kp67[1, 1] == -Da67(1.0, ForwardDiff.Partials((0.5,)))
+    @test kp67[2, 1] == -Db67(2.0, ForwardDiff.Partials((0.25,)))
+
+    # P1-4: _materialize_zero / _materialize_one on Union of non-concrete Duals
+    T3_67 = typeof(ForwardDiff.Tag(tan, ForwardDiff.Dual{To67, Float64, 1}))
+    D1u_67 = ForwardDiff.Dual{Ti67, Union{Float32, Float64}, 1}
+    D2u_67 = ForwardDiff.Dual{To67, Union{Float32, Float64}, 1}
+    U67 = Union{D1u_67, D2u_67}
+    Du67 = ForwardDiff.Dual{T3_67, U67, 1}
+    d1u_67 = D1u_67(4.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0,)))
+    d2u_67 = D2u_67(9.0f0, ForwardDiff.Partials{1, Union{Float32, Float64}}((1.0f0,)))
+    du1_67 = Du67(d1u_67, ForwardDiff.Partials{1, U67}((D1u_67(1.0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0,))),)))
+    du2_67 = Du67(d2u_67, ForwardDiff.Partials{1, U67}((D2u_67(1.0f0, ForwardDiff.Partials{1, Union{Float32, Float64}}((0.0f0,))),)))
+    mat67 = FDExt_r67._safe_materialize_array(Diagonal(Du67[du1_67, du2_67]))
+    @test size(mat67) == (2, 2)
+    @test mat67[1, 1] == du1_67 && mat67[2, 2] == du2_67
+    @test mat67[1, 2] isa Du67 && iszero(ForwardDiff.value(ForwardDiff.value(mat67[1, 2])))
+    @test mat67[2, 1] isa Du67 && iszero(ForwardDiff.value(ForwardDiff.value(mat67[2, 1])))
+    ok_mo67, mo67 = FDExt_r67._materialize_one(Du67)
+    @test ok_mo67 && mo67 isa Du67
+    @test ForwardDiff.value(ForwardDiff.value(mo67)) == 1
+
+    # Cyclic SciMLStructures with mixed Discrete buffer Any[1.0, s.self]
+    cyc_t67 = _R67CycMixed(D1c_67(4.0, ForwardDiff.Partials((1.0,))), 1.0, nothing)
+    cyc_t67.self = cyc_t67
+    cyc_pr67 = _R67CycMixed(9.0, 2.0, nothing)
+    cyc_pr67.self = cyc_pr67
+    cyc_bad67 = _R67CycMixed(9.0, D1c_67(2.0, ForwardDiff.Partials((1.0,))), nothing)
+    cyc_bad67.self = cyc_bad67
+    @test FDExt_r67._lift_compatible(cyc_t67, cyc_pr67)
+    @test !FDExt_r67._lift_compatible(cyc_t67, cyc_bad67)
 end

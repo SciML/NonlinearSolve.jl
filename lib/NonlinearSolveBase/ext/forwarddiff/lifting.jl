@@ -792,13 +792,13 @@ function _materialize_zero(::Type{E}) where {E}
     elseif E isa DataType && E <: Dual
         Td, Vt, N = E.parameters[1], E.parameters[2], E.parameters[3]
         ok, z = _materialize_zero(Vt)
-        zv = ok ? z : 0.0
-        return (true, Dual{Td, Vt, N}(zv, _nonconcrete_partials(Vt, Val(N), zv)))
+        ok || return (false, nothing)
+        return (true, Dual{Td, Vt, N}(z, _nonconcrete_partials(Vt, Val(N), z)))
     elseif E isa DataType && E <: Complex
         RE = real(E)
         ok, z = _materialize_zero(RE)
-        zv = ok ? z : 0.0
-        return (true, Complex{RE}(zv, zv))
+        ok || return (false, nothing)
+        return (true, Complex{RE}(z, z))
     elseif isconcretetype(E)
         applicable(zero, E) && return (true, zero(E))
         return (false, nothing)
@@ -810,8 +810,13 @@ function _materialize_zero(::Type{E}) where {E}
     if E isa Union
         T = _first_concrete_num_type(E)
         T !== Nothing && return (true, zero(T))
+        ok_a, za = _materialize_zero(E.a)
+        ok_a && za isa E && return (true, za)
+        ok_b, zb = _materialize_zero(E.b)
+        ok_b && zb isa E && return (true, zb)
+        return (false, nothing)
     end
-    return (true, 0.0)
+    return 0.0 isa E ? (true, 0.0) : (false, nothing)
 end
 
 function _first_concrete_num_type(@nospecialize(U))
@@ -830,16 +835,14 @@ function _materialize_one(::Type{E}) where {E}
         Td, Vt, N = E.parameters[1], E.parameters[2], E.parameters[3]
         ok_o, o = _materialize_one(Vt)
         ok_z, z = _materialize_zero(Vt)
-        ov = ok_o ? o : 1.0
-        zv = ok_z ? z : 0.0
-        return (true, Dual{Td, Vt, N}(ov, _nonconcrete_partials(Vt, Val(N), zv)))
+        (ok_o && ok_z) || return (false, nothing)
+        return (true, Dual{Td, Vt, N}(o, _nonconcrete_partials(Vt, Val(N), z)))
     elseif E isa DataType && E <: Complex
         RE = real(E)
         ok_o, o = _materialize_one(RE)
         ok_z, z = _materialize_zero(RE)
-        ov = ok_o ? o : 1.0
-        zv = ok_z ? z : 0.0
-        return (true, Complex{RE}(ov, zv))
+        (ok_o && ok_z) || return (false, nothing)
+        return (true, Complex{RE}(o, z))
     elseif isconcretetype(E)
         applicable(one, E) && return (true, one(E))
         return (false, nothing)
@@ -851,8 +854,13 @@ function _materialize_one(::Type{E}) where {E}
     if E isa Union
         T = _first_concrete_num_type(E)
         T !== Nothing && return (true, one(T))
+        ok_a, oa = _materialize_one(E.a)
+        ok_a && oa isa E && return (true, oa)
+        ok_b, ob = _materialize_one(E.b)
+        ok_b && ob isa E && return (true, ob)
+        return (false, nothing)
     end
-    return (true, 1.0)
+    return 1.0 isa E ? (true, 1.0) : (false, nothing)
 end
 
 function _safe_materialize_array(p::AbstractArray)
@@ -1476,10 +1484,70 @@ function _lift_reshaped_array(template::Base.ReshapedArray, p::AbstractArray, st
     return reshape(_lift_to_dual_p(pt, p_parent, st), size(p))
 end
 
-function _lift_compatible(tv, v)
-    return (tv isa Dual && v isa Real) ||
-        (tv isa Complex{<:Dual} && v isa Number) ||
-        (SciMLStructures.isscimlstructure(tv) && SciMLStructures.isscimlstructure(v)) ||
+function _dual_target_accepts(::Type{E}, ::Type{X}) where {E <: Dual, X <: Dual}
+    E === X && return true
+    (E isa DataType && X isa DataType) || return false
+    P = _safe_promote_dual(E, X)
+    P === E && return true
+    P === _UnorderableDual && return false
+    if !_is_concrete_dual_type(E) && P isa DataType &&
+            P.parameters[1] === E.parameters[1] && P.parameters[3] == E.parameters[3]
+        Ve, Vp = E.parameters[2], P.parameters[2]
+        return Vp <: Ve || (Ve <: Dual && Vp <: Dual && _dual_target_accepts(Ve, Vp))
+    end
+    return false
+end
+
+function _sciml_buf_compatible(tbuf, vbuf, seen::Set{Tuple{UInt, UInt}})
+    if tbuf isa AbstractArray && vbuf isa AbstractArray &&
+            !_is_sparse_csc(tbuf) && !_is_sparse_vec(tbuf) && !_has_union_sparse_or_la_parent(tbuf) &&
+            !_is_sparse_csc(vbuf) && !_is_sparse_vec(vbuf) && !_has_union_sparse_or_la_parent(vbuf) &&
+            ndims(tbuf) == ndims(vbuf) && size(tbuf) == size(vbuf) &&
+            !(_is_concrete_num_type(eltype(tbuf)) && _is_concrete_num_type(eltype(vbuf)))
+        for (it, iv) in zip(eachindex(tbuf), eachindex(vbuf))
+            (isassigned(tbuf, it) && isassigned(vbuf, iv)) || continue
+            te, ve = tbuf[it], vbuf[iv]
+            if te isa Number && !(te isa Dual || te isa Complex{<:Dual})
+                _val_branch_compat(typeof(te), ve) || return false
+            else
+                _lift_compatible(te, ve, seen) || return false
+            end
+        end
+        return true
+    end
+    return _lift_compatible(tbuf, vbuf, seen)
+end
+
+function _sciml_lift_compatible(tv, v, seen::Union{Nothing, Set{Tuple{UInt, UInt}}} = nothing)
+    typeof(tv).name.wrapper === typeof(v).name.wrapper || return false
+    sc = seen === nothing ? Set{Tuple{UInt, UInt}}() : seen
+    key = (objectid(tv), objectid(v))
+    key in sc && return true
+    push!(sc, key)
+    for portion in FD_PORTIONS
+        S = typeof(portion)
+        has_t = hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(tv)})
+        has_v = hasmethod(SciMLStructures.canonicalize, Tuple{S, typeof(v)})
+        has_t == has_v || return false
+        has_t || continue
+        tbuf = SciMLStructures.canonicalize(portion, tv)[1]
+        vbuf = SciMLStructures.canonicalize(portion, v)[1]
+        (tbuf === nothing) == (vbuf === nothing) || return false
+        tbuf === nothing && continue
+        (tbuf === tv && vbuf === v) && continue
+        _sciml_buf_compatible(tbuf, vbuf, sc) || return false
+    end
+    return true
+end
+
+function _lift_compatible(tv, v, seen::Union{Nothing, Set{Tuple{UInt, UInt}}} = nothing)
+    return (tv isa Dual && v isa Real && _val_branch_compat(typeof(tv), v)) ||
+        (tv isa Complex{<:Dual} && v isa Number && _val_branch_compat(typeof(tv), v)) ||
+        (
+        !_is_builtin_dict(tv) && !_is_builtin_array(tv) && !_is_structured_array(tv) &&
+            SciMLStructures.isscimlstructure(tv) && SciMLStructures.isscimlstructure(v) &&
+            _sciml_lift_compatible(tv, v, seen)
+    ) ||
         (tv isa AbstractDict && v isa AbstractDict && (isempty(v) || keytype(v) <: keytype(tv)) && all(val -> _val_branch_compat(valtype(tv), val), values(v))) ||
         (tv isa AbstractArray && v isa AbstractArray && ndims(tv) == ndims(v) && _elem_branch_compat(eltype(tv), v)) ||
         (tv isa NamedTuple && v isa NamedTuple && _val_branch_compat(typeof(tv), v)) ||
@@ -1507,12 +1575,12 @@ function _val_branch_compat(@nospecialize(EV), x)
         x isa Complex && !(EV <: Complex) && return false
         if x isa Dual
             if EV <: Complex{<:Dual}
-                return _safe_promote_dual(real(EV), typeof(x)) === real(EV)
+                return _dual_target_accepts(real(EV), typeof(x))
             end
-            return EV <: Dual && _safe_promote_dual(EV, typeof(x)) === EV
+            return EV <: Dual && _dual_target_accepts(EV, typeof(x))
         elseif x isa Complex{<:Dual}
             return EV <: Complex{<:Dual} &&
-                _safe_promote_dual(real(EV), typeof(real(x))) === real(EV)
+                _dual_target_accepts(real(EV), typeof(real(x)))
         end
         EV <: Integer && !(x isa Integer) && return false
         return true
@@ -1769,11 +1837,24 @@ function _convert_dual_leaf(::Type{E}, x) where {E}
                 v_conv, _nonconcrete_partials(Vt_e, Val(nt_e), _safe_zero_val(v_conv))
             )
         end
-    elseif E <: Complex{<:Dual} && x isa Number
+    elseif E isa DataType && E <: Complex && x isa Number
         RE = real(E)
-        if x isa Dual || (x isa Complex && (real(x) isa Dual || imag(x) isa Dual)) ||
-                !_is_concrete_dual_type(RE)
-            return Complex(_convert_dual_leaf(RE, real(x)), _convert_dual_leaf(RE, imag(x)))
+        if E <: Complex{<:Dual}
+            if x isa Dual || (x isa Complex && (real(x) isa Dual || imag(x) isa Dual)) ||
+                    !_is_concrete_dual_type(RE)
+                return Complex{RE}(
+                    _convert_dual_leaf(RE, real(x)), _convert_dual_leaf(RE, imag(x))
+                )
+            end
+        elseif !_is_concrete_num_type(E)
+            r = _convert_dual_leaf(RE, real(x))
+            im_v = if x isa Complex
+                _convert_dual_leaf(RE, imag(x))
+            else
+                ok_z, zv = _materialize_zero(RE)
+                ok_z ? zv : _convert_dual_leaf(RE, zero(real(x)))
+            end
+            return Complex{RE}(r, im_v)
         end
     end
     if (x isa Dual || x isa Complex{<:Dual}) && !(x isa E)
@@ -2489,12 +2570,14 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
     elseif template isa Complex{<:Dual} && p isa Number
         if p isa Dual || (p isa Complex && (real(p) isa Dual || imag(p) isa Dual)) ||
                 !_is_concrete_dual_type(real(T))
-            return Complex(
+            return Complex{real(T)}(
                 _lift_to_dual_p(real(template), real(p), st),
                 _lift_to_dual_p(imag(template), imag(p), st),
             )
         end
         return convert(T, p)
+    elseif template isa Complex && T isa DataType && !_is_concrete_num_type(T) && p isa Number
+        return _convert_dual_leaf(T, p)
     elseif _is_array_partition(template) && _is_array_partition(p)
         return T.name.wrapper(_lift_to_dual_p(getfield(template, :x), getfield(p, :x), st))
     elseif _is_vector_of_array(template) && _is_vector_of_array(p)
@@ -2943,7 +3026,11 @@ function _lift_to_dual_p_body(template::T, p, st::_LiftState) where {T}
                 _safe_convert_array(_safe_materialize_array(p), eltype(T))
             elseif p isa AbstractArray &&
                     eltype(p) !== eltype(T) &&
-                    (eltype(p) <: Union{Dual, Complex{<:Dual}} || !isconcretetype(eltype(p)))
+                    (
+                    eltype(p) <: Union{Dual, Complex{<:Dual}} ||
+                        !isconcretetype(eltype(p)) ||
+                        (eltype(T) <: Number && !_is_concrete_num_type(eltype(T)))
+                )
                 mapped = _safe_map_convert(eltype(T), p)
                 mapped isa T ? mapped : convert(T, mapped)
             else
@@ -3232,12 +3319,17 @@ function _coerce_prob_u0(target::T, u0) where {T}
         if u0_clean isa Number
             return _convert_dual_leaf(T, u0_clean)
         elseif u0_clean isa AbstractArray && T <: AbstractArray &&
-                isconcretetype(eltype(T)) &&
-                eltype(T) <: Union{Dual, Complex{<:Dual}} &&
                 eltype(u0_clean) !== eltype(T) &&
                 (
-                eltype(u0_clean) <: Union{Dual, Complex{<:Dual}} ||
-                    !isconcretetype(eltype(u0_clean))
+                (eltype(T) <: Number && !_is_concrete_num_type(eltype(T))) ||
+                    (
+                    isconcretetype(eltype(T)) &&
+                        eltype(T) <: Union{Dual, Complex{<:Dual}} &&
+                        (
+                        eltype(u0_clean) <: Union{Dual, Complex{<:Dual}} ||
+                            !isconcretetype(eltype(u0_clean))
+                    )
+                )
             )
             mapped = _safe_map_convert(eltype(T), u0_clean)
             return mapped isa T ? mapped : convert(T, mapped)
@@ -3249,6 +3341,14 @@ function _coerce_prob_u0(target::T, u0) where {T}
         u0_next = _strip_duals(u0_clean)
         u0_next === u0_clean && break
         u0_clean = u0_next
+    end
+    if u0_clean isa Number && T isa DataType && T <: Number && !_is_concrete_num_type(T)
+        return _convert_dual_leaf(T, u0_clean)
+    elseif u0_clean isa AbstractArray && T <: AbstractArray &&
+            eltype(T) <: Number && !_is_concrete_num_type(eltype(T)) &&
+            eltype(u0_clean) !== eltype(T)
+        mapped = _safe_map_convert(eltype(T), u0_clean)
+        return mapped isa T ? mapped : convert(T, mapped)
     end
     return convert(T, u0_clean)
 end

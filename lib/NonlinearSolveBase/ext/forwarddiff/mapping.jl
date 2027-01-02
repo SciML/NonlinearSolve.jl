@@ -1172,7 +1172,7 @@ function _accept_custom_mapped(g, x, out)
         if D <: Dual
             d_out = _dual_zero(out)
             if d_out isa Dual
-                return !_has_unstripped_tag(
+                return GC.@preserve x out !_has_unstripped_tag(
                     zero(D), x, out, Base.IdSet{Any}(), Set{Tuple{Any, Any}}(), Any[],
                     Ref{Any}(nothing), Base.IdDict{Any, Int}(),
                 )
@@ -2748,7 +2748,7 @@ function _is_stripped(x, stripped)
     d_x isa Dual || return true
     tag = typeof(d_x).parameters[1]
     _dual_tag_depth(tag, typeof(rest)) < _dual_tag_depth(tag, typeof(d_x)) || return false
-    return !_has_unstripped_tag(
+    return GC.@preserve x stripped !_has_unstripped_tag(
         d_x, x, stripped, Base.IdSet{Any}(), Set{Tuple{Any, Any}}(), Any[],
         Ref{Any}(nothing), Base.IdDict{Any, Int}(),
     )
