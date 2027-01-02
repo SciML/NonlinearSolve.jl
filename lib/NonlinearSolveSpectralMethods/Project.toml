@@ -31,7 +31,6 @@ ForwardDiff = "1.4"
 InteractiveUtils = "<0.0.1, 1"
 LineSearch = "0.1.9"
 MaybeInplace = "0.1.4"
-NonlinearProblemLibrary = "0.1.2"
 NonlinearSolveBase = "2.41"
 PrecompileTools = "1.2.1"
 Reexport = "1.2.2"
@@ -47,7 +46,6 @@ SciMLTesting = "2.4"
 [extras]
 BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
-NonlinearProblemLibrary = "b7050fa9-e91f-4b37-bcee-a89a063da141"
 StableRNGs = "860ef19b-820b-49d6-a774-d7a799459cd3"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
@@ -55,4 +53,4 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 SafeTestsets = "1bc83da4-3b8d-516f-aca4-4fe02f6d838f"
 SciMLTesting = "09d9d899-5365-40a9-917a-5f67fddea283"
 [targets]
-test = ["BenchmarkTools", "InteractiveUtils", "NonlinearProblemLibrary", "StableRNGs", "StaticArrays", "Test", "SafeTestsets", "SciMLTesting"]
+test = ["BenchmarkTools", "InteractiveUtils", "StableRNGs", "StaticArrays", "Test", "SafeTestsets", "SciMLTesting"]
