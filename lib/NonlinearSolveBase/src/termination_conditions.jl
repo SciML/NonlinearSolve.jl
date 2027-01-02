@@ -198,7 +198,7 @@ function init_cache_with_norms(prob, mode, du, u, saved_value_prototype, abstol,
         objectives_trace = nothing
         u0_norm = nothing
         step_norm_trace = nothing
-        best_value = Utils.convert_real(T, Inf)
+        best_value = inv(zero(real(T)))
         max_stalled_steps = nothing
         u_diff_cache = nothing
     end
@@ -246,7 +246,7 @@ function SciMLBase.reinit!(
         end
         cache.best_objective_value = cache.initial_objective
     else
-        cache.best_objective_value = Utils.convert_real(T, Inf)
+        cache.best_objective_value = inv(zero(real(T)))
     end
 end
 
