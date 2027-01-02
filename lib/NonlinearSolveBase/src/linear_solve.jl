@@ -102,7 +102,9 @@ function construct_linear_solver(
         # full via `copyto!` before every refactorization, and copying at init (as
         # opposed to aliasing the caller's `A`) keeps the first factorization from
         # destroying the Jacobian buffer, which consumers may read after the solve.
-        linprob = LinearProblem(copy(A), b, LinearSolveParameters(u_fixed, p); u0 = u_cache)
+        linprob = LinearProblem(
+            copy_for_refactorization(A), b, LinearSolveParameters(u_fixed, p); u0 = u_cache
+        )
         alias = LinearAliasSpecifier(alias_A = true, alias_b = false)
     elseif A isa AbstractSciMLOperator
         # Any other SciMLOperator `A` is externally maintained (refreshed in place by
@@ -133,6 +135,8 @@ depends on the right-hand side and falls back to the one without it.
 """
 alias_A_for_refactorization(linsolve, A) = false
 alias_A_for_refactorization(linsolve, A, b) = alias_A_for_refactorization(linsolve, A)
+
+copy_for_refactorization(A) = copy(A)
 
 use_static_qr(A, b) = Val(false)
 function use_static_qr(

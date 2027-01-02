@@ -72,6 +72,29 @@ end
     end
 end
 
+@testset "the copy for the linear solver keeps the matrix type" begin
+    A = [4.0 1.0 0.0; 1.0 4.0 1.0; 0.0 1.0 4.0]
+    f!(F, z, p) = (mul!(F, A, z); F .-= 1; nothing)
+    for (J, ls) in (
+            (view(copy(A), 1:3, 1:3), nothing),
+            (view(copy(A), 1:3, 1:3), GenericLUFactorization()),
+            (transpose(sparse(A)), GenericLUFactorization()),
+            (adjoint(sparse(A)), GenericLUFactorization()),
+        )
+        prob = NonlinearProblem(
+            NonlinearFunction(f!; jac_prototype = MatrixOperator(J)), zeros(3)
+        )
+        cache = init(prob, NewtonRaphson(linsolve = ls))
+        @test cache.descent_cache.lincache.lincache.A.A isa typeof(J)
+        for _ in 1:2
+            sol = solve(prob, NewtonRaphson(linsolve = ls))
+            @test SciMLBase.successful_retcode(sol)
+            @test A * sol.u ≈ ones(3)
+            @test J == A
+        end
+    end
+end
+
 # An external algorithm whose alias choice reads the right-hand side.
 struct RHSChecked <: LinearSolve.AbstractKrylovSubspaceMethod end
 LinearSolve.default_alias_A(::RHSChecked, A, b) = size(A, 1) == size(b, 1)

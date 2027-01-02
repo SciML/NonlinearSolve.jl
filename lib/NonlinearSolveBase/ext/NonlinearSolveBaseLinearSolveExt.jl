@@ -71,6 +71,13 @@ function NonlinearSolveBase.alias_A_for_refactorization(
     )
     return !LinearSolve.default_alias_A(linsolve, A, b)
 end
+# `copy` turns a view or an adjoint into another matrix type, for which the algorithm may
+# have no method. Keep the type of the caller's matrix.
+function NonlinearSolveBase.copy_for_refactorization(A::MatrixOperator)
+    A_copy = copy(A)
+    A_copy.A isa typeof(A.A) && return A_copy
+    return MatrixOperator(deepcopy(A.A); A.update_func, A.update_func!)
+end
 function NonlinearSolveBase.default_spd_linsolve(::Symmetric{<:Real})
     return LinearSolve.CholeskyFactorization()
 end
