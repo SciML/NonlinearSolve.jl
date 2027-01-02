@@ -93,13 +93,7 @@ function construct_linear_solver(
         # caller-forced aliasing: the caller owns A/b outright (e.g. the inverse-Jacobian
         # workspace), so no defensive copy of A is made
         linprob = LinearProblem(A, b, LinearSolveParameters(u_fixed, p); u0 = u_cache)
-    elseif A isa AbstractSciMLOperator
-        # A SciMLOperator `A` is externally maintained (refreshed in place by
-        # `update_coefficients!`), so alias it: copying would sever those in-place updates
-        # and, for some operators, change the concrete type (breaking the later `A`-rebind).
-        linprob = LinearProblem(A, b, LinearSolveParameters(u_fixed, p); u0 = u_cache)
-        alias = LinearAliasSpecifier(alias_A = true, alias_b = false)
-    elseif alias_A_for_refactorization(linsolve, A)
+    elseif alias_A_for_refactorization(linsolve, A, b)
         # Hand LinearSolve a NonlinearSolve-owned copy of `A` with `alias_A = true`:
         # one O(n²) copy here at init instead of one per refactorization inside
         # `solve!` (with `alias_A = true` dense LU refactorizes via the in-place
@@ -108,7 +102,15 @@ function construct_linear_solver(
         # full via `copyto!` before every refactorization, and copying at init (as
         # opposed to aliasing the caller's `A`) keeps the first factorization from
         # destroying the Jacobian buffer, which consumers may read after the solve.
-        linprob = LinearProblem(copy(A), b, LinearSolveParameters(u_fixed, p); u0 = u_cache)
+        linprob = LinearProblem(
+            copy_for_refactorization(A), b, LinearSolveParameters(u_fixed, p); u0 = u_cache
+        )
+        alias = LinearAliasSpecifier(alias_A = true, alias_b = false)
+    elseif A isa AbstractSciMLOperator
+        # Any other SciMLOperator `A` is externally maintained (refreshed in place by
+        # `update_coefficients!`), so alias it: copying would sever those in-place updates
+        # and, for some operators, change the concrete type (breaking the later `A`-rebind).
+        linprob = LinearProblem(A, b, LinearSolveParameters(u_fixed, p); u0 = u_cache)
         alias = LinearAliasSpecifier(alias_A = true, alias_b = false)
     else
         linprob = LinearProblem(A, b, LinearSolveParameters(u_fixed, p); u0 = u_cache)
@@ -121,13 +123,20 @@ end
 
 """
     alias_A_for_refactorization(linsolve, A)::Bool
+    alias_A_for_refactorization(linsolve, A, b)::Bool
 
 Whether `construct_linear_solver` should initialize the LinearSolve cache on an owned
 copy of `A` with `alias_A = true` so that refactorizations can destroy `cache.A` in
 place instead of copying it. Opted into by the LinearSolve extension for factorization
 algorithms whose `solve!` has an in-place refactorization path on the given `A` type.
+Also `true` for a `MatrixOperator` with an algorithm that may write into `A`, so that the
+caller's matrix is never overwritten. The method with `b` is for algorithms whose choice
+depends on the right-hand side and falls back to the one without it.
 """
 alias_A_for_refactorization(linsolve, A) = false
+alias_A_for_refactorization(linsolve, A, b) = alias_A_for_refactorization(linsolve, A)
+
+copy_for_refactorization(A) = copy(A)
 
 use_static_qr(A, b) = Val(false)
 function use_static_qr(
