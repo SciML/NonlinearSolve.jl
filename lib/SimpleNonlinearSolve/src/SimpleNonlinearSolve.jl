@@ -33,7 +33,7 @@ using NonlinearSolveBase: NonlinearSolveBase, L2_NORM,
     AbstractNonlinearSolveAlgorithm, NonlinearVerbosity
 using SciMLBase: SciMLBase, NonlinearFunction, NonlinearProblem,
     NonlinearLeastSquaresProblem, ImmutableNonlinearProblem, ReturnCode, remake
-using SciMLLogging: @SciMLMessage, AbstractVerbosityPreset
+using SciMLLogging: @SciMLMessage, AbstractVerbosityPreset, None
 using LinearAlgebra: LinearAlgebra, dot
 
 using StaticArraysCore: StaticArray, SArray, SVector, MArray

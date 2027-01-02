@@ -18,6 +18,16 @@ for alg in ALGS
     @test sol.u === ref.u
 end
 
+# `Falsi` and `Brent` also accept `verbose` as a Bool
+for alg in (Falsi(), Brent())
+    ref = solve(prob, alg)
+    for v in (true, false)
+        sol = solve(prob, alg; verbose = v)
+        @test sol.retcode == ref.retcode
+        @test sol.u === ref.u
+    end
+end
+
 # a non-enclosing bracket warns at the default verbosity and is a quiet failure with logging off
 bad = IntervalNonlinearProblem{false}(f, (2.0, 3.0), 2.0)
 @test_logs (:warn,) match_mode = :any solve(bad, ModAB(); verbose = Standard())
