@@ -1,4 +1,5 @@
 using SciMLTesting, NonlinearSolveSpectralMethods, Test
+using AllocCheck, JET
 
 
 const SPECTRAL_METHODS_EXTERNAL_REEXPORTS = union(
@@ -48,3 +49,15 @@ run_qa(
         ),
     ),
 )
+
+@testset "Sequential secant history" begin
+    f! = (du, u, p) -> (du .= u ./ 2 .- 1)
+    cache = init(NonlinearProblem(f!, zeros(2)), DFSane(; acceleration_history = 5))
+    history = cache.acceleration
+    JET.@test_opt target_modules = (NonlinearSolveSpectralMethods,) NonlinearSolveSpectralMethods.accelerate!(cache, history)
+    @test isempty(
+        AllocCheck.check_allocs(
+            NonlinearSolveSpectralMethods.store_pair!, (typeof(history), Int, typeof(cache))
+        )
+    )
+end

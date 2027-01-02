@@ -89,6 +89,10 @@ features, but have a bit of overhead on very small problems.
   - [`Klement()`](@ref): Generalization of Klement's Quasi-Newton Method with Line Search
     and Automatic Jacobian Resetting. This is a fast method but unstable when the condition
     number of the Jacobian matrix is sufficiently large.
+  - [`DFSane()`](@ref): A derivative-free spectral residual method. Use
+    `DFSane(acceleration_history = 5)` for Accelerated DF-SANE, which tries a
+    sequential secant step after the line search. Fewer iterations need not
+    mean fewer function evaluations.
   - [`LimitedMemoryBroyden()`](@ref): An advanced version of
     [`SimpleLimitedMemoryBroyden`](@ref) which uses a limited memory Broyden method. This is
     a fast method but unstable when the condition number of the Jacobian matrix is

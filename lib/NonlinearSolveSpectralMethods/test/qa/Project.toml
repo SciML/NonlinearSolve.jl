@@ -1,5 +1,7 @@
 [deps]
+AllocCheck = "9b6a8646-10ed-4001-bbdc-1d2f46dfbb1a"
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
+JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
 NonlinearSolveBase = "be0214bd-f91f-a760-ac4e-3421ce2b2da0"
 NonlinearSolveSpectralMethods = "26075421-4e9a-44e1-8bd1-420ed7ad02b2"
 SciMLTesting = "09d9d899-5365-40a9-917a-5f67fddea283"
@@ -9,7 +11,9 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 NonlinearSolveBase = {path = "../../../NonlinearSolveBase"}
 
 [compat]
+AllocCheck = "0.2"
 Aqua = "0.8"
+JET = "0.9, 0.10, 0.11, 0.12, 0.13"
 NonlinearSolveBase = "2.20"
 NonlinearSolveSpectralMethods = "1.6"
 SciMLTesting = "2.8"
