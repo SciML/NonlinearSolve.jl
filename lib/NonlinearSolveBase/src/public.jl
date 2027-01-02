@@ -241,7 +241,7 @@ function pickchunksize end
 
 Abstract supertype for nonlinear solver termination modes.
 
-Concrete subtypes define how an update `Δu`, current iterate `u`, and tolerances are
+Concrete subtypes define how the residual `r = f(u)`, current iterate `u`, and tolerances are
 combined to decide whether a nonlinear solve has converged.
 
 See also [`RelTerminationMode`](@ref), [`AbsTerminationMode`](@ref),
@@ -317,11 +317,11 @@ AbstractSafeNonlinearTerminationMode end
 
 #! format: off
 const TERM_DOCS = Dict(
-    :Norm => doc"``\| Δu \| ≤ reltol × \| Δu + u \|`` or ``\| Δu \| ≤ abstol``",
-    :Rel => doc"``\mathrm{all} \left(| Δu | ≤ reltol × | Δu + u | \right)``",
-    :RelNorm => doc"``\| Δu \| ≤ reltol × \| Δu + u \|``",
-    :Abs => doc"``\mathrm{all} \left( | Δu | ≤ abstol \right)``",
-    :AbsNorm => doc"``\| Δu \| ≤ abstol``"
+    :Norm => doc"``\| r \| ≤ reltol × \| r + u \|`` or ``\| r \| ≤ abstol``",
+    :Rel => doc"``\mathrm{all} \left(| r | ≤ reltol × | r + u | \right)``",
+    :RelNorm => doc"``\| r \| ≤ reltol × \| r + u \|``",
+    :Abs => doc"``\mathrm{all} \left( | r | ≤ abstol \right)``",
+    :AbsNorm => doc"``\| r \| ≤ abstol``"
 )
 
 const TERM_INTERNALNORM_DOCS = """
@@ -339,7 +339,7 @@ for name in (:Rel, :Abs)
 
         Terminates if $($doctring).
 
-        ``\\Delta u`` denotes the increment computed by the nonlinear solver and ``u`` denotes the solution.
+        ``r = f(u)`` is the residual at the current iterate ``u``.
         """
         struct $(struct_name) <: AbstractNonlinearTerminationMode end
     end
@@ -355,7 +355,7 @@ for name in (:Norm, :RelNorm, :AbsNorm)
 
         Terminates if $($doctring).
 
-        ``\\Delta u`` denotes the increment computed by the inner nonlinear solver.
+        ``r = f(u)`` is the residual at the current iterate ``u``.
 
         ## Constructor
 

@@ -194,6 +194,14 @@ end
     aren't supported by `NLsolveJL`. Instead, use the line search algorithms from
     [`LineSearches.jl`](https://github.com/JuliaNLSolvers/LineSearches.jl).
 
+### Termination Tolerances
+
+`solve(prob, NLsolveJL(); abstol = ...)` passes `abstol` as NLsolve's `ftol`,
+the absolute tolerance on the infinity norm of the residual `f(u)`.
+The wrapper uses NLsolve's default `xtol` and does not use `reltol`.
+To set a tolerance on the change between successive iterates, call
+`NLsolve.nlsolve` directly with `xtol`.
+
 ### Submethod Choice
 
 Choices for methods in `NLsolveJL`:
