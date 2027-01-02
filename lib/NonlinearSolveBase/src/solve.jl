@@ -361,10 +361,52 @@ end
     return step_observer(get_u(cache), get_fu(cache), cache.nsteps)
 end
 
+_active_leaf_cache(cache::AbstractNonlinearSolveCache) = cache
+function _active_leaf_cache(cache::NonlinearSolvePolyAlgorithmCache)
+    return _active_leaf_cache(cache.caches[cache.current])
+end
+
+function _record_initial_convergence!(cache, tc, fu, u)
+    return check_and_update!(tc, cache, fu, u, u, tc.mode)
+end
+
+function _record_initial_convergence!(cache::NonlinearSolvePolyAlgorithmCache, tc, fu, u)
+    sub = cache.caches[cache.current]
+    _record_initial_convergence!(sub, tc, fu, u)
+    _record_polyalgorithm_success!(cache, sub)
+    return nothing
+end
+
+# Custom modes keep the callable termination-cache path used after a step. The
+# residual-only trait does not require them to implement check_convergence.
+_initial_convergence_candidate(::AbstractNonlinearTerminationMode, fu, u, abstol, reltol) = false
+function _initial_convergence_candidate(
+        mode::Union{AbsTerminationMode, AbsNormTerminationMode}, fu, u, abstol, reltol
+    )
+    return check_convergence(mode, fu, u, u, abstol, reltol)
+end
+
 function _run_cache_to_completion!(
         cache::AbstractNonlinearSolveCache, step_observer = nothing
     )
     cache.retcode == ReturnCode.InitialFailure && return cache
+    if get_nsteps(cache) == 0 && not_terminated(cache)
+        tc = get_termination_cache(cache)
+        if tc isa NonlinearTerminationModeCache && residual_only_termination_mode(tc.mode)
+            u = get_u(cache)
+            leaf = _active_leaf_cache(cache)
+            # Correctors may still be pending after reinit! or a bounds transform.
+            # Conservatively skip the zero-step shortcut whenever any postcondition
+            # is configured, letting the step path apply it before convergence.
+            if _initial_convergence_candidate(tc.mode, get_fu(cache), u, tc.abstol, tc.reltol) &&
+                    get_postcondition(leaf) === nothing
+                # State/parameter writes can invalidate the cached residual. Only
+                # refresh candidates, preserving evaluation counts on non-root solves.
+                Utils.evaluate_f!(leaf, get_u(leaf), SII.parameter_values(leaf))
+                _record_initial_convergence!(cache, tc, get_fu(cache), u)
+            end
+        end
+    end
     while not_terminated(cache)
         CommonSolve.step!(cache)
         _observe_nonlinear_step!(step_observer, cache)

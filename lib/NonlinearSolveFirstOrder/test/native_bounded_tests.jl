@@ -9,6 +9,26 @@ const native_bounded_algorithms = [
     BoundedGaussNewton, bounded_gn_tr, bounded_gn_tr_ls,
 ]
 
+@testset "Native bounded initial residual through both drivers" begin
+    for u0 in ([1.0], [0.5]), driver in (:solve, :solve_cache)
+        prob = NonlinearProblem((u, p) -> u .- 1.0, u0; lb = [0.0], ub = [2.0])
+        if driver === :solve
+            sol = solve(prob, BoundedLevenbergMarquardt(); abstol = 1.0e-8)
+            @test sol.retcode == ReturnCode.Success
+            u, fu, nsteps = sol.u, sol.resid, sol.stats.nsteps
+        else
+            cache = init(prob, BoundedLevenbergMarquardt(); abstol = 1.0e-8)
+            @test NonlinearSolveBase.get_postcondition(cache) === nothing
+            @test NonlinearSolveBase.solve_cache!(cache) == ReturnCode.Success
+            u, fu, nsteps = NonlinearSolveBase.get_u(cache), NonlinearSolveBase.get_fu(cache), cache.nsteps
+        end
+        @test u ≈ [1.0] atol = 1.0e-8
+        @test maximum(abs, fu) ≤ 1.0e-8
+        @test maximum(abs, u .- 1.0) ≤ 1.0e-8
+        @test u0 == [1.0] ? nsteps == 0 : nsteps > 0
+    end
+end
+
 @safetestset "Bounded LevenbergMarquardt with AutoEnzyme (#1288)" include("issue_1288.jl")
 
 @testset "Native bounded solver contracts" begin
