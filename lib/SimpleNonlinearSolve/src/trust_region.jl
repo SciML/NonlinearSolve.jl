@@ -4,7 +4,7 @@
         initial_trust_radius = nothing, step_threshold = nothing,
         shrink_threshold = nothing, expand_threshold = nothing,
         shrink_factor = nothing, expand_factor = nothing, max_shrink_times::Int = 32,
-        nlsolve_update_rule = Val(false)
+        nlsolve_update_rule = Val(false), curvature_scaling = Val(false)
     )
 
 A low-overhead implementation of a trust-region solver. This method is non-allocating on
@@ -27,7 +27,8 @@ unknowns and the residual, e.g. `u = [real(z); imag(z)]` with residual
     automatic backend selection). Valid choices include jacobian backends from
     `DifferentiationInterface.jl`.
   - `max_trust_radius`: the maximum radius of the trust region. Defaults to
-    `max(norm(f(u0)), maximum(u0) - minimum(u0))`.
+    `max(norm(f(u0)), maximum(u0) - minimum(u0))`. An explicit value also caps
+    alternate-rule radius growth. Automatic alternate-rule updates stay adaptive.
   - `initial_trust_radius`: the initial trust region radius. Defaults to
     `max_trust_radius / 11`.
   - `step_threshold`: the threshold for taking a step. In every iteration, the threshold is
@@ -54,6 +55,9 @@ unknowns and the residual, e.g. `u = [real(z); imag(z)]` with residual
     update rule from NLSolve.jl. Defaults to `Val(false)`. If set to `Val(true)`, few of the
     radius update parameters -- `step_threshold = 0.05`, `expand_threshold = 0.9`, and
     `shrink_factor = 0.5` -- have different defaults.
+  - `curvature_scaling`: set to `Val(true)` to use the least-squares Cauchy point
+    in the dogleg step. The default, `Val(false)`, keeps the historical unscaled
+    steepest-descent endpoint.
 """
 @kwdef @concrete struct SimpleTrustRegion <: AbstractSimpleNonlinearSolveAlgorithm
     autodiff = nothing
@@ -66,6 +70,20 @@ unknowns and the residual, e.g. `u = [real(z); imag(z)]` with residual
     expand_factor = nothing
     max_shrink_times::Int = 32
     nlsolve_update_rule = Val(false)
+    curvature_scaling = Val(false)
+end
+
+# Preserve the pre-`curvature_scaling` positional constructor.
+function SimpleTrustRegion(
+        autodiff, max_trust_radius, initial_trust_radius, step_threshold,
+        shrink_threshold, expand_threshold, shrink_factor, expand_factor,
+        max_shrink_times::Int, nlsolve_update_rule
+    )
+    return SimpleTrustRegion(
+        autodiff, max_trust_radius, initial_trust_radius, step_threshold,
+        shrink_threshold, expand_threshold, shrink_factor, expand_factor,
+        max_shrink_times, nlsolve_update_rule, Val(false)
+    )
 end
 
 function SciMLBase.__solve(
@@ -154,6 +172,7 @@ function SciMLBase.__solve(
     )
 
     # Set default trust region radius if not specified by user.
+    explicit_max_radius = alg.max_trust_radius !== nothing && !iszero(alg.max_trust_radius)
     iszero(Δₘₐₓ) && (Δₘₐₓ = max(L2_NORM(fx), maximum(x) - minimum(x)))
     if iszero(Δ)
         if NLBUtils.unwrap_val(alg.nlsolve_update_rule)
@@ -173,7 +192,12 @@ function SciMLBase.__solve(
     @bb δN_δsd = copy(x)
     @bb δN = copy(x)
     @bb Hδ = copy(x)
-    dogleg_cache = (; δsd, δN_δsd, δN)
+    dogleg_cache = if NLBUtils.unwrap_val(alg.curvature_scaling)
+        # Match the output shape and element type of the Jacobian-vector product.
+        (; δsd, δN_δsd, δN, Jd = J * NLBUtils.safe_vec(g))
+    else
+        (; δsd, δN_δsd, δN)
+    end
 
     solved, retcode, fx_sol, x_sol = Utils.check_termination(
         tc_cache, fx, x, xo, prob
@@ -234,6 +258,9 @@ function SciMLBase.__solve(
             elseif r > T(0.5)
                 Δ = max(Δ, t₂ * L2_NORM(δ))
             end
+            if explicit_max_radius
+                Δ = min(Δ, Δₘₐₓ)
+            end
         end
     end
 
@@ -249,14 +276,19 @@ function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
     # Test if the full step is within the trust region
     (L2_NORM(δN) ≤ Δ) && return δN
 
-    # Calculate Cauchy point, optimum along the steepest descent direction
-    @bb δsd .= g
-    @bb @. δsd *= -1
-    norm_δsd = L2_NORM(δsd)
+    if :Jd in keys(cache)
+        δsd = curvature_cauchy_step!!(δsd, cache.Jd, J, g, Δ)
+        (LinearAlgebra.norm(δsd) ≥ Δ) && return δsd
+    else
+        # Calculate Cauchy point, optimum along the steepest descent direction
+        @bb δsd .= g
+        @bb @. δsd *= -1
+        norm_δsd = L2_NORM(δsd)
 
-    if (norm_δsd ≥ Δ)
-        @bb @. δsd *= Δ / norm_δsd
-        return δsd
+        if (norm_δsd ≥ Δ)
+            @bb @. δsd *= Δ / norm_δsd
+            return δsd
+        end
     end
 
     # Find the intersection point on the boundary
@@ -267,5 +299,24 @@ function dogleg_method!!(cache, J, f::F, g, Δ) where {F}
     fact = dot_δsd_δN_δsd^2 - dot_δN_δsd * (dot_δsd - Δ^2)
     tau = (-dot_δsd_δN_δsd + sqrt(fact)) / dot_δN_δsd
     @bb @. δsd += tau * δN_δsd
+    return δsd
+end
+
+function curvature_cauchy_step!!(δsd, Jd, J, g, Δ)
+    gradient_norm = LinearAlgebra.norm(g)
+    if iszero(gradient_norm)
+        @bb @. δsd = zero(g)
+        return δsd
+    end
+
+    @bb @. δsd = -g / gradient_norm
+    @bb Jd = J × NLBUtils.safe_vec(δsd)
+    curvature_norm = LinearAlgebra.norm(Jd)
+    cauchy_length = if iszero(curvature_norm)
+        Δ
+    else
+        min((gradient_norm / curvature_norm) / curvature_norm, Δ)
+    end
+    @bb @. δsd *= cauchy_length
     return δsd
 end
